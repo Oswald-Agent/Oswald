@@ -146,9 +146,9 @@ class _DeferredSandboxRuntime:
         return await self._require().__aenter__()
 
     async def __aexit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: Any
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: object | None
     ) -> None:
-        await self._require().__aexit__(*args)
+        await self._require().__aexit__(exc_type, exc, tb)
 
 
 async def _resolve_execution_image_with_plan(
