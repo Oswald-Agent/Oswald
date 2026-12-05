@@ -4,10 +4,115 @@ import fnmatch
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from oswald.core.codeindex.indexer import CodeIndexer
+from oswald.core.llm.types import ToolDefinition
 
 MAX_TOOL_OUTPUT_BYTES = 8192
+
+SHARED_READ_TOOL_DEFINITIONS: list[ToolDefinition] = [
+    ToolDefinition(
+        name="read_file_range",
+        description="Read lines from a workspace file (1-indexed). Useful for inspecting code slices.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Relative path to the file in workspace",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Starting line number (1-indexed, inclusive)",
+                    "minimum": 1,
+                    "default": 1,
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Ending line number (1-indexed, inclusive). Omit to read to end of file (subject to output budget).",
+                    "minimum": 1,
+                },
+            },
+            "required": ["file_path"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDefinition(
+        name="search_code",
+        description="Search for a literal string or regex pattern across workspace files.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "String or regex pattern to search for",
+                },
+                "file_pattern": {
+                    "type": "string",
+                    "description": "Optional glob pattern to filter files (e.g. '*.py', '*.ts')",
+                },
+                "is_regex": {
+                    "type": "boolean",
+                    "description": "Whether query is a regular expression",
+                    "default": False,
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDefinition(
+        name="list_files",
+        description="List files inside a workspace directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "directory": {
+                    "type": "string",
+                    "description": "Relative directory path (defaults to root '.')",
+                    "default": ".",
+                },
+                "recursive": {
+                    "type": "boolean",
+                    "description": "Whether to search recursively into subdirectories",
+                    "default": True,
+                },
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDefinition(
+        name="read_symbol",
+        description="Look up function, class, or method signature and definition across the workspace.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbol_name": {
+                    "type": "string",
+                    "description": "Name of the symbol (function, method, class) to look up",
+                },
+            },
+            "required": ["symbol_name"],
+            "additionalProperties": False,
+        },
+    ),
+]
+
+
+def parse_strict_bool(value: Any, *, field_name: str = "flag", default: bool = False) -> bool:
+    """Parse a boolean strictly without Python's truthiness pitfall (bool('false') == True)."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    raise ValueError(f"Invalid boolean for '{field_name}': expected bool, got {value!r}")
 
 
 def truncate_output(text: str, max_bytes: int = MAX_TOOL_OUTPUT_BYTES) -> str:
@@ -151,10 +256,7 @@ def list_files(
     max_files: int = 200,
 ) -> str:
     """List relative file paths inside a workspace directory, filtering exclusions."""
-    target_dir = validate_workspace_path(workspace_root, directory)
-    if not target_dir.is_dir():
-        return f"Error: Directory '{directory}' does not exist"
-
+    recursive_flag = parse_strict_bool(recursive, field_name="recursive", default=True)
     excluded_dirs = {
         ".git",
         ".oswald",
@@ -168,10 +270,26 @@ def list_files(
         "build",
         "dist",
     }
+    dir_arg = directory.strip() if isinstance(directory, str) else "."
+    if dir_arg in {"", "/"}:
+        dir_arg = "."
+
+    # Exclude .git (e.g. worktree .git files) and other internal dirs before path validation
+    raw_parts = Path(dir_arg.replace("\\", "/").lstrip("/")).parts
+    if ".git" in raw_parts:
+        return "No files found."
+
+    try:
+        target_dir = validate_workspace_path(workspace_root, dir_arg)
+    except FileNotFoundError:
+        return f"Error: Directory '{directory}' does not exist"
+    if not target_dir.is_dir():
+        return f"Error: Directory '{directory}' does not exist"
+
     matched: list[str] = []
 
     ws = workspace_root.resolve()
-    if recursive:
+    if recursive_flag:
         for root, dirs, files in os.walk(target_dir):
             dirs[:] = [d for d in dirs if d not in excluded_dirs]
             for file in files:
@@ -208,6 +326,7 @@ def search_code(
     max_matches: int = 50,
 ) -> str:
     """Search code across workspace files with regex or literal matching."""
+    is_regex = parse_strict_bool(is_regex, field_name="is_regex", default=False)
     if not query or not query.strip():
         return "Error: Search query cannot be empty"
 

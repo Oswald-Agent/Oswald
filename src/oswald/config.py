@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     llm_timeout_seconds: float = Field(
-        default=300,
+        default=90,
         gt=0,
         allow_inf_nan=False,
         validation_alias="LLM_TIMEOUT_SECONDS",

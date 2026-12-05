@@ -130,7 +130,7 @@ async def run_static_check(
     raw_output = f"{exec_res.stdout}\n{exec_res.stderr}".strip()
     if (
         exec_res.exit_code != 0
-        and cmd[0] in {"ruff", "mypy"}
+        and cmd[0] in {"ruff", "mypy", "python"}
         and f'exec: "{cmd[0]}": executable file not found in $PATH' in raw_output
     ):
         return StaticCheckResult(

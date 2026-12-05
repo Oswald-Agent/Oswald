@@ -18,8 +18,10 @@ from oswald.core.tools.coder.edit import (
 )
 from oswald.core.tools.coder.imports import check_declared_imports, get_declared_packages
 from oswald.core.tools.coder.read import (
+    SHARED_READ_TOOL_DEFINITIONS,
     get_file_summary,
     list_files,
+    parse_strict_bool,
     read_file_range,
     read_symbol,
     search_code,
@@ -27,85 +29,7 @@ from oswald.core.tools.coder.read import (
 )
 
 CODER_TOOL_DEFINITIONS: list[ToolDefinition] = [
-    ToolDefinition(
-        name="read_file_range",
-        description="Read lines from a workspace file (1-indexed). Useful for inspecting code slices.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "file_path": {
-                    "type": "string",
-                    "description": "Relative path to the file in workspace",
-                },
-                "start_line": {
-                    "type": "integer",
-                    "description": "Starting line number (1-indexed, inclusive)",
-                    "default": 1,
-                },
-                "end_line": {
-                    "type": "integer",
-                    "description": "Ending line number (inclusive). Omit to read up to budget ceiling.",
-                },
-            },
-            "required": ["file_path"],
-        },
-    ),
-    ToolDefinition(
-        name="search_code",
-        description="Search for a literal string or regex pattern across workspace files.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "String or regex pattern to search for",
-                },
-                "file_pattern": {
-                    "type": "string",
-                    "description": "Optional glob pattern to filter files (e.g. '*.py')",
-                },
-                "is_regex": {
-                    "type": "boolean",
-                    "description": "Whether query is a regular expression",
-                    "default": False,
-                },
-            },
-            "required": ["query"],
-        },
-    ),
-    ToolDefinition(
-        name="list_files",
-        description="List files inside a workspace directory.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "directory": {
-                    "type": "string",
-                    "description": "Relative directory path (defaults to root '.')",
-                    "default": ".",
-                },
-                "recursive": {
-                    "type": "boolean",
-                    "description": "Whether to search recursively into subdirectories",
-                    "default": True,
-                },
-            },
-        },
-    ),
-    ToolDefinition(
-        name="read_symbol",
-        description="Look up function, class, or method signature and definition across the workspace.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "symbol_name": {
-                    "type": "string",
-                    "description": "Name of the symbol (function, method, class) to look up",
-                },
-            },
-            "required": ["symbol_name"],
-        },
-    ),
+    *SHARED_READ_TOOL_DEFINITIONS,
     ToolDefinition(
         name="edit_file",
         description=(
@@ -137,6 +61,7 @@ CODER_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 },
             },
             "required": ["file_path"],
+            "additionalProperties": False,
         },
     ),
     ToolDefinition(
@@ -155,6 +80,7 @@ CODER_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 },
             },
             "required": ["check_name"],
+            "additionalProperties": False,
         },
     ),
     ToolDefinition(
@@ -163,6 +89,7 @@ CODER_TOOL_DEFINITIONS: list[ToolDefinition] = [
         parameters={
             "type": "object",
             "properties": {},
+            "additionalProperties": False,
         },
     ),
 ]
@@ -170,6 +97,7 @@ CODER_TOOL_DEFINITIONS: list[ToolDefinition] = [
 __all__ = [
     "ALLOWLISTED_COMMANDS",
     "CODER_TOOL_DEFINITIONS",
+    "SHARED_READ_TOOL_DEFINITIONS",
     "EditResult",
     "StaticCheckResult",
     "check_declared_imports",
@@ -180,6 +108,7 @@ __all__ = [
     "is_protected_path",
     "is_test_path",
     "list_files",
+    "parse_strict_bool",
     "read_file_range",
     "read_symbol",
     "run_static_check",

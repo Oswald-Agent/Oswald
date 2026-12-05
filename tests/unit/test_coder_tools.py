@@ -20,6 +20,7 @@ from oswald.core.tools.coder import (
     is_protected_path,
     is_test_path,
     list_files,
+    parse_strict_bool,
     read_file_range,
     run_static_check,
     search_code,
@@ -361,7 +362,7 @@ async def test_run_static_check_allowlist_and_forbids_tests(workspace: Path) -> 
     await fake_sandbox.stop()
 
 
-@pytest.mark.parametrize("check_name", ["ruff_check", "ruff_format", "mypy"])
+@pytest.mark.parametrize("check_name", ["ruff_check", "ruff_format", "mypy", "syntax_check"])
 async def test_missing_optional_checker_is_skipped(workspace: Path, check_name: str) -> None:
     sandbox = FakeSandboxRuntime(SandboxConfig(task_id="missing-tool", workspace_path=workspace))
     await sandbox.start()
@@ -476,5 +477,31 @@ async def test_coder_agent_tool_dispatch_for_deletion(workspace: Path) -> None:
         call2, target_files=["src/pkg/obsolete_b.py"], task_id="t-del"
     )
     assert success2 is True
-    assert "Successfully deleted" in msg2
+    assert msg2 == "Successfully deleted src/pkg/obsolete_b.py" or "Successfully deleted" in msg2
     assert del_target2.exists() is False
+
+
+def test_coder_tool_schemas_harden_constraints() -> None:
+    by_name = {t.name: t for t in CODER_TOOL_DEFINITIONS}
+    for tool in CODER_TOOL_DEFINITIONS:
+        assert tool.parameters.get("additionalProperties") is False
+    read_props = by_name["read_file_range"].parameters["properties"]
+    assert read_props["start_line"]["minimum"] == 1
+    assert read_props["end_line"]["minimum"] == 1
+
+
+def test_list_files_normalizes_root_and_excludes_git(workspace: Path) -> None:
+    assert "src/pkg/app.py" in list_files(workspace, directory="")
+    assert "src/pkg/app.py" in list_files(workspace, directory="/")
+    assert list_files(workspace, directory=".git") == "No files found."
+    assert list_files(workspace, directory=".git/hooks") == "No files found."
+
+
+def test_parse_strict_bool() -> None:
+    assert parse_strict_bool(True) is True
+    assert parse_strict_bool(False) is False
+    assert parse_strict_bool("true") is True
+    assert parse_strict_bool("FALSE") is False
+    assert parse_strict_bool(None, default=True) is True
+    with pytest.raises(ValueError, match="Invalid boolean"):
+        parse_strict_bool("yes")
