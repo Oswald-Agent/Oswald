@@ -670,13 +670,17 @@ async def run_http_probe(
     raw_out = res.stdout.strip()
     if res.exit_code != 0 and not raw_out:
         err_text = (res.stderr or "Probe driver failed").strip()
-        return HttpProbeResult(False, None, truncate_output(f"HTTP probe failed (exit {res.exit_code}): {err_text}"))
+        return HttpProbeResult(
+            False, None, truncate_output(f"HTTP probe failed (exit {res.exit_code}): {err_text}")
+        )
 
     try:
         data = json.loads(raw_out.splitlines()[-1])
     except (json.JSONDecodeError, IndexError):
         combined = f"{res.stdout}\n{res.stderr}".strip()
-        return HttpProbeResult(False, None, truncate_output(f"HTTP probe returned non-JSON output:\n{combined}"))
+        return HttpProbeResult(
+            False, None, truncate_output(f"HTTP probe returned non-JSON output:\n{combined}")
+        )
 
     ok = bool(data.get("ok", False))
     status_code = data.get("status_code")

@@ -68,9 +68,7 @@ def _parse_npm_json(stdout: str) -> list[dict[str, str]]:
     return packages
 
 
-async def _inspect_python_sandbox(
-    workspace_root: Path, sandbox: SandboxRuntime
-) -> dict[str, Any]:
+async def _inspect_python_sandbox(workspace_root: Path, sandbox: SandboxRuntime) -> dict[str, Any]:
     candidates: list[list[str]] = []
     if (workspace_root / ".venv").is_dir():
         candidates.append(["/workspace/.venv/bin/python", "-m", "pip", "list", "--format=json"])
@@ -177,9 +175,7 @@ def _inspect_node_local(workspace_root: Path) -> dict[str, Any]:
             if pkg_json.is_file():
                 try:
                     meta = json.loads(pkg_json.read_text(encoding="utf-8"))
-                    packages.append(
-                        {"name": entry.name, "version": str(meta.get("version", ""))}
-                    )
+                    packages.append({"name": entry.name, "version": str(meta.get("version", ""))})
                 except (OSError, json.JSONDecodeError):
                     continue
     return {"available": True, "packages": packages}

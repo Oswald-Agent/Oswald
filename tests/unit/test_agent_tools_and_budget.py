@@ -132,7 +132,14 @@ async def test_planner_coder_tester_concurrent_multi_tool_turns(tmp_path: Path) 
             {
                 "summary": "Done",
                 "target_files": ["a.py"],
-                "tasks": [{"step": 1, "description": "Update a", "target_file": "a.py", "action": "modify"}],
+                "tasks": [
+                    {
+                        "step": 1,
+                        "description": "Update a",
+                        "target_file": "a.py",
+                        "action": "modify",
+                    }
+                ],
                 "acceptance_criteria": ["alpha works"],
                 "has_open_questions": False,
                 "open_questions": [],
@@ -142,9 +149,7 @@ async def test_planner_coder_tester_concurrent_multi_tool_turns(tmp_path: Path) 
         )
     )
     planner = PlannerAgent(planner_llm, tmp_path, model="fake/planner")
-    spec = await planner.run(
-        PlannerInput(task_id="t1", prompt="Update")
-    )
+    spec = await planner.run(PlannerInput(task_id="t1", prompt="Update"))
     assert spec.target_files == ["a.py"]
 
     # Coder multi-tool turn including get_file_summary
@@ -172,6 +177,7 @@ async def test_planner_coder_tester_concurrent_multi_tool_turns(tmp_path: Path) 
             }
         )
     )
+
     class PassingSandbox(FakeSandboxRuntime):
         async def exec_command(
             self,
@@ -303,7 +309,9 @@ async def test_list_installed_packages_sandbox_and_local(tmp_path: Path) -> None
         '[project]\nname = "demo"\ndependencies = ["fastapi>=0.115.0"]\n',
         encoding="utf-8",
     )
-    (tmp_path / "package.json").write_text('{"dependencies": {"express": "^4.18.0"}}', encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        '{"dependencies": {"express": "^4.18.0"}}', encoding="utf-8"
+    )
 
     # Local (Planner) mode without .venv/node_modules
     local_raw = await list_installed_packages(tmp_path, sandbox=None)
