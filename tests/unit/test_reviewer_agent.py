@@ -123,9 +123,9 @@ async def test_reviewer_request_preserves_artifacts_and_original_request(
     assert request.temperature == 0.0
     assert len(request.messages) == 2
     assert request.messages[0].role == Role.SYSTEM
-    assert "# Reviewer Agent" in request.messages[0].content
+    assert "Reviewer Agent" in request.messages[0].content
     assert "untrusted evidence" in request.messages[0].content
-    assert "human technical sign-off" in request.messages[0].content
+    assert "Do not call tools or claim to have run tests." in request.messages[0].content
     assert request.messages[1].role == Role.USER
     payload = json.loads(request.messages[1].content)
     if original_request:
