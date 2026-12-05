@@ -972,9 +972,13 @@ async def test_orchestrator_explicit_image_overrides_detected_manifests(
 
 
 async def test_orchestrator_dedicated_setup_turn_executes_dependencies(
-    repo: Path, tmp_path: Path
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Dedicated setup turn executes package managers installed strictly into workspace root."""
+    monkeypatch.setattr(
+        "oswald.core.orchestrator.pipeline.ensure_composite_image",
+        AsyncMock(return_value="oswald-composite:go-node-python-rust-zig"),
+    )
     h = Harness(repo, tmp_path / "reports")
     h.dependencies = [
         DependencySpec(ecosystem="python", package="requests", version="2.31.0"),
