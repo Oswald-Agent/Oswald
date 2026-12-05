@@ -195,7 +195,9 @@ def test_compact_command_outputs_preserves_exit_code_and_head_tail() -> None:
     """Verify run_test_command and run_diagnostic_command outputs compact with exit code + head/tail."""
     test_lines = ["Exit 1 (1.25s)", "collected 12 items", "running suite..."]
     test_lines.extend(f"noise line {i}" for i in range(1, 26))
-    test_lines.extend(["FAILED tests/test_app.py::test_calc - AssertionError", "1 failed, 11 passed"])
+    test_lines.extend(
+        ["FAILED tests/test_app.py::test_calc - AssertionError", "1 failed, 11 passed"]
+    )
     test_output = "\n".join(test_lines)
 
     diag_lines = ["Exit 0", "python 3.12.15", "env ok"]
@@ -221,7 +223,9 @@ def test_compact_command_outputs_preserves_exit_code_and_head_tail() -> None:
     # Turn 4: call-test-1 (turn 1) is compacted; call-diag-2 (turn 2) is retained
     turn4 = compact_tool_history(turn3, tool_call_turns, current_turn=4)
     compacted_test = turn4[1].content
-    assert compacted_test.startswith("[Historical run_test_command output (exit 1, 30 lines) compacted]")
+    assert compacted_test.startswith(
+        "[Historical run_test_command output (exit 1, 30 lines) compacted]"
+    )
     assert "Exit 1 (1.25s)" in compacted_test
     assert "... (17 lines omitted) ..." in compacted_test
     assert "FAILED tests/test_app.py::test_calc - AssertionError" in compacted_test
@@ -294,7 +298,11 @@ def test_compact_assistant_write_tool_calls_new_str_payloads() -> None:
                 ToolCall(
                     id="tc-edit-small",
                     name="edit_file",
-                    arguments={"file_path": "src/cfg.py", "old_str": "x = 1", "new_str": small_edit},
+                    arguments={
+                        "file_path": "src/cfg.py",
+                        "old_str": "x = 1",
+                        "new_str": small_edit,
+                    },
                 ),
             ],
         ),
@@ -307,7 +315,11 @@ def test_compact_assistant_write_tool_calls_new_str_payloads() -> None:
                 ToolCall(
                     id="tc-test-large",
                     name="write_test_file",
-                    arguments={"file_path": "tests/test_app.py", "old_str": "", "new_str": large_test},
+                    arguments={
+                        "file_path": "tests/test_app.py",
+                        "old_str": "",
+                        "new_str": large_test,
+                    },
                 ),
             ],
         ),
