@@ -23,24 +23,25 @@ from oswald.core.agents.coder import (
 )
 from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
+from oswald.core.agents.tool_runner import (
+    SHARED_READ_TOOL_NAMES,
+    execute_shared_read_tool,
+    run_tool_calls_with_read_concurrency,
+)
 from oswald.core.artifacts.models import CodeChanges, PlanSpec, TestResults
 from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
 from oswald.core.llm.protocol import LLMClient
 from oswald.core.llm.types import LLMRequest, Message, Role, StopReason, ToolCall
 from oswald.core.sandbox.protocol import SandboxRuntime
-from oswald.core.tools.coder import (
-    list_files,
-    read_file_range,
-    read_symbol,
-    search_code,
-)
 from oswald.core.tools.tester import (
     TESTER_TOOL_DEFINITIONS,
     CommandResult,
     WorkspaceSnapshot,
     execute_test_command,
     is_test_related_path,
+    list_installed_packages,
+    run_http_probe,
     write_test_file,
 )
 
@@ -166,37 +167,45 @@ class TesterAgent:
         args = call.arguments
         name = call.name
         try:
-            if name == "read_file_range":
-                output = read_file_range(
-                    self.workspace_root,
-                    str(args.get("file_path") or ""),
-                    int(args.get("start_line") or 1),
-                    int(args["end_line"]) if args.get("end_line") is not None else None,
+            if name in SHARED_READ_TOOL_NAMES:
+                output, ok = execute_shared_read_tool(self.workspace_root, call, self.indexer)
+                return output, ok, None
+
+            elif name == "list_installed_packages":
+                ecosystem = str(args.get("ecosystem") or "all")
+                output = await list_installed_packages(
+                    self.workspace_root, sandbox=self.sandbox, ecosystem=ecosystem
                 )
                 return output, not output.startswith("Error:"), None
 
-            elif name == "search_code":
-                output = search_code(
-                    self.workspace_root,
-                    str(args.get("query") or ""),
-                    args.get("file_pattern"),
-                    bool(args.get("is_regex", False)),
+            elif name == "run_http_probe":
+                raw_cmd = args.get("server_command")
+                server_cmd = [str(c) for c in raw_cmd] if isinstance(raw_cmd, list) else []
+                port = int(args.get("port") or 0)
+                path = str(args.get("path") or "/")
+                method = str(args.get("method") or "GET")
+                raw_headers = args.get("headers")
+                headers = (
+                    {str(k): str(v) for k, v in raw_headers.items()}
+                    if isinstance(raw_headers, dict)
+                    else None
                 )
-                return output, not output.startswith("Error:"), None
-
-            elif name == "list_files":
-                output = list_files(
-                    self.workspace_root,
-                    str(args.get("directory") or "."),
-                    bool(args.get("recursive", True)),
+                raw_body = args.get("body")
+                body = str(raw_body) if raw_body is not None else None
+                startup_t = float(args.get("startup_timeout_seconds") or 15.0)
+                request_t = float(args.get("request_timeout_seconds") or 10.0)
+                probe = await run_http_probe(
+                    self.sandbox,
+                    server_cmd,
+                    port,
+                    path=path,
+                    method=method,
+                    headers=headers,
+                    body=body,
+                    startup_timeout_seconds=startup_t,
+                    request_timeout_seconds=request_t,
                 )
-                return output, not output.startswith("Error:"), None
-
-            elif name == "read_symbol":
-                output = read_symbol(
-                    self.workspace_root, str(args.get("symbol_name") or ""), self.indexer
-                )
-                return output, not output.startswith("Error:"), None
+                return probe.output, probe.ok, None
 
             elif name == "write_test_file":
                 test_root = str(args.get("test_root") or "")
@@ -567,8 +576,9 @@ class TesterAgent:
                     )
                 )
 
-                circuit_broken = False
-                for call in response.tool_calls:
+                async def _run_tester_tool(
+                    call: ToolCall,
+                ) -> tuple[str, bool, CommandResult | None, bool]:
                     command_key = json.dumps(call.arguments.get("command"))
                     unchanged_success = False
                     if call.name == "run_test_command" and command_key in verified_workspaces:
@@ -585,12 +595,34 @@ class TesterAgent:
                                 True,
                                 None,
                             )
-                            report_requested = True
+                        elif call.name in SHARED_READ_TOOL_NAMES:
+                            output, tool_success = await asyncio.to_thread(
+                                execute_shared_read_tool,
+                                self.workspace_root,
+                                call,
+                                self.indexer,
+                            )
+                            command_result = None
                         else:
                             output, tool_success, command_result = await self._execute_tool(
                                 call, forbidden_paths
                             )
                         tool.success = tool_success
+                    return output, tool_success, command_result, unchanged_success
+
+                results = await run_tool_calls_with_read_concurrency(
+                    response.tool_calls,
+                    read_only_names=SHARED_READ_TOOL_NAMES | {"list_installed_packages"},
+                    run_one=_run_tester_tool,
+                )
+
+                circuit_broken = False
+                for call, (output, tool_success, command_result, unchanged_success) in zip(
+                    response.tool_calls, results, strict=True
+                ):
+                    command_key = json.dumps(call.arguments.get("command"))
+                    if unchanged_success:
+                        report_requested = True
 
                     if tool_success and call.name in {"write_test_file", "run_diagnostic_command"}:
                         report_requested = False
@@ -601,7 +633,8 @@ class TesterAgent:
                             test_roots.add(root)
 
                     if (
-                        call.name in {"run_test_command", "run_diagnostic_command"}
+                        call.name
+                        in {"run_test_command", "run_diagnostic_command", "run_http_probe"}
                         and command_result is None
                     ):
                         diagnostics.append(f"[Diagnostic, not a test result]\n{output}")

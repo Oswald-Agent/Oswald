@@ -23,6 +23,10 @@ from oswald.core.agents.coder import (
 from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
 from oswald.core.agents.tool_batching import execute_tool_calls_batched
+from oswald.core.agents.tool_runner import (
+    SHARED_READ_TOOL_NAMES,
+    execute_shared_read_tool,
+)
 from oswald.core.artifacts.models import DependencySpec, PlanSpec, TaskItem
 from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
@@ -36,10 +40,7 @@ from oswald.core.llm.types import (
 )
 from oswald.core.tools.planner import (
     PLANNER_TOOL_DEFINITIONS,
-    list_files,
-    read_file_range,
-    read_symbol,
-    search_code,
+    list_installed_packages,
 )
 
 logger = structlog.get_logger(component="agent.planner")
@@ -128,41 +129,30 @@ class PlannerAgent:
     def _execute_read_only_tool(self, tool_call: ToolCall) -> str:
         """Execute read-only inspection tools strictly within workspace bounds."""
         name = tool_call.name
-        args = tool_call.arguments
-
         try:
-            if name == "read_file_range":
-                return read_file_range(
-                    workspace_root=self.workspace_root,
-                    file_path=str(args.get("file_path", "")),
-                    start_line=int(args.get("start_line", 1)),
-                    end_line=int(args["end_line"])
-                    if "end_line" in args and args["end_line"] is not None
-                    else None,
-                )
-            if name == "search_code":
-                return search_code(
-                    workspace_root=self.workspace_root,
-                    query=str(args.get("query", "")),
-                    file_pattern=str(args["file_pattern"]) if args.get("file_pattern") else None,
-                    is_regex=bool(args.get("is_regex", False)),
-                )
-            if name == "list_files":
-                return list_files(
-                    workspace_root=self.workspace_root,
-                    directory=str(args.get("directory", ".")),
-                    recursive=bool(args.get("recursive", True)),
-                )
-            if name == "read_symbol":
-                return read_symbol(
-                    workspace_root=self.workspace_root,
-                    symbol_name=str(args.get("symbol_name", "")),
-                    indexer=self.indexer,
-                )
-            return f"Error: Unknown tool '{name}'. Available tools: read_file_range, search_code, list_files, read_symbol."
+            if name in SHARED_READ_TOOL_NAMES:
+                out, _ = execute_shared_read_tool(self.workspace_root, tool_call, self.indexer)
+                return out
+            return (
+                f"Error: Unknown tool '{name}'. Available tools: "
+                "read_file_range, search_code, list_files, read_symbol, get_file_summary, list_installed_packages."
+            )
         except Exception as exc:
             logger.warning("planner.tool_execution_failed", tool=name, error=str(exc))
             return f"Tool Execution Error ({name}): {exc}"
+
+    async def _execute_tool_async(self, tc: ToolCall) -> str:
+        """Execute a Planner read-only tool asynchronously."""
+        if tc.name == "list_installed_packages":
+            try:
+                ecosystem = str(tc.arguments.get("ecosystem") or "all")
+                return await list_installed_packages(
+                    self.workspace_root, sandbox=None, ecosystem=ecosystem
+                )
+            except Exception as exc:
+                logger.warning("planner.tool_execution_failed", tool=tc.name, error=str(exc))
+                return f"Tool Execution Error ({tc.name}): {exc}"
+        return await asyncio.to_thread(self._execute_read_only_tool, tc)
 
     @staticmethod
     def _parse_completion_draft(text: str) -> dict[str, Any] | None:
@@ -354,7 +344,7 @@ class PlannerAgent:
                         )
                     )
                     with tool_call(tc.name) as tool:
-                        tool_output = await asyncio.to_thread(self._execute_read_only_tool, tc)
+                        tool_output = await self._execute_tool_async(tc)
                         tool.success = not tool_output.startswith(
                             ("Error:", "Tool Execution Error")
                         )
@@ -367,6 +357,7 @@ class PlannerAgent:
                         or tc.arguments.get("query")
                         or tc.arguments.get("directory")
                         or tc.arguments.get("symbol_name")
+                        or tc.arguments.get("ecosystem")
                         or ""
                     )
                     tool_call_history[tc.id] = (turn, tc.name, str(target_arg))

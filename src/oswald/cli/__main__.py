@@ -70,8 +70,9 @@ async def run(args: argparse.Namespace) -> int:
                 PlannerAgent(
                     client,
                     root,
-                    budget_guard=budget_guard,
                     model=settings.planner_model,
+                    max_turns=settings.planner_max_turns,
+                    budget_guard=budget_guard,
                 )
             )
         return Agents(
@@ -81,22 +82,24 @@ async def run(args: argparse.Namespace) -> int:
                 sandbox,
                 diff,
                 root,
-                budget_guard=budget_guard,
                 model=settings.coder_model,
-                max_turns=100,
+                max_turns=settings.coder_max_turns,
+                budget_guard=budget_guard,
             ),
             tester=TesterAgent(
                 client,
                 sandbox,
                 root,
-                budget_guard=budget_guard,
                 model=settings.tester_model,
-                max_turns=100,
+                max_turns=settings.tester_max_turns,
+                budget_guard=budget_guard,
             ),
             reviewer=ReviewerAgent(
                 client,
-                budget_guard=budget_guard,
                 model=settings.reviewer_model,
+                workspace_root=root,
+                max_turns=settings.reviewer_max_turns,
+                budget_guard=budget_guard,
             ),
         )
 

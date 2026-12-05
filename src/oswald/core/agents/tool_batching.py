@@ -14,6 +14,7 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
         "list_files",
         "read_symbol",
         "get_file_summary",
+        "list_installed_packages",
     }
 )
 

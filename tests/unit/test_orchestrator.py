@@ -369,16 +369,18 @@ async def test_timeout_and_cancellation(repo: Path, tmp_path: Path) -> None:
         raise AssertionError("unreachable")
 
     original = h.pipeline.agents
+    planner_timeout = 0.1
 
     def factory(root: Path, runtime: SandboxRuntime, diff: WorkspaceDiff) -> Agents:
+        h.pipeline.stage_timeout = planner_timeout
         agents = original(root, runtime, diff)
         return Agents(AsyncMock(run=hang), agents.coder, agents.tester, agents.reviewer)
 
     h.pipeline.agents = factory
-    h.pipeline.stage_timeout = 0.1
     result = await h.pipeline.run("Timeout")
     assert result.status == "FAILED" and result.stage == "planner"
     assert "TimeoutError" in result.reason
+    planner_timeout = 10
     h.pipeline.stage_timeout = 10
     entered.clear()
     task = asyncio.create_task(h.pipeline.run("Cancel"))

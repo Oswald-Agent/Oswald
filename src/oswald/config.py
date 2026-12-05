@@ -101,6 +101,32 @@ class Settings(BaseSettings):
         description="Model identifier for the Reviewer agent",
     )
 
+    # Turn ceilings
+    planner_max_turns: int = Field(
+        default=15,
+        ge=1,
+        validation_alias="PLANNER_MAX_TURNS",
+        description="Maximum turn count for the Planner agent",
+    )
+    coder_max_turns: int = Field(
+        default=25,
+        ge=1,
+        validation_alias="CODER_MAX_TURNS",
+        description="Maximum turn count for the Coder agent",
+    )
+    tester_max_turns: int = Field(
+        default=35,
+        ge=1,
+        validation_alias="TESTER_MAX_TURNS",
+        description="Maximum turn count for the Tester agent",
+    )
+    reviewer_max_turns: int = Field(
+        default=10,
+        ge=1,
+        validation_alias="REVIEWER_MAX_TURNS",
+        description="Maximum turn count for the Reviewer agent",
+    )
+
     # Backing services
     database_url: str = Field(
         default="postgresql+asyncpg://oswald:oswald@localhost:5432/oswald",

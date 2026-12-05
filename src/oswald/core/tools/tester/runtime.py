@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import hashlib
+import json
 import os
 import stat
 from dataclasses import dataclass
@@ -21,8 +22,10 @@ from oswald.core.tools.coder.read import (
     SHARED_READ_TOOL_DEFINITIONS,
     normalize_workspace_rel_path,
     parse_strict_bool,
+    truncate_output,
     validate_workspace_path,
 )
+from oswald.core.tools.packages import LIST_INSTALLED_PACKAGES_TOOL_DEFINITION
 from oswald.core.vcs.worktree import checkout_file_from_ref
 
 logger = structlog.get_logger(component="tools.tester")
@@ -492,6 +495,213 @@ async def execute_test_command(
     return CommandResult(clean, result.exit_code, output, result.duration_seconds)
 
 
+_HTTP_PROBE_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
+_HTTP_PROBE_SCRIPT = """
+import json, os, signal, socket, subprocess, sys, time, urllib.error, urllib.request
+
+cfg = json.loads(sys.argv[1])
+cmd = cfg["cmd"]
+host = cfg["host"]
+port = int(cfg["port"])
+path = cfg["path"]
+method = cfg["method"]
+headers = cfg.get("headers") or {}
+body = cfg.get("body")
+startup_timeout = float(cfg["startup_timeout"])
+request_timeout = float(cfg["request_timeout"])
+
+out = {"ok": False, "status_code": None, "response_body": "", "error": "", "server_stdout": "", "server_stderr": ""}
+popen_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+if os.name == "posix":
+    popen_kwargs["start_new_session"] = True
+
+proc = subprocess.Popen(cmd, **popen_kwargs)
+try:
+    deadline = time.monotonic() + startup_timeout
+    ready = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out["error"] = f"Server process exited prematurely with code {proc.returncode}"
+            break
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                ready = True
+                break
+        except OSError:
+            time.sleep(0.1)
+    if not ready and not out["error"]:
+        out["error"] = f"Server did not open {host}:{port} within {startup_timeout:g}s"
+    if ready:
+        url = f"http://{host}:{port}{path}"
+        data = body.encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=request_timeout) as resp:
+                out["status_code"] = resp.status
+                out["response_body"] = resp.read(4096).decode("utf-8", errors="replace")
+                out["ok"] = 200 <= resp.status < 400
+        except urllib.error.HTTPError as exc:
+            out["status_code"] = exc.code
+            out["response_body"] = exc.read(4096).decode("utf-8", errors="replace")
+            out["error"] = f"HTTP {exc.code}: {exc.reason}"
+        except Exception as exc:
+            out["error"] = f"HTTP request failed: {exc}"
+finally:
+    if proc.poll() is None:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                proc.terminate()
+        else:
+            proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait(timeout=2.0)
+    try:
+        stdout_b, stderr_b = proc.communicate(timeout=2.0)
+    except Exception:
+        stdout_b, stderr_b = b"", b""
+    out["server_stdout"] = stdout_b.decode("utf-8", errors="replace")[-2048:]
+    out["server_stderr"] = stderr_b.decode("utf-8", errors="replace")[-2048:]
+
+print(json.dumps(out))
+""".strip()
+
+
+@dataclass(frozen=True)
+class HttpProbeResult:
+    """Outcome of a bounded start-wait-request-teardown HTTP server probe."""
+
+    ok: bool
+    status_code: int | None
+    output: str
+
+
+async def run_http_probe(
+    sandbox: SandboxRuntime,
+    server_command: list[str],
+    port: int,
+    *,
+    path: str = "/",
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: str | None = None,
+    host: str = "127.0.0.1",
+    startup_timeout_seconds: float = 15.0,
+    request_timeout_seconds: float = 10.0,
+) -> HttpProbeResult:
+    """Start a server in the sandbox, wait for port readiness, send one HTTP request, and tear down."""
+    clean = [str(part) for part in server_command if str(part).strip()]
+    if not clean:
+        return HttpProbeResult(False, None, "PermissionDenied: server_command must not be empty.")
+
+    if Path(clean[0]).name in {"sh", "bash", "dash", "zsh", "cmd", "powershell", "pwsh"}:
+        return HttpProbeResult(
+            False,
+            None,
+            "PermissionDenied: server_command must be a direct argv list without shell wrappers.",
+        )
+
+    for token in clean:
+        if token in _SHELL_OPERATOR_TOKENS or any(op in token for op in ("|", "&&", "2>&1")):
+            return HttpProbeResult(
+                False,
+                None,
+                f"PermissionDenied: Shell operator '{token}' is not allowed in server_command.",
+            )
+
+    if not (1 <= port <= 65535):
+        return HttpProbeResult(False, None, f"Error: Invalid port {port}; expected 1..65535.")
+
+    norm_method = (method or "GET").strip().upper()
+    if norm_method not in _HTTP_PROBE_METHODS:
+        return HttpProbeResult(
+            False,
+            None,
+            f"Error: Unsupported HTTP method '{method}'. Allowed: {sorted(_HTTP_PROBE_METHODS)}.",
+        )
+
+    norm_path = path if path.startswith("/") else f"/{path}"
+    startup_t = max(1.0, min(60.0, float(startup_timeout_seconds)))
+    request_t = max(1.0, min(60.0, float(request_timeout_seconds)))
+    total_timeout = startup_t + request_t + 10.0
+
+    cfg = {
+        "cmd": clean,
+        "host": host or "127.0.0.1",
+        "port": port,
+        "path": norm_path,
+        "method": norm_method,
+        "headers": headers or {},
+        "body": body,
+        "startup_timeout": startup_t,
+        "request_timeout": request_t,
+    }
+    ci_env = {
+        "CI": "1",
+        "DEBIAN_FRONTEND": "noninteractive",
+        "NO_COLOR": "1",
+        "TERM": "dumb",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": "/tmp/oswald-test-pycache",  # noqa: S108
+    }
+
+    try:
+        res = await sandbox.exec_command(
+            ["python3", "-c", _HTTP_PROBE_SCRIPT, json.dumps(cfg)],
+            timeout_seconds=total_timeout,
+            env=ci_env,
+        )
+    except SandboxTimeoutError as exc:
+        return HttpProbeResult(False, None, f"HTTP probe timed out after {total_timeout:g}s: {exc}")
+    except SandboxError as exc:
+        return HttpProbeResult(False, None, f"Sandbox execution error during HTTP probe: {exc}")
+
+    raw_out = res.stdout.strip()
+    if res.exit_code != 0 and not raw_out:
+        err_text = (res.stderr or "Probe driver failed").strip()
+        return HttpProbeResult(
+            False, None, truncate_output(f"HTTP probe failed (exit {res.exit_code}): {err_text}")
+        )
+
+    try:
+        data = json.loads(raw_out.splitlines()[-1])
+    except (json.JSONDecodeError, IndexError):
+        combined = f"{res.stdout}\n{res.stderr}".strip()
+        return HttpProbeResult(
+            False, None, truncate_output(f"HTTP probe returned non-JSON output:\n{combined}")
+        )
+
+    ok = bool(data.get("ok", False))
+    status_code = data.get("status_code")
+    lines = [
+        f"HTTP Probe: {norm_method} http://{cfg['host']}:{port}{norm_path} -> {'OK' if ok else 'FAILED'}",
+    ]
+    if status_code is not None:
+        lines.append(f"Status: {status_code}")
+    if data.get("error"):
+        lines.append(f"Error: {data['error']}")
+    if data.get("response_body"):
+        lines.append(f"Response Body:\n{data['response_body']}")
+    if not ok:
+        if data.get("server_stderr"):
+            lines.append(f"Server Stderr:\n{data['server_stderr']}")
+        if data.get("server_stdout"):
+            lines.append(f"Server Stdout:\n{data['server_stdout']}")
+
+    return HttpProbeResult(ok, status_code, truncate_output("\n".join(lines)))
+
+
 @dataclass(frozen=True)
 class FileSnapshotInfo:
     """Stored metadata and content for a workspace file."""
@@ -632,6 +842,68 @@ class WorkspaceSnapshot:
 
 TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
     *SHARED_READ_TOOL_DEFINITIONS,
+    LIST_INSTALLED_PACKAGES_TOOL_DEFINITION,
+    ToolDefinition(
+        name="run_http_probe",
+        description=(
+            "Start a temporary local server process in the sandbox, wait for its port to accept connections, "
+            "perform one HTTP request, and tear down the process cleanly. Use this instead of running 'npm start' "
+            "or background servers via run_test_command."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "server_command": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "Argv list to start the server (e.g. ['uvicorn', 'app:app', '--port', '8000'])",
+                },
+                "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "TCP port the server listens on",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "HTTP path to request (default '/')",
+                    "default": "/",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+                    "description": "HTTP method (default 'GET')",
+                    "default": "GET",
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional HTTP request headers",
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Optional HTTP request body",
+                },
+                "startup_timeout_seconds": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 60,
+                    "default": 15.0,
+                    "description": "Seconds to wait for server port readiness",
+                },
+                "request_timeout_seconds": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 60,
+                    "default": 10.0,
+                    "description": "Seconds to wait for HTTP response",
+                },
+            },
+            "required": ["server_command", "port"],
+            "additionalProperties": False,
+        },
+    ),
     ToolDefinition(
         name="write_test_file",
         description=(
