@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from oswald.config import Settings
+from oswald.core.agents.budget import TokenAndCostBudgetGuard
 from oswald.core.agents.coder import CoderAgent
 from oswald.core.agents.planner import PlannerAgent
 from oswald.core.agents.reviewer import ReviewerAgent
@@ -45,6 +46,7 @@ async def run(args: argparse.Namespace) -> int:
     from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
 
     settings = Settings()
+    budget_guard = TokenAndCostBudgetGuard.from_settings(settings)
     client = LiteLLMAdapter(
         api_key=settings.llm_provider_key,
         api_base=settings.llm_base_url,
@@ -64,14 +66,38 @@ async def run(args: argparse.Namespace) -> int:
                 Agent[PlannerInput, PlanSpec], getattr(importlib.import_module(module), name)(root)
             )
         else:
-            planner = PlannerAdapter(PlannerAgent(client, root, model=settings.planner_model))
+            planner = PlannerAdapter(
+                PlannerAgent(
+                    client,
+                    root,
+                    budget_guard=budget_guard,
+                    model=settings.planner_model,
+                )
+            )
         return Agents(
             planner=planner,
             coder=CoderAgent(
-                client, sandbox, diff, root, model=settings.coder_model, max_turns=100
+                client,
+                sandbox,
+                diff,
+                root,
+                budget_guard=budget_guard,
+                model=settings.coder_model,
+                max_turns=100,
             ),
-            tester=TesterAgent(client, sandbox, root, model=settings.tester_model, max_turns=100),
-            reviewer=ReviewerAgent(client, model=settings.reviewer_model),
+            tester=TesterAgent(
+                client,
+                sandbox,
+                root,
+                budget_guard=budget_guard,
+                model=settings.tester_model,
+                max_turns=100,
+            ),
+            reviewer=ReviewerAgent(
+                client,
+                budget_guard=budget_guard,
+                model=settings.reviewer_model,
+            ),
         )
 
     output_dir = await asyncio.to_thread(Path(args.output).resolve)

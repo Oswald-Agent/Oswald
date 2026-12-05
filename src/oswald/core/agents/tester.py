@@ -13,6 +13,7 @@ from typing import Any
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
+from oswald.core.agents.budget import record_budget_usage
 from oswald.core.agents.coder import (
     BudgetGuard,
     EventSink,
@@ -533,6 +534,8 @@ class TesterAgent:
                     "content": f"# Test Report\n\nExecution halted due to LLM failure: {exc}",
                 }
                 break
+
+            record_budget_usage(self.budget_guard, data.task_id, response, model=self.model)
 
             await self.event_sink.emit(
                 RunEvent(

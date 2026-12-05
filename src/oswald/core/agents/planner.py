@@ -11,6 +11,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
 from oswald.config import Settings
+from oswald.core.agents.budget import record_budget_usage
 from oswald.core.agents.coder import (
     BudgetGuard,
     EventSink,
@@ -323,6 +324,8 @@ class PlannerAgent:
                     )
                 )
                 raise
+
+            record_budget_usage(self.budget_guard, input_data.task_id, response, model=self.model)
 
             tool_calls = response.tool_calls or []
             if tool_calls:
