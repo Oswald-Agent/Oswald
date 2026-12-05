@@ -564,3 +564,96 @@ async def test_malformed_tool_call_json_is_retried_and_recovers(
     )
     assert complete.await_count == 2
     assert resp.tool_calls[0].arguments == {"file_path": "app.py"}
+
+
+def test_build_kwargs_applies_prompt_caching_blocks() -> None:
+    adapter = LiteLLMAdapter(api_key="test", enable_prompt_caching=True)
+    req = LLMRequest(
+        model="anthropic/claude-3-5-sonnet",
+        messages=[
+            Message(role=Role.SYSTEM, content="You are an agent."),
+            Message(role=Role.USER, content="Do work.", cache_control="ephemeral"),
+        ],
+    )
+    kwargs = adapter._build_litellm_kwargs(req)
+    assert kwargs["messages"][0]["content"] == [
+        {"type": "text", "text": "You are an agent.", "cache_control": {"type": "ephemeral"}}
+    ]
+    assert kwargs["messages"][1]["content"] == [
+        {"type": "text", "text": "Do work.", "cache_control": {"type": "ephemeral"}}
+    ]
+
+
+async def test_litellm_adapter_streams_text_and_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_stream() -> Any:
+        yield SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content="Hello ", tool_calls=None), finish_reason=None
+                )
+            ],
+            usage=None,
+        )
+        yield SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content="world",
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                id="call_1",
+                                function=SimpleNamespace(name="list_files", arguments='{"dir'),
+                            )
+                        ],
+                    ),
+                    finish_reason=None,
+                )
+            ],
+            usage=None,
+        )
+        yield SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                id=None,
+                                function=SimpleNamespace(name=None, arguments='ectory": "."}'),
+                            )
+                        ],
+                    ),
+                    finish_reason="tool_calls",
+                )
+            ],
+            usage=SimpleNamespace(
+                prompt_tokens=20,
+                completion_tokens=10,
+                total_tokens=30,
+                cache_read_input_tokens=12,
+            ),
+        )
+
+    mock_acompletion = AsyncMock(return_value=fake_stream())
+    monkeypatch.setattr(litellm, "acompletion", mock_acompletion)
+
+    adapter = LiteLLMAdapter(api_key="test", retry_config=RetryConfig(max_retries=0))
+    resp = await adapter.complete(
+        LLMRequest(
+            model="gpt-4o",
+            messages=[Message(role=Role.USER, content="Hi")],
+            stream=True,
+        )
+    )
+    assert resp.content == "Hello world"
+    assert resp.stop_reason == StopReason.TOOL_USE
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].id == "call_1"
+    assert resp.tool_calls[0].name == "list_files"
+    assert resp.tool_calls[0].arguments == {"directory": "."}
+    assert resp.usage.cached_tokens == 12
+    assert resp.provider_metadata["streamed"] is True

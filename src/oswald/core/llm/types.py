@@ -61,6 +61,10 @@ class Message(_ImmutableBase):
         default=None,
         description="Identifier of the tool call this message responds to (tool role only)",
     )
+    cache_control: str | None = Field(
+        default=None,
+        description="Optional prompt caching hint (e.g. 'ephemeral') for static prefixes",
+    )
 
 
 class TokenUsage(_ImmutableBase):
@@ -69,6 +73,11 @@ class TokenUsage(_ImmutableBase):
     prompt_tokens: int = Field(ge=0, default=0, description="Input tokens processed")
     completion_tokens: int = Field(ge=0, default=0, description="Output tokens generated")
     total_tokens: int = Field(ge=0, default=0, description="Total tokens consumed")
+    cached_tokens: int = Field(
+        ge=0,
+        default=0,
+        description="Prompt tokens served from provider prompt cache",
+    )
 
 
 class StopReason(StrEnum):
@@ -130,4 +139,8 @@ class LLMRequest(_ImmutableBase):
     stop_sequences: list[str] = Field(
         default_factory=list,
         description="Optional literal sequences that immediately halt output",
+    )
+    stream: bool = Field(
+        default=False,
+        description="Whether to stream completion chunks from the provider",
     )
