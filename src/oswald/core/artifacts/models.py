@@ -180,9 +180,8 @@ class CodeChanges(BaseArtifact):
                 raise ValueError("COMPLETED CodeChanges requires a non-empty diff")
             if self.escalation is not None:
                 raise ValueError("COMPLETED CodeChanges must not set escalation")
-        elif self.status == "ESCALATED":
-            if not self.escalation or not self.escalation.strip():
-                raise ValueError("ESCALATED CodeChanges requires a non-empty escalation message")
+        elif self.status == "ESCALATED" and (not self.escalation or not self.escalation.strip()):
+            raise ValueError("ESCALATED CodeChanges requires a non-empty escalation message")
 
 
 FindingSource = Literal["tester", "reviewer"]
