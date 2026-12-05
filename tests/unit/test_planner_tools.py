@@ -47,3 +47,23 @@ def test_planner_list_files(sample_workspace: Path) -> None:
 def test_planner_search_code(sample_workspace: Path) -> None:
     output = search_code(sample_workspace, "MAGIC_NUMBER")
     assert "MAGIC_NUMBER = 42" in output
+
+
+@pytest.mark.parametrize("recursive", [True, False])
+def test_empty_worktree_hides_git_pointer(tmp_path: Path, recursive: bool) -> None:
+    """A worktree's .git file must not make an empty application look populated."""
+    (tmp_path / ".git").write_text("gitdir: /source/.git/worktrees/task\n", encoding="utf-8")
+
+    assert list_files(tmp_path, recursive=recursive) == "No files found."
+    assert search_code(tmp_path, "gitdir") == "No matches found for 'gitdir'."
+
+
+def test_planner_rejects_original_checkout_path(tmp_path: Path) -> None:
+    """Guidance changes must preserve isolation from the original repository."""
+    source = tmp_path / "source"
+    source.mkdir()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    with pytest.raises(PermissionError, match="outside workspace"):
+        list_files(worktree, str(source))

@@ -100,6 +100,12 @@ class PlannerAgent:
         user_parts = [
             f"# Planning Request for Task {input_data.task_id} (Attempt {input_data.attempt})",
             f"## Request / Problem Statement\n{input_data.prompt}",
+            "## Workspace\n"
+            "All tool paths are relative to the isolated task worktree. "
+            "Use list_files(directory='.') to inspect its root. "
+            "Do not inspect the original repository or follow .git pointers outside the worktree. "
+            "An empty listing is valid for a new application: plan the files to create "
+            "instead of searching for another repository.",
         ]
         if input_data.context:
             user_parts.append(f"## Additional Context\n{input_data.context}")
@@ -256,10 +262,24 @@ class PlannerAgent:
         schema_retries = 0
         final_draft: dict[str, Any] | None = None
         tool_call_history: dict[str, tuple[int, str, str]] = {}
+        final_turn = False
 
         for turn in range(1, self.max_turns + 1):
             self.budget_guard.check(input_data.task_id)
             messages = compact_tool_history(messages, tool_call_history, turn)
+            final_turn = turn == self.max_turns
+            if final_turn:
+                messages.append(
+                    Message(
+                        role=Role.USER,
+                        content=(
+                            "Workspace inspection is finished. No tools are available on this "
+                            "final turn. Return the final PlanSpec JSON using the request and "
+                            "evidence already gathered. For an empty workspace, plan new files; "
+                            "include open questions only for essential unresolved requirements."
+                        ),
+                    )
+                )
 
             try:
                 response = await complete(
@@ -267,7 +287,7 @@ class PlannerAgent:
                     LLMRequest(
                         model=self.model,
                         messages=messages,
-                        tools=PLANNER_TOOL_DEFINITIONS,
+                        tools=[] if final_turn else PLANNER_TOOL_DEFINITIONS,
                         temperature=0.2,
                     ),
                     turn=turn,
@@ -287,6 +307,10 @@ class PlannerAgent:
 
             tool_calls = response.tool_calls or []
             if tool_calls:
+                if final_turn:
+                    # A provider may still return tools despite receiving none. Never
+                    # spend the reserved finalization turn on further inspection.
+                    break
                 messages.append(
                     Message(
                         role=Role.ASSISTANT,
@@ -392,7 +416,9 @@ class PlannerAgent:
             acceptance_criteria=[],
             has_open_questions=True,
             open_questions=[
-                "Model output could not be parsed into a structured PlanSpec; review required."
+                "Planner exhausted its turn limit without returning a valid PlanSpec; review required."
+                if final_turn
+                else "Model output could not be parsed into a structured PlanSpec; review required."
             ],
             content=f"# Specification for {input_data.task_id}\n\n## Request\n{input_data.prompt}\n",
         )

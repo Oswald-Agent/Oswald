@@ -207,3 +207,86 @@ async def test_planner_agent_fallback_on_unrecoverable_response(workspace: Path)
     assert spec.has_open_questions is True
     assert len(spec.open_questions) > 0
     assert "task-004" in spec.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_turns", [1, 15])
+async def test_planner_reserves_final_turn_for_empty_workspace_plan(
+    tmp_path: Path, max_turns: int
+) -> None:
+    """Repeated inspection must leave a tool-free request to produce the plan."""
+    (tmp_path / ".git").write_text("gitdir: /source/.git/worktrees/task\n", encoding="utf-8")
+    llm = FakeLLMClient()
+    for turn in range(1, max_turns):
+        llm.enqueue(
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(id=f"call-{turn}", name="list_files", arguments={"directory": "."})
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            )
+        )
+    llm.enqueue_text(
+        json.dumps(
+            {
+                "summary": "Create a ToDo app",
+                "target_files": ["index.html"],
+                "tasks": [
+                    {
+                        "step": 1,
+                        "description": "Create the interactive app",
+                        "target_file": "index.html",
+                        "action": "create",
+                    }
+                ],
+                "acceptance_criteria": ["Users can add and complete tasks"],
+                "has_open_questions": False,
+                "open_questions": [],
+                "content": "# ToDo app\nCreate a browser application in the empty repository.",
+            }
+        )
+    )
+
+    spec = await PlannerAgent(llm=llm, workspace_root=tmp_path, max_turns=max_turns).run(
+        PlannerInput(task_id="empty-worktree", prompt="Create a ToDo app")
+    )
+
+    assert not spec.has_open_questions
+    assert spec.tasks[0].action == "create"
+    assert llm.call_count == max_turns
+    assert llm.requests[-1].tools == []
+    assert "No tools are available" in llm.requests[-1].messages[-1].content
+    assert "All tool paths are relative" in llm.requests[0].messages[1].content
+    tool_results = [m for m in llm.requests[-1].messages if m.role == "tool"]
+    assert len(tool_results) == max_turns - 1
+    assert all(
+        m.content == "No files found."
+        or m.content.startswith("[Historical list_files output")
+        for m in tool_results
+    )
+    if max_turns > 1:
+        assert tool_results[-1].content == "No files found."
+
+
+@pytest.mark.asyncio
+async def test_planner_reports_turn_exhaustion_when_provider_ignores_finalization(
+    workspace: Path,
+) -> None:
+    llm = FakeLLMClient()
+    llm.enqueue(
+        LLMResponse(
+            tool_calls=[
+                ToolCall(id="unexpected-tool", name="list_files", arguments={"directory": "."})
+            ],
+            stop_reason=StopReason.TOOL_USE,
+        )
+    )
+    sink = InMemoryEventSink()
+    spec = await PlannerAgent(llm=llm, workspace_root=workspace, max_turns=1, event_sink=sink).run(
+        PlannerInput(task_id="turn-limit", prompt="Create a ToDo app")
+    )
+
+    assert spec.has_open_questions
+    assert "turn limit" in spec.open_questions[0]
+    assert llm.call_count == 1
+    assert not any(e.event_type == "planner.tool_call" for e in sink.events)
