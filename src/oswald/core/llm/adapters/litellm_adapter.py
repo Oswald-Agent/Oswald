@@ -8,6 +8,7 @@ Vendor coupling boundary: this is the ONLY file that imports litellm.
 import asyncio
 import json
 import math
+import os
 import random
 import time
 from collections.abc import Awaitable, Callable
@@ -120,6 +121,8 @@ class LiteLLMAdapter:
         run_id: str = "",
         timeout_seconds: float = 90,
         min_request_interval_seconds: float = 0,
+        default_stream: bool | None = None,
+        enable_prompt_caching: bool | None = None,
     ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
@@ -127,6 +130,16 @@ class LiteLLMAdapter:
             raise ValueError("min_request_interval_seconds must be finite and nonnegative")
         self._timeout_seconds = timeout_seconds
         self._min_request_interval_seconds = min_request_interval_seconds
+        self._default_stream = (
+            default_stream
+            if default_stream is not None
+            else os.getenv("OSWALD_LLM_STREAM", "").lower() in {"1", "true", "yes"}
+        )
+        self._enable_prompt_caching = (
+            enable_prompt_caching
+            if enable_prompt_caching is not None
+            else os.getenv("OSWALD_LLM_PROMPT_CACHING", "").lower() in {"1", "true", "yes"}
+        )
         self._request_lock = asyncio.Lock()
         self._last_request_started: float | None = None
         self._api_key = api_key
@@ -166,8 +179,14 @@ class LiteLLMAdapter:
                 )
                 async with asyncio.timeout(self._timeout_seconds):
                     raw = await litellm.acompletion(**kwargs)
-                elapsed = time.monotonic() - start
-                response = self._translate_response(raw, request.model, elapsed)
+                    if kwargs.get("stream"):
+                        response = await self._consume_stream(raw, request.model, start)
+                        elapsed = response.provider_metadata.get(
+                            "elapsed_seconds", time.monotonic() - start
+                        )
+                    else:
+                        elapsed = time.monotonic() - start
+                        response = self._translate_response(raw, request.model, elapsed)
 
                 logger.debug(
                     "llm.completion.success",
@@ -217,7 +236,10 @@ class LiteLLMAdapter:
         )
 
     def _build_litellm_kwargs(self, request: LLMRequest) -> dict[str, Any]:
-        messages = [self._translate_message(m) for m in request.messages]
+        messages = [
+            self._translate_message(m, auto_cache=self._enable_prompt_caching)
+            for m in request.messages
+        ]
 
         kwargs: dict[str, Any] = {
             "model": request.model,
@@ -228,6 +250,10 @@ class LiteLLMAdapter:
             "timeout": self._timeout_seconds,
             "num_retries": 0,
         }
+
+        if request.stream or self._default_stream:
+            kwargs["stream"] = True
+            kwargs["stream_options"] = {"include_usage": True}
 
         # V4 defaults to thinking, which requires replaying reasoning_content across tools.
         # This bounded pipeline uses ordinary content/tool messages, so request non-thinking mode.
@@ -246,8 +272,23 @@ class LiteLLMAdapter:
         return kwargs
 
     @staticmethod
-    def _translate_message(msg: Message) -> dict[str, Any]:
-        result: dict[str, Any] = {"role": msg.role.value, "content": msg.content}
+    def _translate_message(msg: Message, *, auto_cache: bool = False) -> dict[str, Any]:
+        cache_type = msg.cache_control
+        if cache_type is None and auto_cache and msg.role.value == "system":
+            cache_type = "ephemeral"
+
+        if cache_type and msg.content:
+            content_payload: Any = [
+                {
+                    "type": "text",
+                    "text": msg.content,
+                    "cache_control": {"type": cache_type},
+                }
+            ]
+        else:
+            content_payload = msg.content
+
+        result: dict[str, Any] = {"role": msg.role.value, "content": content_payload}
 
         if msg.tool_calls:
             result["tool_calls"] = [
@@ -341,11 +382,7 @@ class LiteLLMAdapter:
         stop_reason = _STOP_REASON_MAP.get(finish, StopReason.UNKNOWN)
 
         usage_data = getattr(raw, "usage", None)
-        usage = TokenUsage(
-            prompt_tokens=getattr(usage_data, "prompt_tokens", 0) or 0,
-            completion_tokens=getattr(usage_data, "completion_tokens", 0) or 0,
-            total_tokens=getattr(usage_data, "total_tokens", 0) or 0,
-        )
+        usage = LiteLLMAdapter._extract_usage(usage_data)
 
         return LLMResponse(
             content=content,
@@ -356,6 +393,113 @@ class LiteLLMAdapter:
             provider_metadata={
                 "elapsed_seconds": round(elapsed, 3),
                 "raw_finish_reason": finish,
+                "usage_available": (
+                    getattr(usage_data, "prompt_tokens", None) is not None
+                    and getattr(usage_data, "completion_tokens", None) is not None
+                ),
+            },
+        )
+
+    @staticmethod
+    def _extract_usage(usage_data: Any) -> TokenUsage:
+        cached = getattr(usage_data, "cache_read_input_tokens", None)
+        if cached is None:
+            details = getattr(usage_data, "prompt_tokens_details", None)
+            cached = getattr(details, "cached_tokens", 0) if details is not None else 0
+        return TokenUsage(
+            prompt_tokens=getattr(usage_data, "prompt_tokens", 0) or 0,
+            completion_tokens=getattr(usage_data, "completion_tokens", 0) or 0,
+            total_tokens=getattr(usage_data, "total_tokens", 0) or 0,
+            cached_tokens=cached or 0,
+        )
+
+    @staticmethod
+    async def _consume_stream(raw_stream: Any, model: str, start: float) -> LLMResponse:
+        content_parts: list[str] = []
+        tool_buffers: dict[int, dict[str, str]] = {}
+        finish = ""
+        usage_data: Any = None
+
+        async for chunk in raw_stream:
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                usage_data = chunk_usage
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            choice = choices[0]
+            if getattr(choice, "finish_reason", None):
+                finish = choice.finish_reason
+            delta = getattr(choice, "delta", None)
+            if delta is None:
+                continue
+            delta_content = getattr(delta, "content", None)
+            if isinstance(delta_content, str) and delta_content:
+                content_parts.append(delta_content)
+            raw_tcs = getattr(delta, "tool_calls", None)
+            if raw_tcs:
+                for tc in raw_tcs:
+                    idx = getattr(tc, "index", 0) or 0
+                    buf = tool_buffers.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if getattr(tc, "id", None):
+                        buf["id"] = tc.id
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        if getattr(fn, "name", None):
+                            buf["name"] += fn.name
+                        if getattr(fn, "arguments", None):
+                            buf["arguments"] += fn.arguments
+
+        tool_calls: list[ToolCall] = []
+        for idx in sorted(tool_buffers):
+            buf = tool_buffers[idx]
+            tc_id = buf["id"]
+            tc_name = buf["name"]
+            if not tc_id.strip():
+                raise LLMProviderError(
+                    "Malformed streamed tool call from model: missing tool call id",
+                    model=model,
+                    is_retryable=True,
+                )
+            if not tc_name.strip():
+                raise LLMProviderError(
+                    f"Malformed streamed tool call '{tc_id}' from model: missing function name",
+                    model=model,
+                    is_retryable=True,
+                )
+            stripped_args = buf["arguments"].strip()
+            if not stripped_args:
+                parsed_args: Any = {}
+            else:
+                try:
+                    parsed_args = json.loads(stripped_args)
+                except json.JSONDecodeError as exc:
+                    raise LLMProviderError(
+                        f"Malformed JSON arguments in streamed tool call '{tc_name}' ({tc_id}): {exc}",
+                        model=model,
+                        is_retryable=True,
+                    ) from exc
+            if not isinstance(parsed_args, dict):
+                raise LLMProviderError(
+                    f"Invalid arguments type in streamed tool call '{tc_name}' ({tc_id})",
+                    model=model,
+                    is_retryable=True,
+                )
+            tool_calls.append(ToolCall(id=tc_id, name=tc_name, arguments=parsed_args))
+
+        elapsed = time.monotonic() - start
+        stop_reason = _STOP_REASON_MAP.get(finish, StopReason.UNKNOWN)
+        usage = LiteLLMAdapter._extract_usage(usage_data)
+        return LLMResponse(
+            content="".join(content_parts),
+            tool_calls=tool_calls,
+            stop_reason=stop_reason,
+            usage=usage,
+            model=model,
+            provider_metadata={
+                "elapsed_seconds": round(elapsed, 3),
+                "raw_finish_reason": finish,
+                "streamed": True,
                 "usage_available": (
                     getattr(usage_data, "prompt_tokens", None) is not None
                     and getattr(usage_data, "completion_tokens", None) is not None
