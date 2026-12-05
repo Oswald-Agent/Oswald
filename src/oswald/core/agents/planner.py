@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -20,6 +21,7 @@ from oswald.core.agents.coder import (
 )
 from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
+from oswald.core.agents.tool_batching import execute_tool_calls_batched
 from oswald.core.artifacts.models import DependencySpec, PlanSpec, TaskItem
 from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
@@ -338,7 +340,7 @@ class PlannerAgent:
                     )
                 )
 
-                for tc in tool_calls:
+                async def _run_planner_tool(tc: ToolCall) -> str:
                     await self.event_sink.emit(
                         RunEvent(
                             task_id=input_data.task_id,
@@ -349,10 +351,14 @@ class PlannerAgent:
                         )
                     )
                     with tool_call(tc.name) as tool:
-                        tool_output = self._execute_read_only_tool(tc)
+                        tool_output = await asyncio.to_thread(self._execute_read_only_tool, tc)
                         tool.success = not tool_output.startswith(
                             ("Error:", "Tool Execution Error")
                         )
+                    return tool_output
+
+                outputs = await execute_tool_calls_batched(tool_calls, _run_planner_tool)
+                for tc, tool_output in zip(tool_calls, outputs, strict=True):
                     target_arg = (
                         tc.arguments.get("file_path")
                         or tc.arguments.get("query")
