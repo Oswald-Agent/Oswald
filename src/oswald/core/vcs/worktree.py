@@ -6,11 +6,14 @@ filesystem collision or lock contention.
 """
 
 import asyncio
+import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -20,6 +23,45 @@ from oswald.core.vcs.exceptions import WorktreeError
 from oswald.core.vcs.models import DiffResult, WorktreeContext
 
 _TASK_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_\-\.]+$")
+_DIFF_EXCLUDES = (
+    ":!.oswald",
+    ":!.venv",
+    ":!node_modules",
+    ":(exclude)__pycache__",
+    ":!.pytest_cache",
+)
+_IGNORED_DIFF_PREFIXES = (
+    ".oswald",
+    ".venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+)
+
+
+def _handle_rmtree_exc(func: Callable[[str], object], path: str, exc: BaseException) -> None:
+    """Clear read-only attribute on Windows PermissionError and retry removal."""
+    if isinstance(exc, PermissionError):
+        with suppress(OSError):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+            return
+    raise exc
+
+
+def _rmtree_windows_safe(path: Path, retries: int = 3, delay_seconds: float = 0.1) -> None:
+    """Remove a directory tree with read-only handling and brief retries for Windows locks."""
+    for attempt in range(retries):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path, onexc=_handle_rmtree_exc)
+            return
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(delay_seconds)
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
 
 
 class WorktreeManager:
@@ -164,7 +206,7 @@ class WorktreeManager:
                 check=False,
             )
             if worktree_path.exists():
-                shutil.rmtree(worktree_path, ignore_errors=True)
+                await asyncio.to_thread(_rmtree_windows_safe, worktree_path)
             await self._run_git(["branch", "-D", branch_name], check=False)
             raise WorktreeError(
                 f"Failed to create worktree for task '{task_id}': {exc.message}",
@@ -236,24 +278,25 @@ class WorktreeManager:
         if not target_base:
             target_base = "HEAD"
 
-        # Intent-to-add so git diff includes newly added files, excluding internal .oswald directory
-        await self._run_git(["add", "-N", "--", ".", ":!.oswald"], cwd=worktree_path, check=False)
+        # Intent-to-add so git diff includes newly added files, excluding internal/dependency dirs
+        await self._run_git(["add", "-N", "--", ".", *_DIFF_EXCLUDES], cwd=worktree_path, check=False)
 
         # Capture raw unified diff against the base commit
         _, diff_text, _ = await self._run_git(
-            ["diff", target_base, "--", ".", ":!.oswald"],
+            ["diff", target_base, "--", ".", *_DIFF_EXCLUDES],
             cwd=worktree_path,
         )
 
         # Capture file names
         _, name_list, _ = await self._run_git(
-            ["diff", "--name-only", target_base, "--", ".", ":!.oswald"],
+            ["diff", "--name-only", target_base, "--", ".", *_DIFF_EXCLUDES],
             cwd=worktree_path,
         )
         files_changed = [
             f.strip()
             for f in name_list.splitlines()
-            if f.strip() and not f.strip().startswith(".oswald")
+            if f.strip()
+            and f.strip().replace("\\", "/").split("/", 1)[0] not in _IGNORED_DIFF_PREFIXES
         ]
 
         return DiffResult(
@@ -291,9 +334,10 @@ class WorktreeManager:
             check=False,
         )
 
-        # Filesystem fallback if git worktree remove left artifacts
+        # Filesystem fallback if git worktree remove left artifacts (e.g., Windows file locks)
         if worktree_path.exists():
-            shutil.rmtree(worktree_path, ignore_errors=True)
+            await asyncio.to_thread(_rmtree_windows_safe, worktree_path)
+            await self._run_git(["worktree", "prune"], check=False)
 
         # Delete task branch
         if delete_branch:
