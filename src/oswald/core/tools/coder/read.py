@@ -175,6 +175,8 @@ def list_files(
         for root, dirs, files in os.walk(target_dir):
             dirs[:] = [d for d in dirs if d not in excluded_dirs]
             for file in files:
+                if file in excluded_dirs:
+                    continue
                 full = Path(root) / file
                 rel = full.relative_to(ws).as_posix()
                 matched.append(rel)
@@ -236,6 +238,8 @@ def search_code(
     for root, dirs, files in os.walk(ws):
         dirs[:] = [d for d in dirs if d not in excluded_dirs]
         for file in files:
+            if file in excluded_dirs:
+                continue
             if file_pattern and not fnmatch.fnmatch(file, file_pattern):
                 continue
             full_path = Path(root) / file
