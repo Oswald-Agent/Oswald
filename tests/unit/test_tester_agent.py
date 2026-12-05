@@ -1290,3 +1290,105 @@ async def test_execute_test_command_rejects_shell_pipes_pre_exec(
     assert result.exit_code == 1
     assert "PermissionDenied" in result.output
     assert sandbox.executed_commands == []
+
+
+def test_tester_default_max_turns_capped_at_35(workspace: Path) -> None:
+    agent = TesterAgent(
+        FakeLLMClient(),
+        FakeSandboxRuntime(SandboxConfig(task_id="t-1", workspace_path=workspace)),
+        workspace,
+    )
+    assert agent.max_turns == 35
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_fragment"),
+    [
+        ("import subprocess; subprocess.run(['pip', 'install', 'flask'])", "offline sandbox"),
+        ("import ensurepip; ensurepip.bootstrap()", "offline sandbox"),
+        ("import subprocess; subprocess.run(['node', '--version'])", "python -c subprocess"),
+        ("import os; os.system('pytest')", "python -c subprocess"),
+    ],
+)
+async def test_tester_blocks_python_c_subprocess_and_pip_bypasses(
+    workspace: Path, code: str, expected_fragment: str
+) -> None:
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-1", workspace_path=workspace))
+    await sandbox.start()
+    agent = TesterAgent(FakeLLMClient(), sandbox, workspace)
+    output, success, result = await agent._execute_tool(
+        ToolCall(
+            id="bypass",
+            name="run_diagnostic_command",
+            arguments={"command": ["python3", "-c", code]},
+        ),
+        set(),
+    )
+    assert not success and result is None
+    assert expected_fragment in output
+    assert sandbox.executed_commands == []
+
+
+async def test_diagnostic_command_nonzero_exit_does_not_trip_circuit_breaker(
+    workspace: Path,
+) -> None:
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-1", workspace_path=workspace))
+    for _ in range(4):
+        sandbox.queue_response(exit_code=1, stdout="not found")
+    sandbox.queue_response(exit_code=0, stdout="Ran 1 test in 0.001s\n\nOK")
+    await sandbox.start()
+
+    for i in range(4):
+        llm.enqueue(
+            LLMResponse(
+                stop_reason=StopReason.TOOL_USE,
+                tool_calls=[
+                    ToolCall(
+                        id=f"diag-{i}",
+                        name="run_diagnostic_command",
+                        arguments={"command": ["which", "node"]},
+                    )
+                ],
+            )
+        )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="run-1",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-m", "unittest"]},
+                )
+            ],
+        )
+    )
+    llm.enqueue_text('{"status": "COMPLETED", "content": "Diagnostics probed cleanly."}')
+    result = await TesterAgent(llm, sandbox, workspace).run(_input())
+    assert result.passed and result.tests_run == 1
+    assert "Circuit breaker tripped" not in result.content
+
+
+async def test_per_tool_circuit_breaker_trips_with_varying_arguments(workspace: Path) -> None:
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-1", workspace_path=workspace))
+    await sandbox.start()
+
+    for i in range(4):
+        llm.enqueue(
+            LLMResponse(
+                stop_reason=StopReason.TOOL_USE,
+                tool_calls=[
+                    ToolCall(
+                        id=f"read-{i}",
+                        name="read_file_range",
+                        arguments={"file_path": f"missing_{i}.py", "start_line": 1, "end_line": 10},
+                    )
+                ],
+            )
+        )
+
+    result = await TesterAgent(llm, sandbox, workspace).run(_input())
+    assert not result.passed
+    assert "Circuit breaker tripped" in result.content

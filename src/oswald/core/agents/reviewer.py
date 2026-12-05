@@ -232,6 +232,7 @@ class ReviewerAgent:
             or bool(test_results.execution_error)
             or test_results.exit_code != 0
             or test_results.tests_failed > 0
+            or test_results.tests_run <= 0
         )
         if review.verdict == "APPROVED" and failing_tests:
             blocking = list(review.blocking_issues)
