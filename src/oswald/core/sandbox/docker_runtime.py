@@ -11,6 +11,7 @@ Launches and manages task-scoped Docker containers with restricted capabilities:
 import asyncio
 import os
 import shutil
+import tempfile
 import time
 from collections.abc import Sequence
 from contextlib import suppress
@@ -193,6 +194,7 @@ class DockerSandboxRuntime:
         self._docker_bin = docker_bin or shutil.which("docker") or "docker"
         self._workspace_path = Path(config.workspace_path).resolve()
         self._status: SandboxStatus = SandboxStatus.PENDING
+        self._empty_git_file: Path | None = None
         self._log = structlog.get_logger(
             component="sandbox.docker",
             task_id=config.task_id,
@@ -382,10 +384,12 @@ class DockerSandboxRuntime:
         # Mask /workspace/.git to eliminate host Git hook tampering.
         # In a git worktree, /workspace/.git is a pointer file; mounting tmpfs directly
         # onto a file fails in runc with ENOTDIR. For files, mask with a read-only bind mount
-        # of /dev/null. When .git is a directory or absent, mask with an empty read-only tmpfs.
+        # of an empty host file (cross-platform, unlike /dev/null on Windows).
+        # When .git is a directory or absent, mask with an empty read-only tmpfs.
         git_target = self._workspace_path / ".git"
         if git_target.is_file():
-            run_args.extend(["-v", "/dev/null:/workspace/.git:ro"])
+            empty_git_file = self._ensure_empty_git_file()
+            run_args.extend(["-v", f"{empty_git_file}:/workspace/.git:ro"])
         else:
             run_args.extend(["--tmpfs", "/workspace/.git:ro"])
 
@@ -449,14 +453,16 @@ class DockerSandboxRuntime:
                 check=False,
                 logs_dir=logs_dir,
             )
-        except (SandboxTimeoutError, SandboxError, asyncio.CancelledError) as exc:
+        except SandboxTimeoutError:
+            # Keep the container running on a single command timeout so subsequent
+            # agent tool calls can recover instead of hitting ContainerNotRunningError.
+            raise SandboxTimeoutError(
+                f"Command timed out after {timeout_seconds}s: {' '.join(cmd)}",
+                task_id=self._config.task_id,
+            ) from None
+        except (SandboxError, asyncio.CancelledError):
             await self._run_docker(["kill", self.container_name], check=False)
             self._status = SandboxStatus.FAILED
-            if isinstance(exc, SandboxTimeoutError):
-                raise SandboxTimeoutError(
-                    f"Command timed out after {timeout_seconds}s: {' '.join(cmd)}",
-                    task_id=self._config.task_id,
-                ) from None
             raise
         duration = time.perf_counter() - start_time
 
@@ -479,12 +485,30 @@ class DockerSandboxRuntime:
             duration_seconds=duration,
         )
 
+    def _ensure_empty_git_file(self) -> Path:
+        """Create and return an empty host file used to mask worktree .git files."""
+        if self._empty_git_file is not None and self._empty_git_file.exists():
+            return self._empty_git_file
+
+        if self._config.report_dir is not None:
+            candidate = self._config.report_dir / ".empty_git"
+        else:
+            candidate = Path(tempfile.gettempdir()) / f"oswald-empty-git-{self._config.task_id}"
+
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        candidate.write_bytes(b"")
+        self._empty_git_file = candidate
+        return candidate
+
     async def stop(self) -> None:
         """Terminate and remove the sandbox container."""
         self._log.info("sandbox.stopping", container=self.container_name)
         exit_code, _, stderr = await self._run_docker(
             ["rm", "-f", self.container_name], check=False
         )
+        if self._empty_git_file is not None and self._config.report_dir is None:
+            with suppress(OSError):
+                self._empty_git_file.unlink(missing_ok=True)
         if exit_code != 0 and "no such container" not in stderr.lower():
             self._status = SandboxStatus.FAILED
             raise SandboxError(

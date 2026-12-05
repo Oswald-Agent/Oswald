@@ -319,3 +319,59 @@ async def test_create_worktree_failure_rollback_task_scoped_without_prune(
     )
     # Verify global prune was NEVER called during rollback
     assert not any(cmd[:2] == ["worktree", "prune"] for cmd in executed_git_commands)
+
+
+async def test_get_diff_excludes_venv_and_node_modules(manager: WorktreeManager) -> None:
+    """get_diff ignores .venv and node_modules directories inside the worktree."""
+    ctx = await manager.create_worktree("task-deps-exclude")
+
+    (ctx.worktree_path / "src" / "app.py").write_text(
+        "def run():\n    return 123\n", encoding="utf-8"
+    )
+    venv_pkg = ctx.worktree_path / ".venv" / "lib" / "pkg.py"
+    venv_pkg.parent.mkdir(parents=True)
+    venv_pkg.write_text("X = 1\n", encoding="utf-8")
+
+    nm_pkg = ctx.worktree_path / "node_modules" / "pkg" / "index.js"
+    nm_pkg.parent.mkdir(parents=True)
+    nm_pkg.write_text("module.exports = 1;\n", encoding="utf-8")
+
+    diff_result = await manager.get_diff("task-deps-exclude")
+    normalized = [f.replace("\\", "/") for f in diff_result.files_changed]
+    assert "src/app.py" in normalized
+    assert not any(f.startswith(".venv") for f in normalized)
+    assert not any(f.startswith("node_modules") for f in normalized)
+    assert "module.exports" not in diff_result.diff
+
+    await manager.remove_worktree("task-deps-exclude")
+
+
+async def test_remove_worktree_fallback_handles_readonly_and_prunes(
+    manager: WorktreeManager,
+) -> None:
+    """Fallback rmtree removes read-only files and runs git worktree prune when remove leaves dir."""
+    import os
+    import stat
+
+    task_id = "task-fallback-prune"
+    ctx = await manager.create_worktree(task_id)
+    ro_file = ctx.worktree_path / "readonly.txt"
+    ro_file.write_text("locked", encoding="utf-8")
+    os.chmod(ro_file, stat.S_IREAD)
+
+    executed_git_commands: list[list[str]] = []
+    original_run_git = manager._run_git
+
+    async def fake_remove_leaves_dir(
+        args: list[str], check: bool = True, cwd: Path | None = None
+    ) -> tuple[int, str, str]:
+        executed_git_commands.append(list(args))
+        if args[:3] == ["worktree", "remove", "--force"]:
+            return 1, "", "simulated lock"
+        return await original_run_git(args, check=check, cwd=cwd)
+
+    manager._run_git = fake_remove_leaves_dir  # type: ignore[assignment]
+    await manager.remove_worktree(task_id)
+
+    assert not ctx.worktree_path.exists()
+    assert any(cmd[:2] == ["worktree", "prune"] for cmd in executed_git_commands)

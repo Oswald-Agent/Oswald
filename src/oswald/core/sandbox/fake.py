@@ -3,6 +3,7 @@
 import asyncio
 import os
 import signal
+import sys
 import time
 from collections import deque
 from contextlib import suppress
@@ -30,10 +31,24 @@ class FakeSandboxRuntime:
 
     @staticmethod
     async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        if sys.platform == "win32":
+            if proc.returncode is None and proc.pid is not None:
+                with suppress(OSError, ValueError):
+                    killer = await asyncio.create_subprocess_exec(
+                        "taskkill",
+                        "/F",
+                        "/T",
+                        "/PID",
+                        str(proc.pid),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await killer.wait()
+        elif hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
         if proc.returncode is None:
-            with suppress(ProcessLookupError):
+            with suppress(ProcessLookupError, OSError):
                 proc.kill()
         with suppress(Exception):
             await proc.wait()
