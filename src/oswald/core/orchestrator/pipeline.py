@@ -145,7 +145,9 @@ class _DeferredSandboxRuntime:
     async def __aenter__(self) -> SandboxRuntime:
         return await self._require().__aenter__()
 
-    async def __aexit__(self, *args: object) -> None:
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: Any
+    ) -> None:
         await self._require().__aexit__(*args)
 
 
