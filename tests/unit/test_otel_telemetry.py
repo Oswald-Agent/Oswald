@@ -62,6 +62,7 @@ async def test_otel_records_agent_llm_and_tool_spans_and_metrics() -> None:
     assert agent_span.attributes["oswald.agent.tokens_out"] == 25
 
     metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
     metric_names = {
         m.name
         for rm in metrics_data.resource_metrics
