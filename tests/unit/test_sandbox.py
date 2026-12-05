@@ -241,11 +241,16 @@ async def test_docker_sandbox_masks_git_directory_with_tmpfs(
 async def test_docker_sandbox_masks_git_worktree_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Docker runtime masks worktree pointer file with read-only /dev/null bind mount."""
+    """Docker runtime masks worktree pointer file with a read-only empty host file bind mount."""
     workspace = tmp_path / "workspace_wt"
     workspace.mkdir()
     (workspace / ".git").write_text("gitdir: /host/repo/.git/worktrees/wt\n")
-    config = SandboxConfig(task_id="task-mask-file", workspace_path=workspace)
+    report_dir = tmp_path / "report"
+    config = SandboxConfig(
+        task_id="task-mask-file",
+        workspace_path=workspace,
+        report_dir=report_dir,
+    )
     runtime = DockerSandboxRuntime(config=config)
 
     calls: list[list[str]] = []
@@ -260,7 +265,10 @@ async def test_docker_sandbox_masks_git_worktree_file(
 
     run_cmd = next(c for c in calls if c[0] == "run")
     assert "-v" in run_cmd
-    assert "/dev/null:/workspace/.git:ro" in run_cmd
+    expected_empty_git = report_dir / ".empty_git"
+    assert expected_empty_git.is_file()
+    assert expected_empty_git.read_bytes() == b""
+    assert f"{expected_empty_git}:/workspace/.git:ro" in run_cmd
 
 
 async def test_docker_sandbox_mounts_host_package_caches_read_only(
@@ -393,11 +401,11 @@ def test_stream_collector_total_output_exceeded(tmp_path: Path) -> None:
         collector.feed(b"x" * 60)
 
 
-async def test_docker_sandbox_exec_timeout_kills_container(
+async def test_docker_sandbox_exec_timeout_keeps_container_running(
     sample_config: SandboxConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SandboxTimeoutError during exec_command terminates container to stop runaway processes."""
+    """SandboxTimeoutError during exec_command preserves container status so agents can recover."""
     runtime = DockerSandboxRuntime(config=sample_config)
     runtime._status = SandboxStatus.RUNNING
 
@@ -416,8 +424,8 @@ async def test_docker_sandbox_exec_timeout_kills_container(
     with pytest.raises(SandboxTimeoutError):
         await runtime.exec_command(["sleep", "100"])
 
-    assert runtime.status == SandboxStatus.FAILED
-    assert any("kill" in c and runtime.container_name in c for c in calls)
+    assert runtime.status == SandboxStatus.RUNNING
+    assert not any("kill" in c and runtime.container_name in c for c in calls)
 
 
 async def test_fake_sandbox_timeout_kills_process(sample_config: SandboxConfig) -> None:
@@ -528,7 +536,7 @@ async def test_fake_sandbox_timeout_and_stop_kill_child_processes(
 
     script = (
         "import subprocess, sys, time\n"
-        f"subprocess.Popen([sys.executable, '-c', 'import pathlib, time; p = pathlib.Path(\"{marker_file}\");\\nwhile True:\\n p.write_text(str(time.time())); time.sleep(0.02)'])\n"
+        f"subprocess.Popen([sys.executable, '-c', 'import pathlib, time; p = pathlib.Path(\"{marker_file.as_posix()}\");\\nwhile True:\\n p.write_text(str(time.time())); time.sleep(0.02)'])\n"
         "time.sleep(10)\n"
     )
 
@@ -543,7 +551,7 @@ async def test_fake_sandbox_timeout_and_stop_kill_child_processes(
     marker_file2 = sample_config.workspace_path / "child_heartbeat2.txt"
     script2 = (
         "import subprocess, sys, time\n"
-        f"subprocess.Popen([sys.executable, '-c', 'import pathlib, time; p = pathlib.Path(\"{marker_file2}\");\\nwhile True:\\n p.write_text(str(time.time())); time.sleep(0.02)'])\n"
+        f"subprocess.Popen([sys.executable, '-c', 'import pathlib, time; p = pathlib.Path(\"{marker_file2.as_posix()}\");\\nwhile True:\\n p.write_text(str(time.time())); time.sleep(0.02)'])\n"
         "time.sleep(10)\n"
     )
     task = asyncio.create_task(

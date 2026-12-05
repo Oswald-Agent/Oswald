@@ -67,3 +67,8 @@ def test_planner_rejects_original_checkout_path(tmp_path: Path) -> None:
 
     with pytest.raises(PermissionError, match="outside workspace"):
         list_files(worktree, str(source))
+
+
+def test_planner_tool_definitions_disallow_additional_properties() -> None:
+    for tool in PLANNER_TOOL_DEFINITIONS:
+        assert tool.parameters.get("additionalProperties") is False

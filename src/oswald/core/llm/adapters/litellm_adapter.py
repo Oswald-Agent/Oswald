@@ -118,7 +118,7 @@ class LiteLLMAdapter:
         api_base: str | None = None,
         retry_config: RetryConfig | None = None,
         run_id: str = "",
-        timeout_seconds: float = 300,
+        timeout_seconds: float = 90,
         min_request_interval_seconds: float = 0,
     ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -289,13 +289,51 @@ class LiteLLMAdapter:
         raw_tool_calls = getattr(message, "tool_calls", None)
         if raw_tool_calls:
             for tc in raw_tool_calls:
-                args = tc.function.arguments
-                parsed_args = json.loads(args) if isinstance(args, str) else args
+                tc_id = getattr(tc, "id", None)
+                tc_func = getattr(tc, "function", None)
+                tc_name = getattr(tc_func, "name", None) if tc_func is not None else None
+                if not isinstance(tc_id, str) or not tc_id.strip():
+                    raise LLMProviderError(
+                        "Malformed tool call from model: missing tool call id",
+                        model=model,
+                        is_retryable=True,
+                    )
+                if not isinstance(tc_name, str) or not tc_name.strip():
+                    raise LLMProviderError(
+                        f"Malformed tool call '{tc_id}' from model: missing function name",
+                        model=model,
+                        is_retryable=True,
+                    )
+                args = getattr(tc_func, "arguments", None)
+                if isinstance(args, str):
+                    stripped_args = args.strip()
+                    if not stripped_args:
+                        parsed_args: Any = {}
+                    else:
+                        try:
+                            parsed_args = json.loads(stripped_args)
+                        except json.JSONDecodeError as exc:
+                            raise LLMProviderError(
+                                f"Malformed JSON arguments in tool call '{tc_name}' ({tc_id}): {exc}",
+                                model=model,
+                                is_retryable=True,
+                            ) from exc
+                else:
+                    parsed_args = args
+
+                if not isinstance(parsed_args, dict):
+                    raise LLMProviderError(
+                        f"Invalid arguments type in tool call '{tc_name}' ({tc_id}): "
+                        f"expected JSON object, got {type(parsed_args).__name__}",
+                        model=model,
+                        is_retryable=True,
+                    )
+
                 tool_calls.append(
                     ToolCall(
-                        id=tc.id,
-                        name=tc.function.name,
-                        arguments=parsed_args if isinstance(parsed_args, dict) else {},
+                        id=tc_id,
+                        name=tc_name,
+                        arguments=parsed_args,
                     )
                 )
 

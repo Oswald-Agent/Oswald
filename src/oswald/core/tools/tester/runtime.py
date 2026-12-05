@@ -18,7 +18,9 @@ from oswald.core.sandbox.protocol import SandboxRuntime
 from oswald.core.tools.coder.edit import is_protected_path
 from oswald.core.tools.coder.read import (
     MAX_TOOL_OUTPUT_BYTES,
+    SHARED_READ_TOOL_DEFINITIONS,
     normalize_workspace_rel_path,
+    parse_strict_bool,
     validate_workspace_path,
 )
 from oswald.core.vcs.worktree import checkout_file_from_ref
@@ -90,6 +92,54 @@ _KNOWN_SOURCE_ROOTS = {
     "components",
 }
 
+_NON_TEST_SUBDIRS = {
+    "fixtures",
+    "fixture",
+    "helpers",
+    "helper",
+    "utils",
+    "util",
+    "support",
+    "common",
+    "mocks",
+    "mock",
+    "data",
+    "seeds",
+    "seed",
+}
+
+_TEST_CODE_EXTENSIONS = {
+    ".py",
+    ".js",
+    ".ts",
+    ".jsx",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+    ".go",
+    ".rs",
+    ".java",
+    ".kt",
+    ".scala",
+    ".cs",
+    ".rb",
+    ".php",
+    ".c",
+    ".cpp",
+    ".cc",
+    ".h",
+    ".hpp",
+    ".swift",
+    ".dart",
+    ".zig",
+    ".ex",
+    ".exs",
+    ".jl",
+    ".sh",
+}
+
+_SHELL_OPERATOR_TOKENS = {"|", "&&", "||", ";", ">", ">>", "<", "2>&1", "1>&2", "&>"}
+
 _MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024  # 10 MB per file limit for in-memory byte caching
 
 
@@ -126,7 +176,7 @@ def is_test_related_path(path: str) -> bool:
     #    Suffix: *_test.*, *-test.*, *_spec.*, *-spec.* (e.g. server_test.go, client_spec.rb)
     #    Class/Type naming: *Test.*, *Tests.*, *TestCase.*, *TestSuite.*, *Spec.*, *Suite.*
     #    Infix/Double-extension: *.test.*, *.spec.* (e.g. App.test.tsx, route.spec.js)
-    return (
+    if (
         fnmatch.fnmatch(name, "test.*")
         or fnmatch.fnmatch(name, "tests.*")
         or fnmatch.fnmatch(name, "test_*.*")
@@ -137,13 +187,22 @@ def is_test_related_path(path: str) -> bool:
         or fnmatch.fnmatch(name, "*-spec.*")
         or fnmatch.fnmatch(name, "*.test.*")
         or fnmatch.fnmatch(name, "*.spec.*")
-        or fnmatch.fnmatch(raw_name, "*Test.*")
-        or fnmatch.fnmatch(raw_name, "*Tests.*")
-        or fnmatch.fnmatch(raw_name, "*TestCase.*")
-        or fnmatch.fnmatch(raw_name, "*TestSuite.*")
-        or fnmatch.fnmatch(raw_name, "*Spec.*")
-        or fnmatch.fnmatch(raw_name, "*Suite.*")
-        or fnmatch.fnmatch(raw_name, "Test*.*")
+        or fnmatch.fnmatchcase(raw_name, "*Test.*")
+        or fnmatch.fnmatchcase(raw_name, "*Tests.*")
+        or fnmatch.fnmatchcase(raw_name, "*TestCase.*")
+        or fnmatch.fnmatchcase(raw_name, "*TestSuite.*")
+        or fnmatch.fnmatchcase(raw_name, "*Spec.*")
+        or fnmatch.fnmatchcase(raw_name, "*Suite.*")
+        or fnmatch.fnmatchcase(raw_name, "Test*.*")
+    ):
+        return True
+
+    # 3. Code files inside recognized test directories (excluding fixture/helper subdirs)
+    parent_parts = [p.lower() for p in candidate.parts[:-1]]
+    return (
+        any(part in _TEST_DIR_NAMES for part in parent_parts)
+        and not any(part in _NON_TEST_SUBDIRS for part in parent_parts)
+        and candidate.suffix.lower() in _TEST_CODE_EXTENSIONS
     )
 
 
@@ -223,6 +282,7 @@ def write_test_file(
         4. Test root validation: Custom test roots must not encompass application source directories.
         5. Path traversal / Symlink guard: Paths must remain strictly within workspace root.
     """
+    overwrite = parse_strict_bool(overwrite, field_name="overwrite", default=False)
     try:
         clean = normalize_workspace_rel_path(workspace_root, file_path)
         target = validate_workspace_path(workspace_root, clean)
@@ -308,6 +368,7 @@ def write_test_file(
     if not target.is_file():
         return TestEditResult(False, clean, f"Error: File '{clean}' does not exist.")
 
+    overwrite = parse_strict_bool(overwrite, field_name="overwrite", default=False)
     try:
         content = target.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -370,6 +431,17 @@ async def execute_test_command(
         return CommandResult(
             [], 1, "PermissionDenied: command must contain at least one argument.", 0.0
         )
+
+    for token in clean:
+        if token in _SHELL_OPERATOR_TOKENS or any(op in token for op in ("|", "&&", "2>&1")):
+            logger.warning("test_tool.shell_operator_rejected", command=clean, token=token)
+            return CommandResult(
+                clean,
+                1,
+                f"PermissionDenied: Shell operator '{token}' is not allowed in argv execution. "
+                "Pass a direct command and arguments without pipes, chaining, or redirections.",
+                0.0,
+            )
 
     ci_env = {
         "CI": "1",
@@ -559,85 +631,7 @@ class WorkspaceSnapshot:
 
 
 TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
-    ToolDefinition(
-        name="read_file_range",
-        description="Read lines from a workspace file (1-indexed). Inspect existing code or tests.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "file_path": {
-                    "type": "string",
-                    "description": "Relative path to the workspace file",
-                },
-                "start_line": {
-                    "type": "integer",
-                    "description": "Starting line number (1-indexed, inclusive)",
-                    "default": 1,
-                },
-                "end_line": {
-                    "type": "integer",
-                    "description": "Ending line number (inclusive). Omit to read up to limit.",
-                },
-            },
-            "required": ["file_path"],
-        },
-    ),
-    ToolDefinition(
-        name="search_code",
-        description="Search for a literal string or regex pattern across workspace files.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "String or regex pattern to search for",
-                },
-                "file_pattern": {
-                    "type": "string",
-                    "description": "Optional glob pattern to filter files (e.g. '*.py', '*.ts')",
-                },
-                "is_regex": {
-                    "type": "boolean",
-                    "description": "Whether query is a regular expression",
-                    "default": False,
-                },
-            },
-            "required": ["query"],
-        },
-    ),
-    ToolDefinition(
-        name="list_files",
-        description="List files inside a workspace directory.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "directory": {
-                    "type": "string",
-                    "description": "Relative directory path (defaults to root '.')",
-                    "default": ".",
-                },
-                "recursive": {
-                    "type": "boolean",
-                    "description": "Whether to search recursively into subdirectories",
-                    "default": True,
-                },
-            },
-        },
-    ),
-    ToolDefinition(
-        name="read_symbol",
-        description="Look up function, class, or method signature and definition across the workspace.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "symbol_name": {
-                    "type": "string",
-                    "description": "Name of the symbol (function, method, class) to look up",
-                },
-            },
-            "required": ["symbol_name"],
-        },
-    ),
+    *SHARED_READ_TOOL_DEFINITIONS,
     ToolDefinition(
         name="write_test_file",
         description=(
@@ -655,6 +649,7 @@ TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 "old_str": {
                     "type": "string",
                     "description": "Exact text to replace. Pass '' when creating a new file.",
+                    "default": "",
                 },
                 "new_str": {
                     "type": "string",
@@ -671,6 +666,7 @@ TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 },
             },
             "required": ["file_path", "old_str", "new_str"],
+            "additionalProperties": False,
         },
     ),
     ToolDefinition(
@@ -679,10 +675,22 @@ TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
         parameters={
             "type": "object",
             "properties": {
-                "command": {"type": "array", "items": {"type": "string"}},
-                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 600, "default": 30},
+                "command": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "Argv list of command and arguments (e.g. ['python', '--version'])",
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "default": 30,
+                    "description": "Maximum seconds before execution aborts",
+                },
             },
             "required": ["command"],
+            "additionalProperties": False,
         },
     ),
     ToolDefinition(
@@ -694,6 +702,7 @@ TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 "command": {
                     "type": "array",
                     "items": {"type": "string"},
+                    "minItems": 1,
                     "description": "Argv list of command and arguments (e.g. ['pytest', 'tests/test_app.py'])",
                 },
                 "timeout_seconds": {
@@ -705,6 +714,7 @@ TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 },
             },
             "required": ["command"],
+            "additionalProperties": False,
         },
     ),
 ]
