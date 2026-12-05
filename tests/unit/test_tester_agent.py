@@ -1255,3 +1255,38 @@ def test_initial_messages_omits_coder_narrative_commentary(workspace: Path) -> N
     assert "## Modified Files (Strict Source Isolation)" in user_prompt
     assert "## Required Test Attention" in user_prompt
     assert "Check new output" in user_prompt
+
+
+def test_tester_tool_definitions_harden_schemas() -> None:
+    from oswald.core.tools.tester import TESTER_TOOL_DEFINITIONS
+
+    by_name = {t.name: t for t in TESTER_TOOL_DEFINITIONS}
+    for tool in TESTER_TOOL_DEFINITIONS:
+        assert tool.parameters.get("additionalProperties") is False
+    assert by_name["run_diagnostic_command"].parameters["properties"]["command"]["minItems"] == 1
+    assert by_name["run_test_command"].parameters["properties"]["command"]["minItems"] == 1
+    assert "description" in by_name["run_diagnostic_command"].parameters["properties"]["command"]
+
+
+def test_is_test_related_path_wires_test_dir_names() -> None:
+    assert is_test_related_path("tests/debug_order.py") is True
+    assert is_test_related_path("src/oswald/core/agents/tester.py") is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["pytest", "|", "head"],
+        ["pytest", "&&", "echo", "ok"],
+        ["python", "-m", "unittest", "2>&1"],
+    ],
+)
+async def test_execute_test_command_rejects_shell_pipes_pre_exec(
+    workspace: Path, command: list[str]
+) -> None:
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-pipe", workspace_path=workspace))
+    await sandbox.start()
+    result = await execute_test_command(sandbox, command)
+    assert result.exit_code == 1
+    assert "PermissionDenied" in result.output
+    assert sandbox.executed_commands == []

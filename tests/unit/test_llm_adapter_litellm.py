@@ -497,3 +497,70 @@ async def test_service_unavailable_is_retried(monkeypatch: pytest.MonkeyPatch) -
 def test_invalid_request_interval_is_rejected(interval: float) -> None:
     with pytest.raises(ValueError, match="finite and nonnegative"):
         LiteLLMAdapter(api_key="test", min_request_interval_seconds=interval)
+
+
+def test_default_timeout_is_90_seconds() -> None:
+    adapter = LiteLLMAdapter(api_key="test")
+    assert adapter._timeout_seconds == 90
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "tc_id", "tc_name", "match"),
+    [
+        ('{"file_path": "app.py"', "call_1", "read_file_range", "Malformed JSON arguments"),
+        ("[1, 2, 3]", "call_2", "read_file_range", "expected JSON object"),
+        ("{}", "", "read_file_range", "missing tool call id"),
+        ("{}", "call_3", "", "missing function name"),
+    ],
+)
+def test_translate_response_guards_malformed_tool_calls(
+    raw_args: str, tc_id: str, tc_name: str, match: str
+) -> None:
+    tc = SimpleNamespace(
+        id=tc_id,
+        function=SimpleNamespace(name=tc_name, arguments=raw_args),
+    )
+    raw = _make_dummy_response(finish_reason="tool_calls", tool_calls=[tc])
+    with pytest.raises(LLMProviderError, match=match) as exc_info:
+        LiteLLMAdapter._translate_response(raw, "fake/model", 0.1)
+    assert exc_info.value.is_retryable is True
+
+
+def test_translate_response_treats_empty_string_args_as_empty_dict() -> None:
+    tc = SimpleNamespace(
+        id="call_empty",
+        function=SimpleNamespace(name="check_declared_imports", arguments="   "),
+    )
+    raw = _make_dummy_response(finish_reason="tool_calls", tool_calls=[tc])
+    resp = LiteLLMAdapter._translate_response(raw, "fake/model", 0.1)
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].arguments == {}
+
+
+async def test_malformed_tool_call_json_is_retried_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bad_tc = SimpleNamespace(
+        id="call_bad",
+        function=SimpleNamespace(name="read_file_range", arguments='{"file_path": '),
+    )
+    good_tc = SimpleNamespace(
+        id="call_good",
+        function=SimpleNamespace(name="read_file_range", arguments='{"file_path": "app.py"}'),
+    )
+    complete = AsyncMock(
+        side_effect=[
+            _make_dummy_response(finish_reason="tool_calls", tool_calls=[bad_tc]),
+            _make_dummy_response(finish_reason="tool_calls", tool_calls=[good_tc]),
+        ]
+    )
+    monkeypatch.setattr(litellm, "acompletion", complete)
+    adapter = LiteLLMAdapter(
+        api_key="test",
+        retry_config=RetryConfig(max_retries=1, base_delay_seconds=0, jitter_factor=0),
+    )
+    resp = await adapter.complete(
+        LLMRequest(model="fake/test", messages=[Message(role=Role.USER, content="Hi")])
+    )
+    assert complete.await_count == 2
+    assert resp.tool_calls[0].arguments == {"file_path": "app.py"}
