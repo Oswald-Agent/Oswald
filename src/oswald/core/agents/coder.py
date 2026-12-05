@@ -336,7 +336,7 @@ class CoderAgent:
         for line in diff.splitlines():
             if not line.startswith("diff --git "):
                 continue
-            match = re.match(r'^diff --git a/.+? b/(.+)$', line)
+            match = re.match(r"^diff --git a/.+? b/(.+)$", line)
             if not match:
                 continue
             path = match.group(1).strip().strip('"')

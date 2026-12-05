@@ -652,4 +652,3 @@ async def test_reviewer_cannot_approve_zero_tests_run(
     verdict = await ReviewerAgent(client, model="fake/reviewer").run(_input(spec, changes, results))
     assert verdict.verdict == "CHANGES_REQUESTED"
     assert "Changes cannot be approved while tests fail" in verdict.blocking_issues
-

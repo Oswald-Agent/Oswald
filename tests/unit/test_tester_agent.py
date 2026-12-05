@@ -1357,4 +1357,3 @@ async def test_per_tool_circuit_breaker_trips_with_varying_arguments(workspace: 
     result = await TesterAgent(llm, sandbox, workspace).run(_input())
     assert not result.passed
     assert "Circuit breaker tripped" in result.content
-

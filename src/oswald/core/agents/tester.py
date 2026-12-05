@@ -235,13 +235,9 @@ class TesterAgent:
                     )
                 executable = Path(command[0]).name if command else ""
                 python_inline = bool(
-                    command
-                    and executable.startswith(("python", "pypy"))
-                    and "-c" in command
+                    command and executable.startswith(("python", "pypy")) and "-c" in command
                 )
-                inline_code = (
-                    " ".join(command[command.index("-c") + 1 :]) if python_inline else ""
-                )
+                inline_code = " ".join(command[command.index("-c") + 1 :]) if python_inline else ""
                 pip_command = bool(re.fullmatch(r"pip(?:\d+(?:\.\d+)?)?", executable)) or (
                     executable.startswith(("python", "pypy"))
                     and "-m" in command

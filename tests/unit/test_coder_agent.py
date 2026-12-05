@@ -601,4 +601,3 @@ async def test_coder_deduplicates_workspace_diff_calls(workspace: Path) -> None:
     assert res.modified_files == ["main.py"]
     assert counting_diff.diff_calls == 1
     assert counting_diff.changed_files_calls == 0
-
