@@ -260,8 +260,7 @@ async def test_planner_reserves_final_turn_for_empty_workspace_plan(
     tool_results = [m for m in llm.requests[-1].messages if m.role == "tool"]
     assert len(tool_results) == max_turns - 1
     assert all(
-        m.content == "No files found."
-        or m.content.startswith("[Historical list_files output")
+        m.content == "No files found." or m.content.startswith("[Historical list_files output")
         for m in tool_results
     )
     if max_turns > 1:
