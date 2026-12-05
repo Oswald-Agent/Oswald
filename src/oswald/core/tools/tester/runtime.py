@@ -433,9 +433,7 @@ async def execute_test_command(
         )
 
     for token in clean:
-        if token in _SHELL_OPERATOR_TOKENS or any(
-            op in token for op in ("|", "&&", "2>&1")
-        ):
+        if token in _SHELL_OPERATOR_TOKENS or any(op in token for op in ("|", "&&", "2>&1")):
             logger.warning("test_tool.shell_operator_rejected", command=clean, token=token)
             return CommandResult(
                 clean,
