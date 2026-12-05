@@ -24,6 +24,7 @@ from oswald.core.agents.budget import (
 )
 from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
+from oswald.core.agents.tool_batching import execute_tool_calls_batched
 from oswald.core.artifacts.models import CodeChanges, Finding, PlanSpec
 from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
@@ -437,14 +438,21 @@ class CoderAgent:
                     )
                 )
 
-                circuit_broken = False
-                for tc in response.tool_calls:
+                async def _run_coder_tool(tc: ToolCall) -> tuple[str, bool]:
                     with tool_call(tc.name) as tool:
                         output_text, success = await self._execute_tool_call(
                             tc, input_data.spec.target_files, input_data.task_id
                         )
                         tool.success = success
+                    return output_text, success
 
+                batch_results = await execute_tool_calls_batched(
+                    response.tool_calls, _run_coder_tool
+                )
+                circuit_broken = False
+                for tc, (output_text, success) in zip(
+                    response.tool_calls, batch_results, strict=True
+                ):
                     # Circuit breaker check: detect 3 repeated identical failures
                     call_sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True)}"
                     if not success:
