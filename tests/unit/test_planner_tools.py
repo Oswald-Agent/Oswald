@@ -26,7 +26,14 @@ def sample_workspace(tmp_path: Path) -> Path:
 
 def test_planner_tool_definitions_has_only_read_tools() -> None:
     tool_names = {t.name for t in PLANNER_TOOL_DEFINITIONS}
-    assert tool_names == {"read_file_range", "search_code", "list_files", "read_symbol"}
+    assert tool_names == {
+        "read_file_range",
+        "search_code",
+        "list_files",
+        "read_symbol",
+        "get_file_summary",
+        "list_installed_packages",
+    }
     assert "edit_file" not in tool_names
     assert "write_test_file" not in tool_names
     assert "run_test_command" not in tool_names

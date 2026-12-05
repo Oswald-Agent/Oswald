@@ -280,6 +280,8 @@ async def test_real_agents_complete_and_correct(
         "search_code",
         "list_files",
         "read_symbol",
+        "get_file_summary",
+        "list_installed_packages",
     }
     spec = await store.load_latest(result.task_id, "spec", PlanSpec)
     assert spec.task_id == result.task_id and spec.tasks[0].target_file == "app.py"

@@ -1,5 +1,6 @@
 """Read-only review of pipeline artifacts through the LLMClient protocol."""
 
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -14,7 +15,13 @@ from oswald.core.agents.coder import (
     NoOpEventSink,
     RunEvent,
 )
-from oswald.core.agents.telemetry import agent_scope, complete
+from oswald.core.agents.compaction import compact_tool_history
+from oswald.core.agents.telemetry import agent_scope, complete, tool_call
+from oswald.core.agents.tool_runner import (
+    SHARED_READ_TOOL_NAMES,
+    execute_shared_read_tool,
+    run_tool_calls_with_read_concurrency,
+)
 from oswald.core.artifacts.models import (
     CodeChanges,
     PlanSpec,
@@ -22,9 +29,11 @@ from oswald.core.artifacts.models import (
     ReviewVerdictStatus,
     TestResults,
 )
+from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
 from oswald.core.llm.protocol import LLMClient
-from oswald.core.llm.types import LLMRequest, Message, Role, StopReason
+from oswald.core.llm.types import LLMRequest, Message, Role, StopReason, ToolCall
+from oswald.core.tools.coder.read import SHARED_READ_TOOL_DEFINITIONS
 
 logger = structlog.get_logger(component="agent.reviewer")
 
@@ -68,19 +77,25 @@ class ReviewerAgent:
         llm: LLMClient,
         *,
         model: str,
+        workspace_root: Path | None = None,
+        indexer: CodeIndexer | None = None,
         budget_guard: BudgetGuard | None = None,
         event_sink: EventSink | None = None,
         prompt_path: Path | None = None,
         max_schema_retries: int = 2,
+        max_turns: int = 10,
     ) -> None:
         if not model.strip():
             raise ValueError("Reviewer model must not be blank")
         self.llm = llm
         self.model = model
+        self.workspace_root = workspace_root
+        self.indexer = indexer
         self.budget_guard = budget_guard or NoOpBudgetGuard()
         self.event_sink = event_sink if event_sink is not None else NoOpEventSink()
         self.prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
         self.max_schema_retries = max_schema_retries
+        self.max_turns = max_turns
 
     @classmethod
     def _extract_candidates(cls, text: str) -> list[str]:
@@ -163,20 +178,46 @@ class ReviewerAgent:
 
         review: _ReviewResponse | None = None
         last_schema_error: ValidationError | None = None
-        for retry in range(self.max_schema_retries + 1):
-            if retry > 0:
+        tool_call_history: dict[str, tuple[int, str, str]] = {}
+        schema_retries = 0
+        max_loop_turns = (
+            self.max_turns + self.max_schema_retries
+            if self.workspace_root is not None
+            else self.max_schema_retries + 1
+        )
+
+        for turn in range(1, max_loop_turns + 1):
+            if self.workspace_root is not None:
+                self.budget_guard.check(data.task_id)
+                messages = compact_tool_history(messages, tool_call_history, turn)
+                final_turn = turn >= self.max_turns
+                if turn == self.max_turns:
+                    messages.append(
+                        Message(
+                            role=Role.USER,
+                            content=(
+                                "Workspace inspection is finished. No tools are available on this "
+                                "final turn. Return the final ReviewVerdict JSON now."
+                            ),
+                        )
+                    )
+                tools = [] if final_turn else SHARED_READ_TOOL_DEFINITIONS
+            else:
+                tools = []
+
+            if schema_retries > 0:
                 logger.info(
                     "agent.schema_retry",
                     agent="reviewer",
                     task_id=data.task_id,
                     attempt=data.attempt,
-                    retry=retry,
+                    retry=schema_retries,
                 )
-            request = LLMRequest(model=self.model, messages=messages)
+            request = LLMRequest(model=self.model, messages=messages, tools=tools)
             try:
-                response = await complete(self.llm, request)
+                response = await complete(self.llm, request, turn=turn)
             except LLMError as err:
-                if retry > 0 and last_schema_error is not None:
+                if schema_retries > 0 and last_schema_error is not None:
                     raise last_schema_error from err
                 raise
             await self.event_sink.emit(
@@ -192,7 +233,62 @@ class ReviewerAgent:
                     },
                 )
             )
-            if response.stop_reason != StopReason.END_TURN or response.tool_calls:
+
+            if response.tool_calls:
+                if self.workspace_root is None or turn >= self.max_turns:
+                    raise ValueError("Reviewer requires a complete response without tool calls")
+                ws_root = self.workspace_root
+                messages.append(
+                    Message(
+                        role=Role.ASSISTANT,
+                        content=response.content or "",
+                        tool_calls=response.tool_calls,
+                    )
+                )
+
+                async def _run_reviewer_tool(
+                    tc: ToolCall,
+                    *,
+                    root: Path = ws_root,
+                ) -> str:
+                    with tool_call(tc.name) as tool:
+                        if tc.name in SHARED_READ_TOOL_NAMES:
+                            try:
+                                out, ok = await asyncio.to_thread(
+                                    execute_shared_read_tool,
+                                    root,
+                                    tc,
+                                    self.indexer,
+                                )
+                            except Exception as exc:
+                                out, ok = f"Tool Execution Error ({tc.name}): {exc}", False
+                        else:
+                            out = (
+                                f"Error: Tool '{tc.name}' is not allowed for ReviewerAgent. "
+                                "Only read-only inspection tools are available."
+                            )
+                            ok = False
+                        tool.success = ok
+                    return out
+
+                outputs = await run_tool_calls_with_read_concurrency(
+                    response.tool_calls,
+                    read_only_names=SHARED_READ_TOOL_NAMES,
+                    run_one=_run_reviewer_tool,
+                )
+                for tc, out in zip(response.tool_calls, outputs, strict=True):
+                    target_arg = (
+                        tc.arguments.get("file_path")
+                        or tc.arguments.get("query")
+                        or tc.arguments.get("directory")
+                        or tc.arguments.get("symbol_name")
+                        or ""
+                    )
+                    tool_call_history[tc.id] = (turn, tc.name, str(target_arg))
+                    messages.append(Message(role=Role.TOOL, content=out, tool_call_id=tc.id))
+                continue
+
+            if response.stop_reason != StopReason.END_TURN:
                 raise ValueError("Reviewer requires a complete response without tool calls")
 
             for cand in self._extract_candidates(response.content):
@@ -205,7 +301,8 @@ class ReviewerAgent:
             if review is not None:
                 break
 
-            if retry < self.max_schema_retries:
+            if schema_retries < self.max_schema_retries:
+                schema_retries += 1
                 messages.append(Message(role=Role.ASSISTANT, content=response.content))
                 messages.append(
                     Message(
@@ -220,6 +317,7 @@ class ReviewerAgent:
                 continue
             if last_schema_error is not None:
                 raise last_schema_error
+            break
 
         if review is None:
             raise ValueError("Reviewer failed to produce a valid response")

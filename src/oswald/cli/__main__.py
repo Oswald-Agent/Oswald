@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from oswald.config import Settings
+from oswald.core.agents.budget import BudgetedLLMClient, TokenBudgetGuard
 from oswald.core.agents.coder import CoderAgent
 from oswald.core.agents.planner import PlannerAgent
 from oswald.core.agents.reviewer import ReviewerAgent
@@ -45,13 +46,18 @@ async def run(args: argparse.Namespace) -> int:
     from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
 
     settings = Settings()
-    client = LiteLLMAdapter(
+    budget_guard = TokenBudgetGuard(
+        max_tokens=settings.task_max_tokens,
+        max_llm_calls=settings.task_max_llm_calls,
+    )
+    raw_client = LiteLLMAdapter(
         api_key=settings.llm_provider_key,
         api_base=settings.llm_base_url,
         timeout_seconds=settings.llm_timeout_seconds,
         min_request_interval_seconds=settings.llm_min_request_interval_seconds,
         retry_config=RetryConfig(max_retries=settings.llm_max_retries),
     )
+    client = BudgetedLLMClient(raw_client, budget_guard)
 
     def agents(root: Path, sandbox: SandboxRuntime, diff: WorkspaceDiff) -> Agents:
         if args.plan:
@@ -64,14 +70,41 @@ async def run(args: argparse.Namespace) -> int:
                 Agent[PlannerInput, PlanSpec], getattr(importlib.import_module(module), name)(root)
             )
         else:
-            planner = PlannerAdapter(PlannerAgent(client, root, model=settings.planner_model))
+            planner = PlannerAdapter(
+                PlannerAgent(
+                    client,
+                    root,
+                    model=settings.planner_model,
+                    max_turns=settings.planner_max_turns,
+                    budget_guard=budget_guard,
+                )
+            )
         return Agents(
             planner=planner,
             coder=CoderAgent(
-                client, sandbox, diff, root, model=settings.coder_model, max_turns=100
+                client,
+                sandbox,
+                diff,
+                root,
+                model=settings.coder_model,
+                max_turns=settings.coder_max_turns,
+                budget_guard=budget_guard,
             ),
-            tester=TesterAgent(client, sandbox, root, model=settings.tester_model, max_turns=100),
-            reviewer=ReviewerAgent(client, model=settings.reviewer_model),
+            tester=TesterAgent(
+                client,
+                sandbox,
+                root,
+                model=settings.tester_model,
+                max_turns=settings.tester_max_turns,
+                budget_guard=budget_guard,
+            ),
+            reviewer=ReviewerAgent(
+                client,
+                model=settings.reviewer_model,
+                workspace_root=root,
+                max_turns=settings.reviewer_max_turns,
+                budget_guard=budget_guard,
+            ),
         )
 
     output_dir = await asyncio.to_thread(Path(args.output).resolve)

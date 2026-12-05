@@ -57,8 +57,27 @@ SHARED_READ_TOOL_DEFINITIONS: list[ToolDefinition] = [
                     "description": "Whether query is a regular expression",
                     "default": False,
                 },
+                "directory": {
+                    "type": "string",
+                    "description": "Optional relative directory path to restrict search scope (defaults to workspace root '.')",
+                },
             },
             "required": ["query"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDefinition(
+        name="get_file_summary",
+        description="Get a structural summary (classes, functions, signatures, or leading lines) of a workspace file without reading its full contents.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Relative path to the file in workspace",
+                },
+            },
+            "required": ["file_path"],
             "additionalProperties": False,
         },
     ),
@@ -324,6 +343,7 @@ def search_code(
     file_pattern: str | None = None,
     is_regex: bool = False,
     max_matches: int = 50,
+    directory: str | None = None,
 ) -> str:
     """Search code across workspace files with regex or literal matching."""
     is_regex = parse_strict_bool(is_regex, field_name="is_regex", default=False)
@@ -331,6 +351,21 @@ def search_code(
         return "Error: Search query cannot be empty"
 
     ws = workspace_root.resolve()
+    search_root = ws
+    if directory is not None:
+        dir_arg = directory.strip()
+        if dir_arg and dir_arg not in {".", "/"}:
+            raw_parts = Path(dir_arg.replace("\\", "/").lstrip("/")).parts
+            if ".git" in raw_parts:
+                return f"No matches found for '{query}'."
+            try:
+                target_dir = validate_workspace_path(workspace_root, dir_arg)
+            except FileNotFoundError:
+                return f"Error: Directory '{directory}' does not exist"
+            if not target_dir.is_dir():
+                return f"Error: Directory '{directory}' does not exist"
+            search_root = target_dir
+
     excluded_dirs = {
         ".git",
         ".oswald",
@@ -354,7 +389,7 @@ def search_code(
         pattern = None
 
     matches: list[str] = []
-    for root, dirs, files in os.walk(ws):
+    for root, dirs, files in os.walk(search_root):
         dirs[:] = [d for d in dirs if d not in excluded_dirs]
         for file in files:
             if file in excluded_dirs:

@@ -67,6 +67,44 @@ class Settings(BaseSettings):
         description="Model identifier for the Reviewer agent",
     )
 
+    # Budget & turn ceilings
+    task_max_tokens: int = Field(
+        default=500_000,
+        gt=0,
+        validation_alias="TASK_MAX_TOKENS",
+        description="Maximum cumulative tokens (prompt + completion) allowed per task",
+    )
+    task_max_llm_calls: int = Field(
+        default=120,
+        gt=0,
+        validation_alias="TASK_MAX_LLM_CALLS",
+        description="Maximum cumulative LLM calls allowed per task",
+    )
+    planner_max_turns: int = Field(
+        default=15,
+        ge=1,
+        validation_alias="PLANNER_MAX_TURNS",
+        description="Maximum turn count for the Planner agent",
+    )
+    coder_max_turns: int = Field(
+        default=25,
+        ge=1,
+        validation_alias="CODER_MAX_TURNS",
+        description="Maximum turn count for the Coder agent",
+    )
+    tester_max_turns: int = Field(
+        default=35,
+        ge=1,
+        validation_alias="TESTER_MAX_TURNS",
+        description="Maximum turn count for the Tester agent",
+    )
+    reviewer_max_turns: int = Field(
+        default=10,
+        ge=1,
+        validation_alias="REVIEWER_MAX_TURNS",
+        description="Maximum turn count for the Reviewer agent",
+    )
+
     # Backing services
     database_url: str = Field(
         default="postgresql+asyncpg://oswald:oswald@localhost:5432/oswald",

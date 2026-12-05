@@ -208,6 +208,12 @@ async def agent_scope(
         _active.reset(token)
 
 
+def current_task_id() -> str | None:
+    """Return the active task_id from agent_scope telemetry context, if any."""
+    active = _active.get()
+    return active.task_id if active is not None else None
+
+
 async def complete(llm: LLMClient, request: LLMRequest, *, turn: int = 1) -> LLMResponse:
     """Account for completed responses once, regardless of injected LLM implementation."""
     progress = _active.get()

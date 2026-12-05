@@ -12,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
+from oswald.core.agents.tool_runner import (
+    SHARED_READ_TOOL_NAMES,
+    execute_shared_read_tool,
+    run_tool_calls_with_read_concurrency,
+)
 from oswald.core.artifacts.models import CodeChanges, Finding, PlanSpec
 from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
@@ -30,11 +35,7 @@ from oswald.core.tools.coder import (
     edit_file,
     is_protected_path,
     is_test_path,
-    list_files,
-    read_file_range,
-    read_symbol,
     run_static_check,
-    search_code,
 )
 from oswald.core.tools.coder.checks import ALLOWLISTED_COMMANDS
 from oswald.core.vcs.workspace import WorkspaceDiff
@@ -216,31 +217,8 @@ class CoderAgent:
         name = call.name
 
         try:
-            if name == "read_file_range":
-                file_path = str(args.get("file_path") or "")
-                start = int(args.get("start_line") or 1)
-                end_val = args.get("end_line")
-                end = int(end_val) if end_val is not None else None
-                out = read_file_range(self.workspace_root, file_path, start, end)
-                return out, not out.startswith("Error:")
-
-            elif name == "search_code":
-                query = str(args.get("query") or "")
-                file_pat = args.get("file_pattern")
-                is_re = bool(args.get("is_regex", False))
-                out = search_code(self.workspace_root, query, file_pat, is_re)
-                return out, not out.startswith("Error:")
-
-            elif name == "list_files":
-                directory = str(args.get("directory") or ".")
-                recursive = bool(args.get("recursive", True))
-                out = list_files(self.workspace_root, directory, recursive)
-                return out, not out.startswith("Error:")
-
-            elif name == "read_symbol":
-                symbol = str(args.get("symbol_name") or "")
-                out = read_symbol(self.workspace_root, symbol, self.indexer)
-                return out, not out.startswith("Error:")
+            if name in SHARED_READ_TOOL_NAMES:
+                return execute_shared_read_tool(self.workspace_root, call, self.indexer)
 
             elif name in {"edit_file", "delete_file"}:
                 file_path = str(args.get("file_path") or "")
@@ -443,13 +421,32 @@ class CoderAgent:
                     )
                 )
 
-                circuit_broken = False
-                for tc in response.tool_calls:
+                async def _run_coder_tool(tc: ToolCall) -> tuple[str, bool]:
                     with tool_call(tc.name) as tool:
-                        output_text, success = await self._execute_tool_call(
-                            tc, input_data.spec.target_files, input_data.task_id
-                        )
+                        if tc.name in SHARED_READ_TOOL_NAMES:
+                            output_text, success = await asyncio.to_thread(
+                                execute_shared_read_tool,
+                                self.workspace_root,
+                                tc,
+                                self.indexer,
+                            )
+                        else:
+                            output_text, success = await self._execute_tool_call(
+                                tc, input_data.spec.target_files, input_data.task_id
+                            )
                         tool.success = success
+                    return output_text, success
+
+                results = await run_tool_calls_with_read_concurrency(
+                    response.tool_calls,
+                    read_only_names=SHARED_READ_TOOL_NAMES,
+                    run_one=_run_coder_tool,
+                )
+
+                circuit_broken = False
+                for tc, (output_text, success) in zip(
+                    response.tool_calls, results, strict=True
+                ):
 
                     # Circuit breaker check: detect 3 repeated identical failures
                     call_sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True)}"

@@ -33,8 +33,7 @@ CODER_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ToolDefinition(
         name="edit_file",
         description=(
-            "Modify an existing file by replacing old_str with new_str, create a new file if old_str is empty, "
-            "or delete an existing file if delete is true. "
+            "Modify an existing file by replacing old_str with new_str, or create a new file if old_str is empty. "
             "Must be within authorized target_files. Cannot edit test files or sensitive manifests without authorization."
         ),
         parameters={
@@ -42,7 +41,7 @@ CODER_TOOL_DEFINITIONS: list[ToolDefinition] = [
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "Relative path of file to edit, create, or delete",
+                    "description": "Relative path of file to edit or create",
                 },
                 "old_str": {
                     "type": "string",
@@ -54,10 +53,23 @@ CODER_TOOL_DEFINITIONS: list[ToolDefinition] = [
                     "description": "Replacement text content.",
                     "default": "",
                 },
-                "delete": {
-                    "type": "boolean",
-                    "description": "Whether to delete the file. When true, file is deleted from workspace.",
-                    "default": False,
+            },
+            "required": ["file_path"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDefinition(
+        name="delete_file",
+        description=(
+            "Delete an existing file from the workspace. "
+            "Must be within authorized target_files. Cannot delete test files or sensitive manifests without authorization."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Relative path of file to delete",
                 },
             },
             "required": ["file_path"],
