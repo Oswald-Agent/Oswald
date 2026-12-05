@@ -20,7 +20,7 @@ from oswald.core.agents.coder import (
 )
 from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
-from oswald.core.artifacts.models import PlanSpec, TaskItem
+from oswald.core.artifacts.models import DependencySpec, PlanSpec, TaskItem
 from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
 from oswald.core.llm.protocol import LLMClient
@@ -228,6 +228,24 @@ class PlannerAgent:
                             )
                         )
 
+        raw_deps = draft.get("dependencies", [])
+        dependencies: list[DependencySpec] = []
+        if isinstance(raw_deps, list):
+            for item in raw_deps:
+                if isinstance(item, dict):
+                    ecosystem = str(item.get("ecosystem", "")).strip().lower()
+                    package = str(item.get("package", "")).strip()
+                    raw_version = item.get("version")
+                    version = str(raw_version).strip() if raw_version is not None else ""
+                    if ecosystem and package:
+                        dependencies.append(
+                            DependencySpec(
+                                ecosystem=ecosystem,
+                                package=package,
+                                version=version or None,
+                            )
+                        )
+
         return PlanSpec(
             task_id=task_id,
             summary=summary,
@@ -236,6 +254,7 @@ class PlannerAgent:
             acceptance_criteria=acceptance_criteria,
             has_open_questions=has_open_questions,
             open_questions=open_questions,
+            dependencies=dependencies,
             content=content,
         )
 

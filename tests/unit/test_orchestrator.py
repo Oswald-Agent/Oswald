@@ -307,7 +307,10 @@ async def test_explicit_stops(
     assert result.stage == stage and result.reason
     assert h.events == events
     assert not Path(result.workspace_root).exists()
-    assert h.runtime and h.runtime.status == SandboxStatus.STOPPED
+    if mode == "questions":
+        assert h.runtime is None
+    else:
+        assert h.runtime and h.runtime.status == SandboxStatus.STOPPED
 
 
 @pytest.mark.parametrize("stage", ["planner", "coder", "tester", "reviewer"])
@@ -319,7 +322,10 @@ async def test_stage_exception(repo: Path, tmp_path: Path, stage: str) -> None:
     assert "unavailable" in result.reason
     assert result.metrics.agents[-1].agent == stage
     assert result.metrics.agents[-1].outcome == "failed"
-    assert h.runtime and h.runtime.status == SandboxStatus.STOPPED
+    if stage == "planner":
+        assert h.runtime is None
+    else:
+        assert h.runtime and h.runtime.status == SandboxStatus.STOPPED
     assert not Path(result.workspace_root).exists()
 
 
@@ -380,7 +386,7 @@ async def test_timeout_and_cancellation(repo: Path, tmp_path: Path) -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert h.runtime and h.runtime.status == SandboxStatus.STOPPED
+    assert h.runtime is None
     manifests = [json.loads(p.read_text()) for p in h.output.glob("*/run.json")]
     assert any(m["status"] == "CANCELLED" for m in manifests)
 
@@ -393,10 +399,10 @@ async def test_secondary_cancellation_shielded_teardown(repo: Path, tmp_path: Pa
     entered_cleanup = asyncio.Event()
     finish_cleanup = asyncio.Event()
 
-    async def hang(_: PlannerInput) -> PlanSpec:
+    async def hang(_: CoderInput) -> CodeChanges:
         entered_stage.set()
         await asyncio.sleep(100)
-        return PlanSpec.model_construct()
+        return CodeChanges.model_construct()
 
     original_stop = FakeSandboxRuntime.stop
 
@@ -409,7 +415,7 @@ async def test_secondary_cancellation_shielded_teardown(repo: Path, tmp_path: Pa
 
     def factory(r: Path, rt: SandboxRuntime, d: WorkspaceDiff) -> Agents:
         agents = base_agents(r, rt, d)
-        return Agents(AsyncMock(run=hang), agents.coder, agents.tester, agents.reviewer)
+        return Agents(agents.planner, AsyncMock(run=hang), agents.tester, agents.reviewer)
 
     h.pipeline.agents = factory
 
@@ -455,7 +461,7 @@ async def test_report_store_failure_is_reported_and_cleans_up(repo: Path, tmp_pa
         result = await h.pipeline.run("Fix")
     assert result.status == "FAILED" and result.stage == "planner"
     assert "storage unavailable" in result.reason
-    assert h.runtime and h.runtime.status == SandboxStatus.STOPPED
+    assert h.runtime is None
     assert not Path(result.workspace_root).exists()
 
 
@@ -571,7 +577,7 @@ async def test_real_planner_stops_before_coder(repo: Path, tmp_path: Path, outco
     assert result.stage == "planner" and result.attempts == 0
     assert result.status == ("FAILED" if outcome == "provider_error" else "STOPPED")
     assert not h.events  # No Coder/Tester/Reviewer execution.
-    assert h.runtime and h.runtime.status == SandboxStatus.STOPPED
+    assert h.runtime is None
     assert not Path(result.workspace_root).exists()
     if outcome != "provider_error":
         spec = await h.store.load_latest(result.task_id, "spec", PlanSpec)
@@ -1136,3 +1142,98 @@ async def test_continue_task_with_clarification_from_stopped_stage(
     planner_input = next(x for x in h.inputs if isinstance(x, PlannerInput))
     assert "Clarification: Use simplified implementation" in planner_input.request
     assert "Clarification: Use simplified implementation" in planner_input.prompt
+
+
+async def test_greenfield_repo_resolves_image_from_planspec(tmp_path: Path) -> None:
+    """Empty greenfield repo resolves sandbox image from PlanSpec dependencies instead of locking to python:3.12-slim."""
+    empty_repo = tmp_path / "greenfield"
+    empty_repo.mkdir()
+    git = shutil.which("git") or "git"
+    for args in (
+        ["init", "-b", "main"],
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "test@example.com"],
+        ["commit", "--allow-empty", "-m", "empty root"],
+    ):
+        subprocess.run([git, *args], cwd=empty_repo, check=True, capture_output=True)  # noqa: S603, ASYNC221
+
+    output = tmp_path / "reports"
+    store = FileSystemArtifactStore(output)
+    captured_runtime: FakeSandboxRuntime | None = None
+
+    def sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        nonlocal captured_runtime
+        rt = FakeSandboxRuntime(config)
+        rt.queue_response(exit_code=0)  # npm install
+        captured_runtime = rt
+        return rt
+
+    def factory(root: Path, runtime: SandboxRuntime, diff: WorkspaceDiff) -> Agents:
+        async def plan(data: PlannerInput) -> PlanSpec:
+            return PlanSpec(
+                task_id=data.task_id,
+                summary="Create Node app",
+                target_files=["package.json", "index.js"],
+                dependencies=[DependencySpec(ecosystem="node", package="express")],
+                content="# Node app",
+            )
+
+        async def code(data: CoderInput) -> CodeChanges:
+            (root / "index.js").write_text("console.log('hi')\n")
+            return CodeChanges(
+                task_id=data.task_id,
+                summary="Done",
+                modified_files=["index.js"],
+                diff=await diff.diff_since_base(data.task_id),
+                content="Done",
+            )
+
+        async def test(data: TesterInput) -> TestResults:
+            (root / "index.test.js").write_text("assert(true)\n")
+            return TestResults(
+                task_id=data.task_id,
+                passed=True,
+                exit_code=0,
+                tests_run=1,
+                tests_failed=0,
+                content="ok",
+                output="1 passed",
+            )
+
+        async def review(data: ReviewerInput) -> ReviewVerdict:
+            return ReviewVerdict(
+                task_id=data.task_id,
+                verdict="APPROVED",
+                summary="LGTM",
+                blocking_issues=[],
+                content="Approved",
+            )
+
+        return Agents(
+            AsyncMock(run=plan), AsyncMock(run=code), AsyncMock(run=test), AsyncMock(run=review)
+        )
+
+    pipeline = Orchestrator(empty_repo, output, store, factory, sandbox)
+    result = await pipeline.run("Build Node app")
+    assert result.status == "SUCCEEDED"
+    assert result.image == "node:20-bookworm-slim"
+    assert captured_runtime is not None
+    assert captured_runtime.config.image == "node:20-bookworm-slim"
+
+
+async def test_teardown_residual_worktree_does_not_fail_succeeded_run(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Residual worktree directory after remove_worktree must not flip SUCCEEDED to FAILED."""
+    from oswald.core.vcs.worktree import WorktreeManager
+
+    h = Harness(repo, tmp_path / "reports")
+
+    async def noop_remove(_self: WorktreeManager, _task_id: str) -> None:
+        return None
+
+    with patch.object(WorktreeManager, "remove_worktree", noop_remove):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "SUCCEEDED"
+    assert result.cleanup_errors == []

@@ -32,7 +32,9 @@ from oswald.core.sandbox import (
     default_manifest_registry,
     resolve_execution_image,
 )
-from oswald.core.sandbox.models import SandboxConfig
+from oswald.core.sandbox.composite import ensure_composite_image
+from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
+from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
 from oswald.core.vcs.workspace import WorkspaceDiff, WorktreeWorkspaceDiff
 from oswald.core.vcs.worktree import WorktreeManager
@@ -83,6 +85,105 @@ class RunResult(BaseArtifact):
 
 
 AgentFactory = Callable[[Path, SandboxRuntime, WorkspaceDiff], Agents]
+
+_ECOSYSTEM_ALIASES: dict[str, str] = {
+    "javascript": "node",
+    "typescript": "node",
+    "npm": "node",
+    "pip": "python",
+    "pypi": "python",
+}
+
+
+class _DeferredSandboxRuntime:
+    """Proxy forwarding SandboxRuntime calls once the post-plan runtime is provisioned."""
+
+    def __init__(self) -> None:
+        self._runtime: SandboxRuntime | None = None
+
+    def bind(self, runtime: SandboxRuntime) -> None:
+        self._runtime = runtime
+
+    def _require(self) -> SandboxRuntime:
+        if self._runtime is None:
+            raise RuntimeError("Sandbox runtime has not been started yet")
+        return self._runtime
+
+    @property
+    def config(self) -> SandboxConfig:
+        return self._require().config
+
+    @property
+    def status(self) -> SandboxStatus:
+        if self._runtime is None:
+            return SandboxStatus.PENDING
+        return self._runtime.status
+
+    async def start(self) -> None:
+        await self._require().start()
+
+    async def exec_command(
+        self,
+        cmd: list[str],
+        timeout_seconds: float = 120.0,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        return await self._require().exec_command(cmd, timeout_seconds=timeout_seconds, env=env)
+
+    async def stop(self) -> None:
+        if self._runtime is not None:
+            await self._runtime.stop()
+
+    async def isolate_network(self) -> None:
+        await self._require().isolate_network()
+
+    async def is_running(self) -> bool:
+        if self._runtime is None:
+            return False
+        return await self._runtime.is_running()
+
+    async def __aenter__(self) -> SandboxRuntime:
+        return await self._require().__aenter__()
+
+    async def __aexit__(self, *args: object) -> None:
+        await self._require().__aexit__(*args)
+
+
+async def _resolve_execution_image_with_plan(
+    root: Path,
+    spec: PlanSpec,
+    *,
+    explicit_override: str | None = None,
+) -> str:
+    """Resolve execution image after PlanSpec so greenfield repos use planned ecosystems."""
+    if explicit_override is not None and explicit_override.strip():
+        return explicit_override.strip()
+
+    ecosystems = default_manifest_registry.get_ecosystems()
+    by_name: dict[str, EcosystemConfig] = {eco.name: eco for eco in ecosystems}
+    matched_by_name: dict[str, EcosystemConfig] = {
+        eco.name: eco for eco in default_manifest_registry.detect_ecosystems(root)
+    }
+
+    for dep in spec.dependencies:
+        eco_key = _ECOSYSTEM_ALIASES.get(dep.ecosystem.lower(), dep.ecosystem.lower())
+        if eco_key in by_name:
+            matched_by_name[eco_key] = by_name[eco_key]
+
+    planned_paths = [*spec.target_files, *(task.target_file for task in spec.tasks)]
+    for raw_path in planned_paths:
+        filename = Path(raw_path).name
+        for eco in ecosystems:
+            if filename in eco.manifest_files:
+                matched_by_name[eco.name] = eco
+
+    if not matched_by_name:
+        return await resolve_execution_image(root, explicit_override=explicit_override)
+    if len(matched_by_name) == 1:
+        return next(iter(matched_by_name.values())).base_image
+
+    matched = list(matched_by_name.values())
+    return await ensure_composite_image(matched, tag=compute_composite_tag(matched))
 
 
 class Orchestrator:
@@ -454,8 +555,6 @@ class Orchestrator:
             context = await call(manager.create_worktree(task_id, base_ref=base_ref))
             root = context.worktree_path
             base_commit = context.base_ref
-            if not image:
-                image = await resolve_execution_image(root, explicit_override=self.image)
             await asyncio.to_thread(
                 (report_dir / "request.json").write_text,
                 PlannerInput(
@@ -468,32 +567,10 @@ class Orchestrator:
                 if await asyncio.to_thread(target.read_bytes):
                     await call(manager.apply_patch(task_id, target))
             workspace_restored = True
-            stage = "sandbox"
-
-            def _resolve_host_cache_mounts() -> dict[str, str]:
-                mounts: dict[str, str] = {}
-                for eco in default_manifest_registry.get_ecosystems():
-                    cache_dir = Path(eco.host_cache_path).expanduser().resolve()
-                    if cache_dir.is_dir():
-                        mounts[str(cache_dir)] = f"/host-cache/{eco.name}"
-                return mounts
-
-            host_cache_mounts = await asyncio.to_thread(_resolve_host_cache_mounts)
-
-            runtime = self.sandbox(
-                SandboxConfig(
-                    task_id=task_id,
-                    workspace_path=root,
-                    image=image,
-                    network_disabled=self.network_disabled,
-                    host_cache_mounts=host_cache_mounts,
-                    report_dir=report_dir,
-                )
-            )
-            await call(runtime.start())
             diff = WorktreeWorkspaceDiff(manager)
+            deferred_runtime = _DeferredSandboxRuntime()
             stage = "planner"
-            agents = self.agents(root, runtime, diff)
+            agents = self.agents(root, deferred_runtime, diff)
             restored_spec = False
             spec: PlanSpec | None = None
             if previous and resume_stage not in {"workspace", "sandbox", "planner"}:
@@ -517,6 +594,34 @@ class Orchestrator:
             if spec.has_open_questions or spec.open_questions:
                 reason = "Unresolved planning questions: " + "; ".join(spec.open_questions)
             else:
+                stage = "sandbox"
+                if not image:
+                    image = await _resolve_execution_image_with_plan(
+                        root, spec, explicit_override=self.image
+                    )
+
+                def _resolve_host_cache_mounts() -> dict[str, str]:
+                    mounts: dict[str, str] = {}
+                    for eco in default_manifest_registry.get_ecosystems():
+                        cache_dir = Path(eco.host_cache_path).expanduser().resolve()
+                        if cache_dir.is_dir():
+                            mounts[str(cache_dir)] = f"/host-cache/{eco.name}"
+                    return mounts
+
+                host_cache_mounts = await asyncio.to_thread(_resolve_host_cache_mounts)
+
+                runtime = self.sandbox(
+                    SandboxConfig(
+                        task_id=task_id,
+                        workspace_path=root,
+                        image=image,
+                        network_disabled=self.network_disabled,
+                        host_cache_mounts=host_cache_mounts,
+                        report_dir=report_dir,
+                    )
+                )
+                deferred_runtime.bind(runtime)
+                await call(runtime.start())
                 if spec.dependencies:
                     stage = "setup"
                     await invoke(self._setup_workspace_dependencies(runtime, spec.dependencies))
@@ -680,7 +785,11 @@ class Orchestrator:
                         try:
                             await call(manager.remove_worktree(task_id))
                             if await asyncio.to_thread(root.exists):
-                                raise RuntimeError(f"Worktree still exists at {root}")
+                                logger.warning(
+                                    "run.worktree_residual",
+                                    task_id=task_id,
+                                    path=str(root),
+                                )
                         except BaseException as exc:
                             cleanup_errors.append(f"worktree: {exc}")
 

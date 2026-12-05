@@ -290,3 +290,124 @@ async def test_planner_reports_turn_exhaustion_when_provider_ignores_finalizatio
     assert "turn limit" in spec.open_questions[0]
     assert llm.call_count == 1
     assert not any(e.event_type == "planner.tool_call" for e in sink.events)
+
+
+@pytest.mark.asyncio
+async def test_planner_parses_dependencies_from_draft(workspace: Path) -> None:
+    """PlannerAgent._build_planspec extracts valid DependencySpec entries from draft."""
+    fake_plan = {
+        "summary": "Build Flask API",
+        "target_files": ["app.py"],
+        "tasks": [
+            {
+                "step": 1,
+                "description": "Create Flask app",
+                "target_file": "app.py",
+                "action": "create",
+            }
+        ],
+        "dependencies": [
+            {"ecosystem": "Python", "package": "flask", "version": "3.0.0"},
+            {"ecosystem": "node", "package": "vitest", "version": ""},
+            {"ecosystem": "", "package": "ignored"},
+            "invalid-entry",
+        ],
+        "acceptance_criteria": ["GET / returns 200"],
+        "has_open_questions": False,
+        "open_questions": [],
+        "content": "# Flask API",
+    }
+
+    llm = FakeLLMClient()
+    llm.enqueue(
+        LLMResponse(
+            content=f"```json\n{json.dumps(fake_plan)}\n```",
+            tool_calls=[],
+            stop_reason=StopReason.END_TURN,
+        )
+    )
+    agent = PlannerAgent(llm=llm, workspace_root=workspace)
+    spec = await agent.run(PlannerInput(task_id="task-deps", prompt="Build Flask API"))
+
+    assert len(spec.dependencies) == 2
+    assert spec.dependencies[0].ecosystem == "python"
+    assert spec.dependencies[0].package == "flask"
+    assert spec.dependencies[0].version == "3.0.0"
+    assert spec.dependencies[1].ecosystem == "node"
+    assert spec.dependencies[1].package == "vitest"
+    assert spec.dependencies[1].version is None
+
+
+@pytest.mark.asyncio
+async def test_planner_adapter_populates_skeleton_and_empty_state(tmp_path: Path) -> None:
+    """PlannerAdapter pre-populates skeleton for populated and empty workspaces."""
+    from oswald.core.orchestrator.pipeline import PlannerInput as OrchestratorPlannerInput
+    from oswald.core.orchestrator.planner import PlannerAdapter
+
+    empty_ws = tmp_path / "empty_ws"
+    empty_ws.mkdir()
+    (empty_ws / ".git").mkdir()
+
+    llm_empty = FakeLLMClient()
+    llm_empty.enqueue(
+        LLMResponse(
+            content=json.dumps(
+                {
+                    "summary": "Init app",
+                    "target_files": ["main.py"],
+                    "tasks": [],
+                    "acceptance_criteria": [],
+                    "has_open_questions": False,
+                    "open_questions": [],
+                    "content": "# Init",
+                }
+            ),
+            tool_calls=[],
+            stop_reason=StopReason.END_TURN,
+        )
+    )
+    adapter_empty = PlannerAdapter(PlannerAgent(llm=llm_empty, workspace_root=empty_ws))
+    await adapter_empty.run(
+        OrchestratorPlannerInput(
+            task_id="t-empty",
+            request="Build app",
+            workspace_root=empty_ws,
+            base_commit="abc123",
+        )
+    )
+    assert "Workspace is empty (0 files)." in llm_empty.requests[0].messages[1].content
+
+    pop_ws = tmp_path / "pop_ws"
+    pop_ws.mkdir()
+    (pop_ws / "hello.py").write_text("def greet(name: str) -> str:\n    return name\n", encoding="utf-8")
+
+    llm_pop = FakeLLMClient()
+    llm_pop.enqueue(
+        LLMResponse(
+            content=json.dumps(
+                {
+                    "summary": "Update greet",
+                    "target_files": ["hello.py"],
+                    "tasks": [],
+                    "acceptance_criteria": [],
+                    "has_open_questions": False,
+                    "open_questions": [],
+                    "content": "# Update",
+                }
+            ),
+            tool_calls=[],
+            stop_reason=StopReason.END_TURN,
+        )
+    )
+    adapter_pop = PlannerAdapter(PlannerAgent(llm=llm_pop, workspace_root=pop_ws))
+    await adapter_pop.run(
+        OrchestratorPlannerInput(
+            task_id="t-pop",
+            request="Update greet",
+            workspace_root=pop_ws,
+            base_commit="abc123",
+        )
+    )
+    user_msg = llm_pop.requests[0].messages[1].content
+    assert "hello.py" in user_msg
+    assert "def greet" in user_msg
