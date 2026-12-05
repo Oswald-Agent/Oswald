@@ -328,6 +328,23 @@ class CoderAgent:
                 continue
         return None
 
+    @staticmethod
+    def _parse_changed_files_from_diff(diff: str) -> list[str]:
+        """Extract unique relative file paths from unified git diff headers."""
+        files: list[str] = []
+        seen: set[str] = set()
+        for line in diff.splitlines():
+            if not line.startswith("diff --git "):
+                continue
+            match = re.match(r'^diff --git a/.+? b/(.+)$', line)
+            if not match:
+                continue
+            path = match.group(1).strip().strip('"')
+            if path and path not in seen:
+                seen.add(path)
+                files.append(path)
+        return files
+
     async def run(self, input_data: CoderInput) -> CodeChanges:
         """Run with bounded progress logging and exception-safe timer cleanup."""
         async with agent_scope("coder", input_data.task_id, input_data.attempt) as progress:
@@ -357,6 +374,18 @@ class CoderAgent:
             self.budget_guard.check(input_data.task_id)
 
             messages = compact_tool_history(messages, tool_call_history, turn)
+            finalize_only = turn == self.max_turns
+            if finalize_only:
+                messages.append(
+                    Message(
+                        role=Role.USER,
+                        content=(
+                            "This turn is reserved for finalization. No tools are available. "
+                            "Return completion JSON now ('status': 'COMPLETED' or 'ESCALATED', "
+                            "'summary', and 'content') based on the changes already made."
+                        ),
+                    )
+                )
 
             try:
                 response = await complete(
@@ -364,7 +393,7 @@ class CoderAgent:
                     LLMRequest(
                         model=self.model,
                         messages=messages,
-                        tools=CODER_TOOL_DEFINITIONS,
+                        tools=[] if finalize_only else CODER_TOOL_DEFINITIONS,
                         temperature=0.0,
                     ),
                     turn=turn,
@@ -393,6 +422,18 @@ class CoderAgent:
             )
 
             if response.tool_calls:
+                if finalize_only:
+                    final_draft = {
+                        "status": "ESCALATED",
+                        "summary": "Coder requested tools during its finalization turn",
+                        "content": (
+                            "# Turn Ceiling Escalation\n"
+                            "Coder requested tools during its reserved finalization turn "
+                            "instead of returning completion JSON."
+                        ),
+                        "escalation": "Coder requested tools during its reserved finalization turn.",
+                    }
+                    break
                 # Append assistant tool invocation message
                 messages.append(
                     Message(
@@ -506,11 +547,7 @@ class CoderAgent:
                 "escalation": f"Coder agent reached maximum turn limit ({self.max_turns}) without completion.",
             }
 
-        # Post-loop mechanical assembly and boundary verification
-        diff = await self.workspace_diff.diff_since_base(input_data.task_id)
-        changed_files = await self.workspace_diff.changed_files(input_data.task_id)
-
-        # Handle ESCALATED draft
+        # Handle ESCALATED draft before querying git diff
         if final_draft.get("status") == "ESCALATED":
             changes = CodeChanges(
                 task_id=input_data.task_id,
@@ -531,6 +568,12 @@ class CoderAgent:
                 )
             )
             return changes
+
+        # Post-loop mechanical assembly and boundary verification (single diff call)
+        diff = await self.workspace_diff.diff_since_base(input_data.task_id)
+        changed_files = self._parse_changed_files_from_diff(diff)
+        if not changed_files and diff.strip():
+            changed_files = await self.workspace_diff.changed_files(input_data.task_id)
 
         # COMPLETED path: verify scope whitelist against git diff
         whitelist_set = {

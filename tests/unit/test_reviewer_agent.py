@@ -639,3 +639,17 @@ async def test_coder_tester_reviewer_handoff(tmp_path: Path, test_exit_code: int
         produced_by=Provenance(agent="reviewer", model="fake/reviewer"),
     )
     assert await store.load(ref, ReviewVerdict) == verdict
+
+
+async def test_reviewer_cannot_approve_zero_tests_run(
+    review_inputs: tuple[PlanSpec, CodeChanges, TestResults],
+) -> None:
+    """Verify passed=True with tests_run=0 cannot be rubber-stamped as APPROVED."""
+    spec, changes, results = review_inputs
+    results = results.model_copy(update={"passed": True, "tests_run": 0})
+    client = FakeLLMClient()
+    client.enqueue_text(_response("APPROVED"))
+    verdict = await ReviewerAgent(client, model="fake/reviewer").run(_input(spec, changes, results))
+    assert verdict.verdict == "CHANGES_REQUESTED"
+    assert "Changes cannot be approved while tests fail" in verdict.blocking_issues
+

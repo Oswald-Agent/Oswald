@@ -95,7 +95,7 @@ class TesterAgent:
         event_sink: EventSink | None = None,
         indexer: CodeIndexer | None = None,
         model: str = "gemini/gemini-2.0-flash",
-        max_turns: int = 100,
+        max_turns: int = 35,
         max_schema_retries: int = 2,
         prompt_path: Path | None = None,
     ) -> None:
@@ -234,16 +234,43 @@ class TesterAgent:
                         None,
                     )
                 executable = Path(command[0]).name if command else ""
+                python_inline = bool(
+                    command
+                    and executable.startswith(("python", "pypy"))
+                    and "-c" in command
+                )
+                inline_code = (
+                    " ".join(command[command.index("-c") + 1 :]) if python_inline else ""
+                )
                 pip_command = bool(re.fullmatch(r"pip(?:\d+(?:\.\d+)?)?", executable)) or (
                     executable.startswith(("python", "pypy"))
                     and "-m" in command
                     and "pip" in command
                 )
-                if pip_command and any(action in command for action in {"install", "uninstall"}):
+                inline_pip_command = python_inline and (
+                    (
+                        re.search(r"\bpip(?:\d+(?:\.\d+)?)?\b", inline_code)
+                        and re.search(r"\b(install|uninstall)\b", inline_code)
+                    )
+                    or "ensurepip" in inline_code
+                )
+                if (
+                    pip_command and any(action in command for action in {"install", "uninstall"})
+                ) or inline_pip_command:
                     return (
                         "PermissionDenied: do not install packages in the offline sandbox. "
                         "Build required dependencies into an image on the host, then resume with "
                         "continue --image <prepared-image>. Report missing dependencies as a blocker.",
+                        False,
+                        None,
+                    )
+                if python_inline and re.search(
+                    r"\b(subprocess|os\.system|os\.popen)\b", inline_code
+                ):
+                    return (
+                        "PermissionDenied: do not wrap commands in python -c subprocess calls. "
+                        "Pass the direct command argument list to run_diagnostic_command or "
+                        "run_test_command.",
                         False,
                         None,
                     )
@@ -269,17 +296,18 @@ class TesterAgent:
                 timeout = float(args.get("timeout_seconds") or 120.0)
                 command_result = await execute_test_command(self.sandbox, command, timeout)
 
-                python_inline = bool(
-                    command
-                    and Path(command[0]).name.startswith(("python", "pypy"))
-                    and "-c" in command
-                )
                 npm_diagnostic = bool(
                     len(command) > 1
                     and Path(command[0]).name in {"npm", "npm.cmd"}
                     and (command[1] in {"ci", "start"} or command[1:3] == ["run", "build"])
                 )
-                if name == "run_diagnostic_command" or python_inline or npm_diagnostic:
+                if name == "run_diagnostic_command":
+                    return (
+                        f"Exit {command_result.exit_code}\n{command_result.output}",
+                        not command_result.execution_error,
+                        None,
+                    )
+                if python_inline or npm_diagnostic:
                     return (
                         f"Exit {command_result.exit_code}\n{command_result.output}",
                         command_result.exit_code == 0 and not command_result.execution_error,
@@ -469,6 +497,7 @@ class TesterAgent:
         final_draft: dict[str, Any] | None = None
         schema_retries = 0
         tool_failures: dict[str, int] = {}
+        per_tool_failures: dict[str, int] = {}
         verified_workspaces: dict[str, dict[str, str]] = {}
         report_requested = False
         tool_call_history: dict[str, tuple[int, str, str]] = {}
@@ -625,9 +654,11 @@ class TesterAgent:
                     sig = f"{call.name}:{json.dumps(call.arguments, sort_keys=True)}"
                     if tool_success:
                         tool_failures.pop(sig, None)
+                        per_tool_failures.pop(call.name, None)
                     else:
                         tool_failures[sig] = tool_failures.get(sig, 0) + 1
-                        if tool_failures[sig] >= 3:
+                        per_tool_failures[call.name] = per_tool_failures.get(call.name, 0) + 1
+                        if tool_failures[sig] >= 3 or per_tool_failures[call.name] >= 4:
                             circuit_broken = True
 
                     await self.event_sink.emit(

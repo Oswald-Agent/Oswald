@@ -1,6 +1,7 @@
 """Unit tests for CoderAgent execution loop, boundary verification, and error handling."""
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -498,3 +499,106 @@ def test_shared_plan_assigns_test_tasks_to_tester(workspace: Path) -> None:
     assert '"test_main.py"' not in prompt
     assert "2. [CREATE]" not in prompt
     assert "1. [MODIFY]" in prompt
+
+
+async def test_coder_reserved_finalization_turn_saves_completed_work(workspace: Path) -> None:
+    llm = FakeLLMClient()
+    # Turn 1: tool call
+    llm.enqueue(
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="c1",
+                    name="read_file_range",
+                    arguments={"file_path": "main.py", "start_line": 1, "end_line": 5},
+                )
+            ],
+            stop_reason=StopReason.TOOL_USE,
+        )
+    )
+    # Turn 2 (max_turns=2): reserved tool-less finalization turn
+    llm.enqueue_text(
+        json.dumps(
+            {
+                "status": "COMPLETED",
+                "summary": "Finalized on reserved turn",
+                "content": "# Notes\nSaved before turn limit.",
+            }
+        )
+    )
+
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="task-001", workspace_path=workspace))
+    await sandbox.start()
+    diff = (
+        "diff --git a/main.py b/main.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/main.py\n"
+        "+++ b/main.py\n"
+        "@@ -1 +1 @@\n-old\n+new\n"
+    )
+    fake_diff = FakeWorkspaceDiff(diff=diff, changed_files=["main.py"])
+    spec = PlanSpec(
+        task_id="task-001",
+        summary="Update main",
+        target_files=["main.py"],
+        content="# Spec",
+    )
+    agent = CoderAgent(llm, sandbox, fake_diff, workspace, max_turns=2)
+    res = await agent.run(CoderInput(task_id="task-001", spec=spec))
+
+    assert res.status == "COMPLETED"
+    assert res.modified_files == ["main.py"]
+    assert llm.requests[0].tools
+    assert llm.requests[1].tools == []
+    assert "reserved for finalization" in llm.requests[1].messages[-1].content
+
+
+async def test_coder_deduplicates_workspace_diff_calls(workspace: Path) -> None:
+    class CountingWorkspaceDiff(FakeWorkspaceDiff):
+        def __init__(self, diff: str, changed_files: list[str]) -> None:
+            super().__init__(diff=diff, changed_files=changed_files)
+            self.diff_calls = 0
+            self.changed_files_calls = 0
+
+        async def diff_since_base(self, task_id: str) -> str:
+            self.diff_calls += 1
+            return await super().diff_since_base(task_id)
+
+        async def changed_files(self, task_id: str) -> list[str]:
+            self.changed_files_calls += 1
+            return await super().changed_files(task_id)
+
+    llm = FakeLLMClient()
+    llm.enqueue_text(
+        json.dumps(
+            {
+                "status": "COMPLETED",
+                "summary": "Done",
+                "content": "# Notes",
+            }
+        )
+    )
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="task-001", workspace_path=workspace))
+    await sandbox.start()
+    diff = (
+        "diff --git a/main.py b/main.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/main.py\n"
+        "+++ b/main.py\n"
+        "@@ -1 +1 @@\n-old\n+new\n"
+    )
+    counting_diff = CountingWorkspaceDiff(diff=diff, changed_files=["main.py"])
+    spec = PlanSpec(
+        task_id="task-001",
+        summary="Update main",
+        target_files=["main.py"],
+        content="# Spec",
+    )
+    res = await CoderAgent(llm, sandbox, counting_diff, workspace).run(
+        CoderInput(task_id="task-001", spec=spec)
+    )
+    assert res.status == "COMPLETED"
+    assert res.modified_files == ["main.py"]
+    assert counting_diff.diff_calls == 1
+    assert counting_diff.changed_files_calls == 0
+
