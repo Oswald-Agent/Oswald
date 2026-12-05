@@ -10,14 +10,33 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
+from opentelemetry.trace import StatusCode
 from pydantic import BaseModel, Field
 from structlog.typing import EventDict
 
 from oswald.core.artifacts.models import CodeChanges, PlanSpec, ReviewVerdict, TestResults
 from oswald.core.llm.protocol import LLMClient
 from oswald.core.llm.types import LLMRequest, LLMResponse
+from oswald.observability.otel import get_meter, get_tracer
 
 logger = structlog.get_logger()
+_tracer = get_tracer("oswald.agents")
+_meter = get_meter("oswald.agents")
+_llm_duration_hist = _meter.create_histogram(
+    "oswald.llm.duration_seconds",
+    unit="s",
+    description="Duration of LLM completion calls",
+)
+_llm_tokens_counter = _meter.create_counter(
+    "oswald.llm.tokens",
+    unit="1",
+    description="Cumulative LLM tokens by direction and model",
+)
+_tool_calls_counter = _meter.create_counter(
+    "oswald.tool.calls",
+    unit="1",
+    description="Count of agent tool dispatches",
+)
 
 
 class UsageStats(BaseModel):
@@ -178,34 +197,52 @@ async def agent_scope(
     token = _active.set(progress)
     progress.log("agent.started")
     heartbeat = asyncio.create_task(_heartbeat(progress, run.interval if run else 10))
-    try:
-        yield progress
-    except asyncio.CancelledError:
-        progress.outcome = "cancelled"
-        progress.details = {"reason": "Cancelled during agent execution"}
-        raise
-    except Exception as exc:
-        progress.outcome = "failed"
-        progress.details = {"error_type": type(exc).__name__}
-        raise
-    finally:
-        heartbeat.cancel()
-        with suppress(asyncio.CancelledError):
-            await heartbeat
-        progress.log(
-            "agent." + progress.outcome,
-            level="error"
-            if progress.outcome == "failed"
-            else "warning"
-            if progress.outcome in {"cancelled", "stopped"}
-            else "info",
-            **progress.details,
-        )
-        if run is not None:
-            fields = progress.fields()
-            fields.pop("task_id")
-            run.agents.append(AgentStats(**fields, outcome=progress.outcome))
-        _active.reset(token)
+    with _tracer.start_as_current_span(
+        f"oswald.agent.{agent}",
+        attributes={
+            "oswald.task_id": task_id,
+            "oswald.agent": agent,
+            "oswald.attempt": attempt,
+        },
+    ) as span:
+        try:
+            yield progress
+        except asyncio.CancelledError:
+            progress.outcome = "cancelled"
+            progress.details = {"reason": "Cancelled during agent execution"}
+            span.set_status(StatusCode.ERROR, "cancelled")
+            raise
+        except Exception as exc:
+            progress.outcome = "failed"
+            progress.details = {"error_type": type(exc).__name__}
+            span.record_exception(exc)
+            span.set_status(StatusCode.ERROR, str(exc))
+            raise
+        finally:
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat
+            span.set_attribute("oswald.agent.outcome", progress.outcome)
+            span.set_attribute("oswald.agent.llm_calls", progress.llm_calls)
+            span.set_attribute("oswald.agent.tool_calls", progress.tool_calls)
+            span.set_attribute("oswald.agent.tool_errors", progress.tool_errors)
+            if progress.usage_known:
+                span.set_attribute("oswald.agent.tokens_in", progress.tokens_in)
+                span.set_attribute("oswald.agent.tokens_out", progress.tokens_out)
+            progress.log(
+                "agent." + progress.outcome,
+                level="error"
+                if progress.outcome == "failed"
+                else "warning"
+                if progress.outcome in {"cancelled", "stopped"}
+                else "info",
+                **progress.details,
+            )
+            if run is not None:
+                fields = progress.fields()
+                fields.pop("task_id")
+                run.agents.append(AgentStats(**fields, outcome=progress.outcome))
+            _active.reset(token)
 
 
 def current_task_id() -> str | None:
@@ -220,16 +257,38 @@ async def complete(llm: LLMClient, request: LLMRequest, *, turn: int = 1) -> LLM
     if progress is not None:
         progress.llm_calls += 1
         progress.action = "waiting_for_model"
-    try:
-        response = await llm.complete(request)
-    except BaseException:
-        if progress is not None:
-            # A failed/cancelled request may have consumed tokens without returning usage.
-            progress.usage_known = False
-        raise
-    finally:
-        if progress is not None:
-            progress.action = "processing"
+    start = time.monotonic()
+    with _tracer.start_as_current_span(
+        "oswald.llm.complete",
+        attributes={"oswald.model": request.model, "oswald.turn": turn},
+    ) as span:
+        try:
+            response = await llm.complete(request)
+        except BaseException as exc:
+            if progress is not None:
+                # A failed/cancelled request may have consumed tokens without returning usage.
+                progress.usage_known = False
+            span.record_exception(exc)
+            span.set_status(StatusCode.ERROR, str(exc))
+            raise
+        finally:
+            _llm_duration_hist.record(
+                time.monotonic() - start,
+                attributes={"model": request.model},
+            )
+            if progress is not None:
+                progress.action = "processing"
+        span.set_attribute("oswald.llm.stop_reason", str(response.stop_reason))
+        span.set_attribute("oswald.llm.prompt_tokens", response.usage.prompt_tokens)
+        span.set_attribute("oswald.llm.completion_tokens", response.usage.completion_tokens)
+        _llm_tokens_counter.add(
+            response.usage.prompt_tokens,
+            attributes={"direction": "input", "model": request.model},
+        )
+        _llm_tokens_counter.add(
+            response.usage.completion_tokens,
+            attributes={"direction": "output", "model": request.model},
+        )
     if progress is not None:
         known = response.provider_metadata.get(
             "usage_available",
@@ -256,17 +315,28 @@ def tool_call(name: str) -> Iterator[ToolProgress]:
         progress.tool_calls += 1
         progress.action = "tool:" + name[:80]
         progress.log("agent.tool_started", tool=name[:80])
-    try:
-        yield tool
-    except BaseException:
-        tool.success = False
-        raise
-    finally:
-        if progress is not None:
-            progress.tool_errors += int(not tool.success)
-            progress.action = "processing"
-            progress.log(
-                "agent.tool_completed" if tool.success else "agent.tool_failed",
-                level="debug" if tool.success else "warning",
-                tool=name[:80],
+    with _tracer.start_as_current_span(
+        f"oswald.tool.{name[:80]}",
+        attributes={"oswald.tool.name": name[:80]},
+    ) as span:
+        try:
+            yield tool
+        except BaseException as exc:
+            tool.success = False
+            span.record_exception(exc)
+            span.set_status(StatusCode.ERROR, str(exc))
+            raise
+        finally:
+            span.set_attribute("oswald.tool.success", tool.success)
+            _tool_calls_counter.add(
+                1,
+                attributes={"tool": name[:80], "success": str(tool.success).lower()},
             )
+            if progress is not None:
+                progress.tool_errors += int(not tool.success)
+                progress.action = "processing"
+                progress.log(
+                    "agent.tool_completed" if tool.success else "agent.tool_failed",
+                    level="debug" if tool.success else "warning",
+                    tool=name[:80],
+                )

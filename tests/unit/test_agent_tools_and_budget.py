@@ -12,11 +12,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from oswald.cli.__main__ import run as cli_run
-from oswald.core.agents.budget import BudgetedLLMClient, TokenBudgetGuard
+from oswald.core.agents.budget import TokenAndCostBudgetGuard, record_budget_usage
 from oswald.core.agents.coder import BudgetExceededError, CoderAgent, CoderInput
 from oswald.core.agents.planner import PlannerAgent, PlannerInput
 from oswald.core.agents.reviewer import ReviewerAgent, ReviewerInput
-from oswald.core.agents.telemetry import agent_scope
 from oswald.core.agents.tester import TesterAgent, TesterInput
 from oswald.core.agents.tool_runner import run_tool_calls_with_read_concurrency
 from oswald.core.artifacts.models import (
@@ -27,10 +26,7 @@ from oswald.core.artifacts.models import (
 )
 from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.llm.types import (
-    LLMRequest,
     LLMResponse,
-    Message,
-    Role,
     StopReason,
     TokenUsage,
     ToolCall,
@@ -393,34 +389,26 @@ async def test_run_http_probe_validation_and_execution(tmp_path: Path) -> None:
     assert sb.last_cmd[:2] == ["python3", "-c"]
 
 
-async def test_token_budget_guard_and_budgeted_client() -> None:
-    guard = TokenBudgetGuard(max_tokens=100, max_llm_calls=3)
-    inner = FakeLLMClient()
-    inner.enqueue(
-        LLMResponse(
-            content="ok",
-            stop_reason=StopReason.END_TURN,
-            usage=TokenUsage(prompt_tokens=40, completion_tokens=20, total_tokens=60),
-        )
-    )
-    inner.enqueue(
-        LLMResponse(
-            content="ok2",
-            stop_reason=StopReason.END_TURN,
-            usage=TokenUsage(prompt_tokens=30, completion_tokens=20, total_tokens=50),
-        )
-    )
-    client = BudgetedLLMClient(inner, guard)
+async def test_token_budget_guard_recording_and_enforcement() -> None:
+    from oswald.core.agents.budget import BudgetConfig
 
-    async with agent_scope("coder", "task-budget", 1):
-        guard.check("task-budget")
-        await client.complete(LLMRequest(model="m", messages=[Message(role=Role.USER, content="hi")]))
-        assert guard.get_usage("task-budget").total_tokens == 60
-        guard.check("task-budget")
-        await client.complete(LLMRequest(model="m", messages=[Message(role=Role.USER, content="hi")]))
-        assert guard.get_usage("task-budget").total_tokens == 110
-        with pytest.raises(BudgetExceededError, match="token budget"):
-            guard.check("task-budget")
+    guard = TokenAndCostBudgetGuard(BudgetConfig(max_tokens=100))
+    resp1 = LLMResponse(
+        content="ok",
+        stop_reason=StopReason.END_TURN,
+        usage=TokenUsage(prompt_tokens=40, completion_tokens=20, total_tokens=60),
+    )
+    resp2 = LLMResponse(
+        content="ok2",
+        stop_reason=StopReason.END_TURN,
+        usage=TokenUsage(prompt_tokens=30, completion_tokens=20, total_tokens=50),
+    )
+
+    guard.check("task-budget")
+    record_budget_usage(guard, "task-budget", resp1)
+    assert guard.get_usage("task-budget").total_tokens == 60
+    with pytest.raises(BudgetExceededError, match="token budget"):
+        record_budget_usage(guard, "task-budget", resp2)
 
 
 async def test_cli_wires_budget_guard_tuned_max_turns_and_reviewer_workspace(
@@ -451,7 +439,7 @@ async def test_cli_wires_budget_guard_tuned_max_turns_and_reviewer_workspace(
     runtime = FakeSandboxRuntime(SandboxConfig(task_id="cli", workspace_path=tmp_path))
     agents: Any = factory(tmp_path, runtime, FakeWorkspaceDiff())
 
-    assert isinstance(agents.coder.budget_guard, TokenBudgetGuard)
+    assert isinstance(agents.coder.budget_guard, TokenAndCostBudgetGuard)
     assert agents.coder.budget_guard is agents.tester.budget_guard
     assert agents.coder.budget_guard is agents.reviewer.budget_guard
     assert agents.coder.budget_guard is agents.planner.agent.budget_guard

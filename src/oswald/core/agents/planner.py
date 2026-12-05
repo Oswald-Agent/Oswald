@@ -12,6 +12,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
 from oswald.config import Settings
+from oswald.core.agents.budget import record_budget_usage
 from oswald.core.agents.coder import (
     BudgetGuard,
     EventSink,
@@ -21,10 +22,10 @@ from oswald.core.agents.coder import (
 )
 from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
+from oswald.core.agents.tool_batching import execute_tool_calls_batched
 from oswald.core.agents.tool_runner import (
     SHARED_READ_TOOL_NAMES,
     execute_shared_read_tool,
-    run_tool_calls_with_read_concurrency,
 )
 from oswald.core.artifacts.models import DependencySpec, PlanSpec, TaskItem
 from oswald.core.codeindex.indexer import CodeIndexer
@@ -316,6 +317,8 @@ class PlannerAgent:
                 )
                 raise
 
+            record_budget_usage(self.budget_guard, input_data.task_id, response, model=self.model)
+
             tool_calls = response.tool_calls or []
             if tool_calls:
                 if final_turn:
@@ -347,11 +350,7 @@ class PlannerAgent:
                         )
                     return tool_output
 
-                outputs = await run_tool_calls_with_read_concurrency(
-                    tool_calls,
-                    read_only_names=SHARED_READ_TOOL_NAMES | {"list_installed_packages"},
-                    run_one=_run_planner_tool,
-                )
+                outputs = await execute_tool_calls_batched(tool_calls, _run_planner_tool)
                 for tc, tool_output in zip(tool_calls, outputs, strict=True):
                     target_arg = (
                         tc.arguments.get("file_path")

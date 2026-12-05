@@ -5,6 +5,7 @@ with build-essential, setting appropriate toolchain environment variables withou
 language pairs.
 """
 
+import os
 import shutil
 import tempfile
 from collections.abc import Sequence
@@ -13,7 +14,25 @@ from pathlib import Path
 import structlog
 
 from oswald.core.sandbox.docker_runtime import run_docker_command
+from oswald.core.sandbox.exceptions import SandboxError
 from oswald.core.sandbox.manifest import EcosystemConfig, default_manifest_registry
+
+_DEFAULT_BUILD_TIMEOUT_SECONDS = 600.0
+_DEFAULT_BASE_IMAGE = "debian:bookworm-slim"
+
+
+def _resolve_build_timeout(timeout_seconds: float | None) -> float:
+    if timeout_seconds is not None:
+        if timeout_seconds <= 0:
+            raise ValueError("build_timeout_seconds must be positive")
+        return timeout_seconds
+    raw = os.getenv("OSWALD_IMAGE_BUILD_TIMEOUT_SECONDS")
+    if raw is not None:
+        parsed = float(raw)
+        if parsed <= 0:
+            raise ValueError("OSWALD_IMAGE_BUILD_TIMEOUT_SECONDS must be positive")
+        return parsed
+    return _DEFAULT_BUILD_TIMEOUT_SECONDS
 
 
 def compute_composite_tag(ecosystems: Sequence[EcosystemConfig]) -> str:
@@ -24,11 +43,12 @@ def compute_composite_tag(ecosystems: Sequence[EcosystemConfig]) -> str:
 
 def generate_composite_dockerfile(
     ecosystems: Sequence[EcosystemConfig],
-    base_image: str = "debian:bookworm-slim",
+    base_image: str | None = None,
 ) -> str:
     """Generate ephemeral multi-stage Dockerfile merging toolchains from official images into base_image."""
+    resolved_base = base_image or os.getenv("OSWALD_COMPOSITE_BASE_IMAGE", _DEFAULT_BASE_IMAGE)
     lines: list[str] = [
-        f"FROM {base_image} AS base",
+        f"FROM {resolved_base} AS base",
         "ENV DEBIAN_FRONTEND=noninteractive",
         "RUN apt-get update && apt-get install -y --no-install-recommends \\",
         "    build-essential \\",
@@ -63,11 +83,16 @@ async def ensure_composite_image(
     ecosystems: Sequence[EcosystemConfig],
     tag: str | None = None,
     docker_bin: str = "docker",
+    *,
+    build_timeout_seconds: float | None = None,
+    base_image: str | None = None,
 ) -> str:
     """Ensure composite container image exists locally, building it ephemerally if missing."""
     image_tag = tag or compute_composite_tag(ecosystems)
     if not shutil.which(docker_bin):
         return image_tag
+
+    resolved_timeout = _resolve_build_timeout(build_timeout_seconds)
 
     inspect_code, _, _ = await run_docker_command(
         ["image", "inspect", image_tag], docker_bin=docker_bin
@@ -75,7 +100,8 @@ async def ensure_composite_image(
     if inspect_code == 0:
         return image_tag
 
-    dockerfile_content = generate_composite_dockerfile(ecosystems)
+    dockerfile_content = generate_composite_dockerfile(ecosystems, base_image=base_image)
+    logger = structlog.get_logger()
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             df_path = Path(tmpdir) / "Dockerfile"
@@ -83,16 +109,27 @@ async def ensure_composite_image(
             build_code, _, err = await run_docker_command(
                 ["build", "-t", image_tag, "-f", str(df_path), tmpdir],
                 docker_bin=docker_bin,
+                timeout_seconds=resolved_timeout,
             )
             if build_code != 0:
-                logger = structlog.get_logger()
-                logger.warning(
+                details = err.strip()
+                logger.error(
                     "composite_image.build_failed",
                     tag=image_tag,
-                    error=err.strip(),
+                    exit_code=build_code,
+                    error=details,
                 )
+                raise SandboxError(
+                    f"Failed to build composite sandbox image '{image_tag}' (exit {build_code})",
+                    details=details,
+                )
+    except SandboxError:
+        raise
     except Exception as exc:
-        logger = structlog.get_logger()
-        logger.warning("composite_image.build_exception", tag=image_tag, error=str(exc))
+        logger.error("composite_image.build_exception", tag=image_tag, error=str(exc))
+        raise SandboxError(
+            f"Failed to build composite sandbox image '{image_tag}': {exc}",
+            details=str(exc),
+        ) from exc
 
     return image_tag

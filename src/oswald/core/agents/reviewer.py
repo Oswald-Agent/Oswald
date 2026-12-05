@@ -8,6 +8,7 @@ from pathlib import Path
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from oswald.core.agents.budget import record_budget_usage
 from oswald.core.agents.coder import (
     BudgetGuard,
     EventSink,
@@ -220,6 +221,7 @@ class ReviewerAgent:
                 if schema_retries > 0 and last_schema_error is not None:
                     raise last_schema_error from err
                 raise
+            record_budget_usage(self.budget_guard, data.task_id, response, model=self.model)
             await self.event_sink.emit(
                 RunEvent(
                     task_id=data.task_id,

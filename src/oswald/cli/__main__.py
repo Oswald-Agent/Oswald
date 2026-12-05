@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from oswald.config import Settings
-from oswald.core.agents.budget import BudgetedLLMClient, TokenBudgetGuard
+from oswald.core.agents.budget import TokenAndCostBudgetGuard
 from oswald.core.agents.coder import CoderAgent
 from oswald.core.agents.planner import PlannerAgent
 from oswald.core.agents.reviewer import ReviewerAgent
@@ -46,18 +46,14 @@ async def run(args: argparse.Namespace) -> int:
     from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
 
     settings = Settings()
-    budget_guard = TokenBudgetGuard(
-        max_tokens=settings.task_max_tokens,
-        max_llm_calls=settings.task_max_llm_calls,
-    )
-    raw_client = LiteLLMAdapter(
+    budget_guard = TokenAndCostBudgetGuard.from_settings(settings)
+    client = LiteLLMAdapter(
         api_key=settings.llm_provider_key,
         api_base=settings.llm_base_url,
         timeout_seconds=settings.llm_timeout_seconds,
         min_request_interval_seconds=settings.llm_min_request_interval_seconds,
         retry_config=RetryConfig(max_retries=settings.llm_max_retries),
     )
-    client = BudgetedLLMClient(raw_client, budget_guard)
 
     def agents(root: Path, sandbox: SandboxRuntime, diff: WorkspaceDiff) -> Agents:
         if args.plan:

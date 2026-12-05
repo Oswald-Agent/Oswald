@@ -40,6 +40,40 @@ class Settings(BaseSettings):
         description="Minimum spacing between provider requests, including retries, per client",
     )
 
+    # Task budget ceilings & configurable pricing
+    task_max_tokens: int | None = Field(
+        default=None,
+        gt=0,
+        validation_alias="TASK_MAX_TOKENS",
+        description="Optional maximum cumulative tokens (prompt + completion) per task",
+    )
+    task_max_cost_usd: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias="TASK_MAX_COST_USD",
+        description="Optional maximum cumulative cost in USD per task",
+    )
+    llm_input_cost_per_million: float = Field(
+        default=0.0,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="LLM_INPUT_COST_PER_MILLION",
+        description="Default input token price in USD per 1M tokens",
+    )
+    llm_output_cost_per_million: float = Field(
+        default=0.0,
+        ge=0,
+        allow_inf_nan=False,
+        validation_alias="LLM_OUTPUT_COST_PER_MILLION",
+        description="Default output token price in USD per 1M tokens",
+    )
+    llm_model_pricing: dict[str, tuple[float, float]] = Field(
+        default_factory=dict,
+        validation_alias="LLM_MODEL_PRICING",
+        description="Optional per-model (input_per_1m, output_per_1m) USD pricing overrides",
+    )
+
     # Agent model configurations (LiteLLM format, e.g., gemini/gemini-2.0-flash, gpt-4o, claude-3-5-sonnet-20241022)
     default_model: str = Field(
         default="gemini/gemini-2.0-flash",
@@ -67,19 +101,7 @@ class Settings(BaseSettings):
         description="Model identifier for the Reviewer agent",
     )
 
-    # Budget & turn ceilings
-    task_max_tokens: int = Field(
-        default=500_000,
-        gt=0,
-        validation_alias="TASK_MAX_TOKENS",
-        description="Maximum cumulative tokens (prompt + completion) allowed per task",
-    )
-    task_max_llm_calls: int = Field(
-        default=120,
-        gt=0,
-        validation_alias="TASK_MAX_LLM_CALLS",
-        description="Maximum cumulative LLM calls allowed per task",
-    )
+    # Turn ceilings
     planner_max_turns: int = Field(
         default=15,
         ge=1,

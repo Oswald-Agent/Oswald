@@ -10,12 +10,24 @@ from typing import Any, Protocol, runtime_checkable
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
+from oswald.core.agents.budget import (
+    BudgetExceededError as BudgetExceededError,
+)
+from oswald.core.agents.budget import (
+    BudgetGuard as BudgetGuard,
+)
+from oswald.core.agents.budget import (
+    NoOpBudgetGuard as NoOpBudgetGuard,
+)
+from oswald.core.agents.budget import (
+    record_budget_usage,
+)
 from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
+from oswald.core.agents.tool_batching import execute_tool_calls_batched
 from oswald.core.agents.tool_runner import (
     SHARED_READ_TOOL_NAMES,
     execute_shared_read_tool,
-    run_tool_calls_with_read_concurrency,
 )
 from oswald.core.artifacts.models import CodeChanges, Finding, PlanSpec
 from oswald.core.codeindex.indexer import CodeIndexer
@@ -41,26 +53,6 @@ from oswald.core.tools.coder.checks import ALLOWLISTED_COMMANDS
 from oswald.core.vcs.workspace import WorkspaceDiff
 
 logger = structlog.get_logger(component="agent.coder")
-
-
-class BudgetExceededError(RuntimeError):
-    """Raised when token or compute budget ceiling is exceeded."""
-
-
-@runtime_checkable
-class BudgetGuard(Protocol):
-    """Protocol enforcing resource and token ceilings during agent execution."""
-
-    def check(self, task_id: str, est_tokens: int = 0) -> None:
-        """Verify task has remaining budget; raises BudgetExceededError if exhausted."""
-        ...
-
-
-class NoOpBudgetGuard:
-    """Default pass-through budget guard for testing and unconstrained runs."""
-
-    def check(self, task_id: str, est_tokens: int = 0) -> None:
-        pass
 
 
 class RunEvent(BaseModel):
@@ -385,6 +377,8 @@ class CoderAgent:
                 }
                 break
 
+            record_budget_usage(self.budget_guard, input_data.task_id, response, model=self.model)
+
             await self.event_sink.emit(
                 RunEvent(
                     task_id=input_data.task_id,
@@ -437,17 +431,13 @@ class CoderAgent:
                         tool.success = success
                     return output_text, success
 
-                results = await run_tool_calls_with_read_concurrency(
-                    response.tool_calls,
-                    read_only_names=SHARED_READ_TOOL_NAMES,
-                    run_one=_run_coder_tool,
+                batch_results = await execute_tool_calls_batched(
+                    response.tool_calls, _run_coder_tool
                 )
-
                 circuit_broken = False
                 for tc, (output_text, success) in zip(
-                    response.tool_calls, results, strict=True
+                    response.tool_calls, batch_results, strict=True
                 ):
-
                     # Circuit breaker check: detect 3 repeated identical failures
                     call_sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True)}"
                     if not success:
