@@ -2,11 +2,14 @@
 
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from oswald.core.sandbox.composite import (
     compute_composite_tag,
     ensure_composite_image,
     generate_composite_dockerfile,
 )
+from oswald.core.sandbox.exceptions import SandboxError
 from oswald.core.sandbox.manifest import (
     DEFAULT_ECOSYSTEMS,
     EcosystemConfig,
@@ -109,3 +112,40 @@ async def test_ensure_composite_image_returns_existing_tag() -> None:
         # Only inspect was called, build was not called
         assert mock_run_docker.call_count == 1
         assert "inspect" in mock_run_docker.call_args.args[0]
+
+
+async def test_ensure_composite_image_raises_on_build_failure() -> None:
+    """ensure_composite_image raises SandboxError instead of silently returning missing tag."""
+    node = next(e for e in DEFAULT_ECOSYSTEMS if e.name == "node")
+
+    with (
+        patch("shutil.which", return_value="/usr/bin/docker"),
+        patch(
+            "oswald.core.sandbox.composite.run_docker_command",
+            new_callable=AsyncMock,
+            side_effect=[(1, "", "no such image"), (1, "", "apt-get failed")],
+        ),
+        pytest.raises(SandboxError, match="oswald-composite:node"),
+    ):
+        await ensure_composite_image([node])
+
+
+async def test_ensure_composite_image_uses_configured_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Build timeout can be configured via OSWALD_IMAGE_BUILD_TIMEOUT_SECONDS or parameter."""
+    node = next(e for e in DEFAULT_ECOSYSTEMS if e.name == "node")
+    monkeypatch.setenv("OSWALD_IMAGE_BUILD_TIMEOUT_SECONDS", "900")
+
+    with (
+        patch("shutil.which", return_value="/usr/bin/docker"),
+        patch(
+            "oswald.core.sandbox.composite.run_docker_command",
+            new_callable=AsyncMock,
+            side_effect=[(1, "", "missing"), (0, "", "")],
+        ) as mock_run_docker,
+    ):
+        tag = await ensure_composite_image([node])
+        assert tag == "oswald-composite:node"
+        assert mock_run_docker.call_count == 2
+        assert mock_run_docker.call_args_list[1].kwargs["timeout_seconds"] == 900.0
