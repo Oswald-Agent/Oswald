@@ -4,9 +4,16 @@ on:
   push:
     branches:
       - main
+      - prototype
   pull_request:
     branches:
       - main
+      - prototype
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -15,17 +22,17 @@ jobs:
   quality:
     name: Code Quality & Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install uv
+      - name: Install uv & Python
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.12
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
 
       - name: Install dependencies from lockfile
         run: uv sync --frozen
@@ -48,6 +55,7 @@ jobs:
   integration:
     name: Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -79,13 +87,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install uv
+      - name: Install uv & Python
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.12
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
 
       - name: Install dependencies from lockfile
         run: uv sync --frozen
