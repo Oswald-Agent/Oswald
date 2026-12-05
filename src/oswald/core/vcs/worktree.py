@@ -279,7 +279,9 @@ class WorktreeManager:
             target_base = "HEAD"
 
         # Intent-to-add so git diff includes newly added files, excluding internal/dependency dirs
-        await self._run_git(["add", "-N", "--", ".", *_DIFF_EXCLUDES], cwd=worktree_path, check=False)
+        await self._run_git(
+            ["add", "-N", "--", ".", *_DIFF_EXCLUDES], cwd=worktree_path, check=False
+        )
 
         # Capture raw unified diff against the base commit
         _, diff_text, _ = await self._run_git(
