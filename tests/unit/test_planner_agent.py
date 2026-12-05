@@ -260,8 +260,7 @@ async def test_planner_reserves_final_turn_for_empty_workspace_plan(
     tool_results = [m for m in llm.requests[-1].messages if m.role == "tool"]
     assert len(tool_results) == max_turns - 1
     assert all(
-        m.content == "No files found."
-        or m.content.startswith("[Historical list_files output")
+        m.content == "No files found." or m.content.startswith("[Historical list_files output")
         for m in tool_results
     )
     if max_turns > 1:
@@ -379,7 +378,9 @@ async def test_planner_adapter_populates_skeleton_and_empty_state(tmp_path: Path
 
     pop_ws = tmp_path / "pop_ws"
     pop_ws.mkdir()
-    (pop_ws / "hello.py").write_text("def greet(name: str) -> str:\n    return name\n", encoding="utf-8")
+    (pop_ws / "hello.py").write_text(
+        "def greet(name: str) -> str:\n    return name\n", encoding="utf-8"
+    )
 
     llm_pop = FakeLLMClient()
     llm_pop.enqueue(

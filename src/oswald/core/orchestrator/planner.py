@@ -26,9 +26,7 @@ def _build_workspace_skeleton(workspace_root: Path, indexer: CodeIndexer | None 
     if not files:
         return "Workspace is empty (0 files)."
 
-    active_indexer = indexer or CodeIndexer(
-        workspace_root, store=SQLiteSymbolIndex(":memory:")
-    )
+    active_indexer = indexer or CodeIndexer(workspace_root, store=SQLiteSymbolIndex(":memory:"))
     active_indexer.scan_and_update()
     skeleton = active_indexer.get_skeleton()
     if skeleton:
