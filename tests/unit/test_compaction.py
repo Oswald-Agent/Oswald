@@ -7,7 +7,7 @@ from oswald.core.agents.compaction import compact_tool_history
 from oswald.core.agents.tester import TesterAgent, TesterInput
 from oswald.core.artifacts.models import CodeChanges, PlanSpec, TaskItem
 from oswald.core.llm.adapters.fake import FakeLLMClient
-from oswald.core.llm.types import Message, Role
+from oswald.core.llm.types import Message, Role, ToolCall
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig
 from oswald.core.vcs.workspace import FakeWorkspaceDiff
@@ -189,3 +189,158 @@ def test_tester_initial_messages_passes_lean_digest(tmp_path: Path) -> None:
     # Redundant full spec markdown dump must be excluded
     assert "## Specification Content (spec.md)" not in user_prompt
     assert "Redundant spec markdown text." not in user_prompt
+
+
+def test_compact_command_outputs_preserves_exit_code_and_head_tail() -> None:
+    """Verify run_test_command and run_diagnostic_command outputs compact with exit code + head/tail."""
+    test_lines = ["Exit 1 (1.25s)", "collected 12 items", "running suite..."]
+    test_lines.extend(f"noise line {i}" for i in range(1, 26))
+    test_lines.extend(["FAILED tests/test_app.py::test_calc - AssertionError", "1 failed, 11 passed"])
+    test_output = "\n".join(test_lines)
+
+    diag_lines = ["Exit 0", "python 3.12.15", "env ok"]
+    diag_lines.extend(f"pkg==1.0.{i}" for i in range(1, 20))
+    diag_lines.append("done")
+    diag_output = "\n".join(diag_lines)
+
+    messages = [
+        Message(role=Role.USER, content="Run tests"),
+        Message(role=Role.TOOL, content=test_output, tool_call_id="call-test-1"),
+        Message(role=Role.TOOL, content=diag_output, tool_call_id="call-diag-2"),
+    ]
+    tool_call_turns = {
+        "call-test-1": (1, "run_test_command", ""),
+        "call-diag-2": (2, "run_diagnostic_command", ""),
+    }
+
+    # Turn 3: neither is >= 3 turns old
+    turn3 = compact_tool_history(messages, tool_call_turns, current_turn=3)
+    assert turn3[1].content == test_output
+    assert turn3[2].content == diag_output
+
+    # Turn 4: call-test-1 (turn 1) is compacted; call-diag-2 (turn 2) is retained
+    turn4 = compact_tool_history(turn3, tool_call_turns, current_turn=4)
+    compacted_test = turn4[1].content
+    assert compacted_test.startswith("[Historical run_test_command output (exit 1, 30 lines) compacted]")
+    assert "Exit 1 (1.25s)" in compacted_test
+    assert "... (17 lines omitted) ..." in compacted_test
+    assert "FAILED tests/test_app.py::test_calc - AssertionError" in compacted_test
+    assert "noise line 10" not in compacted_test
+    assert turn4[2].content == diag_output
+
+    # Turn 5: call-diag-2 is compacted; call-test-1 remains idempotent
+    turn5 = compact_tool_history(turn4, tool_call_turns, current_turn=5)
+    assert turn5[1].content == compacted_test
+    compacted_diag = turn5[2].content
+    assert compacted_diag.startswith(
+        "[Historical run_diagnostic_command output (exit 0, 23 lines) compacted]"
+    )
+    assert "python 3.12.15" in compacted_diag
+    assert "done" in compacted_diag
+    assert "pkg==1.0.10" not in compacted_diag
+
+
+def test_compact_static_check_and_declared_imports_and_long_single_line() -> None:
+    """Verify run_static_check, check_declared_imports, and single-line blobs are compacted."""
+    static_lines = ["Check: ruff_check | Passed: False (exit 1)", "src/a.py:1:1 F401 unused"]
+    static_lines.extend(f"src/a.py:{i}:1 E501 line too long" for i in range(2, 25))
+    static_lines.append("Found 24 errors.")
+    static_output = "\n".join(static_lines)
+
+    imports_output = "All imports verified against declared packages."
+    huge_single_line = "Exit 2\n" + ("X" * 500)
+
+    messages = [
+        Message(role=Role.TOOL, content=static_output, tool_call_id="call-static"),
+        Message(role=Role.TOOL, content=imports_output, tool_call_id="call-imports"),
+        Message(role=Role.TOOL, content=huge_single_line, tool_call_id="call-blob"),
+    ]
+    tool_call_turns = {
+        "call-static": (1, "run_static_check", ""),
+        "call-imports": (1, "check_declared_imports", ""),
+        "call-blob": (1, "run_diagnostic_command", ""),
+    }
+
+    compacted = compact_tool_history(messages, tool_call_turns, current_turn=4)
+    assert compacted[0].content.startswith(
+        "[Historical run_static_check output (exit 1, 26 lines) compacted]"
+    )
+    assert "Found 24 errors." in compacted[0].content
+    assert "E501" in compacted[0].content
+    assert compacted[1].content.startswith(
+        "[Historical check_declared_imports output (1 lines) compacted]"
+    )
+    assert imports_output in compacted[1].content
+    assert "... [truncated]" in compacted[2].content
+    assert len(compacted[2].content) < len(huge_single_line)
+
+
+def test_compact_assistant_write_tool_calls_new_str_payloads() -> None:
+    """Verify large new_str payloads in edit_file/write_test_file assistant tool_calls are compacted."""
+    large_code = "\n".join(f"def fn_{i}(): return {i}" for i in range(20))
+    large_test = "\n".join(f"def test_{i}(): assert {i} == {i}" for i in range(15))
+    small_edit = "x = 2"
+
+    messages = [
+        Message(
+            role=Role.ASSISTANT,
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="tc-edit-large",
+                    name="edit_file",
+                    arguments={"file_path": "src/app.py", "old_str": "", "new_str": large_code},
+                ),
+                ToolCall(
+                    id="tc-edit-small",
+                    name="edit_file",
+                    arguments={"file_path": "src/cfg.py", "old_str": "x = 1", "new_str": small_edit},
+                ),
+            ],
+        ),
+        Message(role=Role.TOOL, content="Edited src/app.py", tool_call_id="tc-edit-large"),
+        Message(role=Role.TOOL, content="Edited src/cfg.py", tool_call_id="tc-edit-small"),
+        Message(
+            role=Role.ASSISTANT,
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="tc-test-large",
+                    name="write_test_file",
+                    arguments={"file_path": "tests/test_app.py", "old_str": "", "new_str": large_test},
+                ),
+            ],
+        ),
+        Message(role=Role.TOOL, content="Wrote tests/test_app.py", tool_call_id="tc-test-large"),
+    ]
+    tool_call_turns = {
+        "tc-edit-large": (1, "edit_file", "src/app.py"),
+        "tc-edit-small": (1, "edit_file", "src/cfg.py"),
+        "tc-test-large": (2, "write_test_file", "tests/test_app.py"),
+    }
+
+    # Turn 4: turn 1 calls are >= 3 turns old; turn 2 call is still retained
+    compacted_t4 = compact_tool_history(messages, tool_call_turns, current_turn=4)
+    t4_edit_large = compacted_t4[0].tool_calls[0]
+    t4_edit_small = compacted_t4[0].tool_calls[1]
+    t4_test_large = compacted_t4[3].tool_calls[0]
+
+    assert t4_edit_large.arguments["new_str"] == (
+        f"[Historical edit_file new_str for 'src/app.py' (20 lines, {len(large_code)} chars) "
+        "compacted to conserve context]"
+    )
+    assert t4_edit_large.arguments["file_path"] == "src/app.py"
+    assert t4_edit_large.arguments["old_str"] == ""
+    assert t4_edit_small.arguments["new_str"] == small_edit
+    assert t4_test_large.arguments["new_str"] == large_test
+
+    # Original messages must not be mutated
+    assert messages[0].tool_calls[0].arguments["new_str"] == large_code
+
+    # Turn 5: write_test_file is compacted, edit_file remains idempotent
+    compacted_t5 = compact_tool_history(compacted_t4, tool_call_turns, current_turn=5)
+    assert compacted_t5[0].tool_calls[0].arguments["new_str"] == t4_edit_large.arguments["new_str"]
+    assert compacted_t5[3].tool_calls[0].arguments["new_str"] == (
+        f"[Historical write_test_file new_str for 'tests/test_app.py' (15 lines, {len(large_test)} chars) "
+        "compacted to conserve context]"
+    )
