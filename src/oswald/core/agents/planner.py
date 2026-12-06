@@ -202,24 +202,41 @@ class PlannerAgent:
                 if isinstance(item, dict):
                     step = int(item.get("step", i))
                     desc = str(item.get("description", f"Step {step}")).strip()
-                    target = str(item.get("target_file", "")).strip()
-                    act = str(item.get("action", "modify")).lower()
-                    if act not in ("create", "modify", "delete"):
-                        act = "modify"
-                    details = str(item.get("details", "")).strip()
-                    if target:
-                        # Ensure target is registered in target_files whitelist
-                        if target not in target_files:
-                            target_files.append(target)
-                        tasks.append(
-                            TaskItem(
-                                step=step,
-                                description=desc or f"Execute step {step}",
-                                target_file=target,
-                                action=act,  # type: ignore[arg-type]
-                                details=details,
+                    raw_target = item.get("target_file")
+                    raw_action = item.get("action")
+                    target = raw_target.strip() if isinstance(raw_target, str) else ""
+                    action = raw_action.strip().lower() if isinstance(raw_action, str) else ""
+                    if action not in ("create", "modify", "delete"):
+                        # Check-only step: it grants no edit permission, so it never
+                        # enters the whitelist. One that still names a target is an
+                        # invalid edit task: raise, so the model gets a validation
+                        # error and retries instead of the allowlist silently widening.
+                        if target:
+                            raise ValueError(
+                                f"task step {step} declares unknown action {raw_action!r} for "
+                                f"target '{target}': use create, modify, or delete, or describe "
+                                "the check-only step in content"
                             )
+                        continue
+                    if not target or target.lower() in ("none", "null"):
+                        # A declared edit without a real file (for instance a JSON null
+                        # stringified into "None") must not become an editable target.
+                        raise ValueError(
+                            f"task step {step} declares action '{action}' without a valid target_file"
                         )
+                    details = str(item.get("details", "")).strip()
+                    # Ensure target is registered in target_files whitelist
+                    if target not in target_files:
+                        target_files.append(target)
+                    tasks.append(
+                        TaskItem(
+                            step=step,
+                            description=desc or f"Execute step {step}",
+                            target_file=target,
+                            action=action,  # type: ignore[arg-type]
+                            details=details,
+                        )
+                    )
 
         raw_deps = draft.get("dependencies", [])
         dependencies: list[DependencySpec] = []

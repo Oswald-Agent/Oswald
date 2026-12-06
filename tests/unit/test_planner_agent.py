@@ -412,3 +412,126 @@ async def test_planner_adapter_populates_skeleton_and_empty_state(tmp_path: Path
     user_msg = llm_pop.requests[0].messages[1].content
     assert "hello.py" in user_msg
     assert "def greet" in user_msg
+
+
+def _make_agent(workspace: Path) -> PlannerAgent:
+    return PlannerAgent(llm=FakeLLMClient(), workspace_root=workspace)
+
+
+def test_build_planspec_check_only_step_grants_no_editable_target(workspace: Path) -> None:
+    """A check-only step adds no editable target (issue #99)."""
+    agent = _make_agent(workspace)
+    draft = {
+        "summary": "Fix bug and check tests",
+        "target_files": ["calc.py"],
+        "tasks": [
+            {
+                "step": 1,
+                "description": "Fix zero division",
+                "target_file": "calc.py",
+                "action": "modify",
+            },
+            {
+                "step": 2,
+                "description": "Discover existing tests",
+                "target_file": None,
+                "action": "run_tests",
+            },
+        ],
+        "content": "# Fix\nAlso discover the existing tests.",
+    }
+
+    spec = agent._build_planspec("task-check", draft)
+
+    assert [t.step for t in spec.tasks] == [1]
+    assert spec.target_files == ["calc.py"]
+    assert "None" not in spec.target_files
+
+
+def test_build_planspec_null_target_with_edit_action_raises(workspace: Path) -> None:
+    """A declared edit with a JSON null target is a validation error, not a "None" file."""
+    agent = _make_agent(workspace)
+    draft = {
+        "summary": "Fix bug",
+        "target_files": [],
+        "tasks": [
+            {
+                "step": 1,
+                "description": "Fix zero division",
+                "target_file": None,
+                "action": "modify",
+            },
+        ],
+        "content": "# Fix",
+    }
+
+    with pytest.raises(ValueError, match="without a valid target_file"):
+        agent._build_planspec("task-null", draft)
+
+
+def test_build_planspec_stringified_none_target_raises(workspace: Path) -> None:
+    """A target literally named None is rejected instead of entering the whitelist."""
+    agent = _make_agent(workspace)
+    draft = {
+        "summary": "Fix bug",
+        "target_files": [],
+        "tasks": [
+            {
+                "step": 1,
+                "description": "Fix zero division",
+                "target_file": "None",
+                "action": "modify",
+            },
+        ],
+        "content": "# Fix",
+    }
+
+    with pytest.raises(ValueError, match="without a valid target_file"):
+        agent._build_planspec("task-none-literal", draft)
+
+
+def test_build_planspec_unknown_action_with_target_raises(workspace: Path) -> None:
+    """A task naming a file with an unknown action cannot widen the allowlist."""
+    agent = _make_agent(workspace)
+    draft = {
+        "summary": "Fix bug",
+        "target_files": [],
+        "tasks": [
+            {"step": 1, "description": "Run the suite", "target_file": "tests/", "action": "run"},
+        ],
+        "content": "# Fix",
+    }
+
+    with pytest.raises(ValueError, match="unknown action"):
+        agent._build_planspec("task-unknown-action", draft)
+
+
+def test_build_planspec_keeps_valid_edit_actions_with_intended_scope(workspace: Path) -> None:
+    """Valid create, modify, and delete tasks still reach Coder with their targets."""
+    agent = _make_agent(workspace)
+    draft = {
+        "summary": "Refactor calc",
+        "target_files": ["calc.py"],
+        "tasks": [
+            {
+                "step": 1,
+                "description": "Create helper",
+                "target_file": "helpers.py",
+                "action": "create",
+            },
+            {"step": 2, "description": "Modify calc", "target_file": "calc.py", "action": "MODIFY"},
+            {
+                "step": 3,
+                "description": "Delete legacy",
+                "target_file": "legacy.py",
+                "action": "delete",
+            },
+        ],
+        "content": "# Refactor",
+    }
+
+    spec = agent._build_planspec("task-valid", draft)
+
+    assert [t.action for t in spec.tasks] == ["create", "modify", "delete"]
+    assert spec.target_files == ["calc.py", "helpers.py", "legacy.py"]
+    assert spec.tasks[0].target_file == "helpers.py"
