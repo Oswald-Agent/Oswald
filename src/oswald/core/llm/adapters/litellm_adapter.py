@@ -128,6 +128,7 @@ class LiteLLMAdapter:
         enable_prompt_caching: bool | None = None,
         enable_thinking: bool | None = None,
         default_max_tokens: int | None = None,
+        provider_api_keys: dict[str, str] | None = None,
     ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
@@ -153,6 +154,7 @@ class LiteLLMAdapter:
             else os.getenv("OSWALD_LLM_ENABLE_THINKING", "").lower() in {"1", "true", "yes"}
         )
         self._default_max_tokens = default_max_tokens
+        self._provider_api_keys = dict(provider_api_keys or {})
         self._request_lock = asyncio.Lock()
         self._last_request_started: float | None = None
         self._api_key = api_key
@@ -261,12 +263,18 @@ class LiteLLMAdapter:
             else min(request.max_tokens, profile.default_max_tokens)
         )
 
+        api_key = (
+            (self._provider_api_keys.get(profile.api_key_env) or os.getenv(profile.api_key_env))
+            if profile.api_key_env
+            else None
+        ) or self._api_key
+
         kwargs: dict[str, Any] = {
             "model": request.model,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": request.temperature,
-            "api_key": self._api_key,
+            "api_key": api_key,
             "timeout": self._timeout_seconds,
             "num_retries": 0,
         }
