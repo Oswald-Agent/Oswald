@@ -1,7 +1,12 @@
 """Application configuration settings."""
 
+from typing import TYPE_CHECKING
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from oswald.core.llm.adapters.providers import ProviderProfile
 
 
 class Settings(BaseSettings):
@@ -38,6 +43,28 @@ class Settings(BaseSettings):
         allow_inf_nan=False,
         validation_alias="LLM_MIN_REQUEST_INTERVAL_SECONDS",
         description="Minimum spacing between provider requests, including retries, per client",
+    )
+    llm_max_tokens: int | None = Field(
+        default=None,
+        gt=0,
+        validation_alias="LLM_MAX_TOKENS",
+        description="Optional override for maximum output tokens per completion",
+    )
+    llm_context_window: int | None = Field(
+        default=None,
+        gt=0,
+        validation_alias="LLM_CONTEXT_WINDOW",
+        description="Optional override for model context window size",
+    )
+    llm_enable_thinking: bool = Field(
+        default=True,
+        validation_alias="LLM_ENABLE_THINKING",
+        description="Enable internal reasoning/thinking mode on reasoning models (on by default for coding)",
+    )
+    llm_stream: bool | None = Field(
+        default=None,
+        validation_alias="LLM_STREAM",
+        description="Optional override for streaming completions (None defers to provider profile)",
     )
 
     # Task budget ceilings & configurable pricing
@@ -149,3 +176,39 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    def resolve_llm_profile(self, model: str | None = None) -> "ProviderProfile":
+        """Resolve the modular ProviderProfile for the given or default model."""
+        from oswald.core.llm.adapters.providers import resolve_provider_profile
+
+        return resolve_provider_profile(model or self.default_model)
+
+    def effective_timeout_seconds(self) -> float:
+        """Return explicit LLM_TIMEOUT_SECONDS or the active provider profile default."""
+        if "llm_timeout_seconds" in self.model_fields_set:
+            return self.llm_timeout_seconds
+        return self.resolve_llm_profile().default_timeout_seconds
+
+    def effective_min_request_interval_seconds(self) -> float:
+        """Return explicit LLM_MIN_REQUEST_INTERVAL_SECONDS or the active provider profile default."""
+        if "llm_min_request_interval_seconds" in self.model_fields_set:
+            return self.llm_min_request_interval_seconds
+        return self.resolve_llm_profile().default_min_request_interval_seconds
+
+    def effective_max_tokens(self) -> int:
+        """Return explicit LLM_MAX_TOKENS or the active provider profile default."""
+        if self.llm_max_tokens is not None:
+            return self.llm_max_tokens
+        return self.resolve_llm_profile().default_max_tokens
+
+    def effective_context_window(self) -> int:
+        """Return explicit LLM_CONTEXT_WINDOW or the active provider profile default."""
+        if self.llm_context_window is not None:
+            return self.llm_context_window
+        return self.resolve_llm_profile().context_window
+
+    def effective_stream(self) -> bool | None:
+        """Return explicit LLM_STREAM if set, otherwise the active provider profile default."""
+        if self.llm_stream is not None:
+            return self.llm_stream
+        return self.resolve_llm_profile().default_stream

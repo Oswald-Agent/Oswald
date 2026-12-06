@@ -1243,3 +1243,47 @@ async def test_teardown_residual_worktree_does_not_fail_succeeded_run(
 
     assert result.status == "SUCCEEDED"
     assert result.cleanup_errors == []
+
+
+@pytest.mark.parametrize(
+    ("package", "version", "expected"),
+    [
+        ("fastapi", None, "fastapi"),
+        ("fastapi", "", "fastapi"),
+        ("fastapi", "*", "fastapi"),
+        ("fastapi", "latest", "fastapi"),
+        ("fastapi", "0.109.0", "fastapi==0.109.0"),
+        ("fastapi", ">=0.109.0", "fastapi>=0.109.0"),
+        ("uvicorn[standard]", ">=0.27.0,<0.30.0", "uvicorn[standard]>=0.27.0,<0.30.0"),
+        ("pydantic", "==2.5.0", "pydantic==2.5.0"),
+        ("httpx", "~=0.26.0", "httpx~=0.26.0"),
+        ("aiosqlite", "^0.19.0", "aiosqlite>=0.19.0"),
+    ],
+)
+def test_format_python_requirement_handles_specifiers(
+    package: str, version: str | None, expected: str
+) -> None:
+    from oswald.core.orchestrator.pipeline import _format_python_requirement
+
+    assert _format_python_requirement(package, version) == expected
+
+
+async def test_orchestrator_dependency_setup_preserves_version_operators(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Version specifiers like >=0.109.0 must not be prefixed with ==."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [
+        DependencySpec(ecosystem="python", package="fastapi", version=">=0.109.0"),
+        DependencySpec(ecosystem="python", package="pytest", version="7.4.0"),
+    ]
+    result = await h.pipeline.run("Install with operators")
+    assert result.status == "SUCCEEDED"
+    assert h.runtime is not None
+
+    pip_cmd = next(
+        c for c in h.runtime.executed_commands if len(c) > 0 and c[0] == "/workspace/.venv/bin/pip"
+    )
+    assert "fastapi>=0.109.0" in pip_cmd
+    assert "pytest==7.4.0" in pip_cmd
+    assert "fastapi==>=0.109.0" not in pip_cmd

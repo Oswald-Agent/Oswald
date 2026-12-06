@@ -1,0 +1,33 @@
+"""Base provider profile contract for modular LLM provider configuration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ProviderProfile:
+    """Declarative capability and transport defaults for an LLM provider/model family."""
+
+    name: str
+    prefixes: tuple[str, ...]
+    context_window: int = 128_000
+    default_max_tokens: int = 16_384
+    default_timeout_seconds: float = 120.0
+    default_min_request_interval_seconds: float = 0.0
+    default_stream: bool = False
+    supports_prompt_caching: bool = False
+    thinking_disable_extra_body: dict[str, Any] | None = None
+
+    def matches(self, model: str) -> bool:
+        """Return True if this profile applies to the given LiteLLM model identifier."""
+        lowered = model.strip().lower()
+        return any(lowered.startswith(prefix.lower()) for prefix in self.prefixes)
+
+    def extra_body(self, model: str, *, enable_thinking: bool = False) -> dict[str, Any] | None:
+        """Return provider-specific extra_body kwargs (e.g., to disable thinking in tool loops)."""
+        _ = model
+        if not enable_thinking and self.thinking_disable_extra_body is not None:
+            return dict(self.thinking_disable_extra_body)
+        return None

@@ -340,11 +340,39 @@ class CoderAgent:
         consecutive_tool_failures: dict[str, int] = {}
         tool_call_history: dict[str, tuple[int, str, str]] = {}
 
-        for turn in range(1, self.max_turns + 1):
+        # Adaptive turn budget: scale initial turns by task size and allow productive extensions
+        target_count = len(input_data.spec.target_files)
+        if self.max_turns >= 10:
+            if target_count <= 3:
+                effective_max_turns = max(12, min(self.max_turns, 18))
+            elif target_count > 5:
+                effective_max_turns = self.max_turns + min(target_count - 5, 10)
+            else:
+                effective_max_turns = self.max_turns
+            hard_turn_cap = self.max_turns + 15
+        else:
+            effective_max_turns = self.max_turns
+            hard_turn_cap = self.max_turns
+
+        successful_edits = 0
+        consecutive_read_only_turns = 0
+        turn = 0
+        while turn < effective_max_turns:
+            turn += 1
             self.budget_guard.check(input_data.task_id)
 
-            messages = compact_tool_history(messages, tool_call_history, turn)
-            finalize_only = turn == self.max_turns
+            messages = compact_tool_history(messages, tool_call_history, turn, retention_turns=12)
+            finalize_only = turn == effective_max_turns
+            if not finalize_only and effective_max_turns >= 5 and turn == effective_max_turns - 2:
+                messages.append(
+                    Message(
+                        role=Role.USER,
+                        content=(
+                            "Note: Only 2 turns remain before finalization. "
+                            "Finish any remaining edit now so you can return completion JSON on the next turn."
+                        ),
+                    )
+                )
             if finalize_only:
                 messages.append(
                     Message(
@@ -448,6 +476,8 @@ class CoderAgent:
                             circuit_broken = True
                     else:
                         consecutive_tool_failures.pop(call_sig, None)
+                        if tc.name in {"edit_file", "delete_file"}:
+                            successful_edits += 1
 
                     await self.event_sink.emit(
                         RunEvent(
@@ -483,6 +513,31 @@ class CoderAgent:
                         "escalation": "Circuit breaker: same tool call failed 3 consecutive times without progress.",
                     }
                     break
+
+                if any(
+                    tc.name in {"edit_file", "delete_file", "run_static_check"}
+                    for tc in response.tool_calls
+                ):
+                    consecutive_read_only_turns = 0
+                else:
+                    consecutive_read_only_turns += 1
+
+                if (
+                    turn == effective_max_turns - 1
+                    and effective_max_turns < hard_turn_cap
+                    and successful_edits > 0
+                    and consecutive_read_only_turns < 6
+                    and not consecutive_tool_failures
+                ):
+                    new_limit = min(effective_max_turns + 5, hard_turn_cap)
+                    logger.info(
+                        "coder.turn_budget_extended",
+                        task_id=input_data.task_id,
+                        from_turns=effective_max_turns,
+                        to_turns=new_limit,
+                        successful_edits=successful_edits,
+                    )
+                    effective_max_turns = new_limit
 
                 continue
 

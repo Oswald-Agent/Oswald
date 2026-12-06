@@ -15,11 +15,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 import litellm
 import structlog
 from litellm.exceptions import APIError, RateLimitError, ServiceUnavailableError
 from litellm.exceptions import Timeout as LiteLLMTimeout
 
+from oswald.core.llm.adapters.providers import resolve_provider_profile
 from oswald.core.llm.exceptions import (
     LLMProviderError,
     LLMRateLimitError,
@@ -123,6 +126,8 @@ class LiteLLMAdapter:
         min_request_interval_seconds: float = 0,
         default_stream: bool | None = None,
         enable_prompt_caching: bool | None = None,
+        enable_thinking: bool | None = None,
+        default_max_tokens: int | None = None,
     ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
@@ -130,16 +135,24 @@ class LiteLLMAdapter:
             raise ValueError("min_request_interval_seconds must be finite and nonnegative")
         self._timeout_seconds = timeout_seconds
         self._min_request_interval_seconds = min_request_interval_seconds
+        self._explicit_stream = default_stream
+        env_stream = os.getenv("OSWALD_LLM_STREAM", "").lower()
         self._default_stream = (
             default_stream
             if default_stream is not None
-            else os.getenv("OSWALD_LLM_STREAM", "").lower() in {"1", "true", "yes"}
+            else (env_stream in {"1", "true", "yes"} if env_stream else None)
         )
         self._enable_prompt_caching = (
             enable_prompt_caching
             if enable_prompt_caching is not None
             else os.getenv("OSWALD_LLM_PROMPT_CACHING", "").lower() in {"1", "true", "yes"}
         )
+        self._enable_thinking = (
+            enable_thinking
+            if enable_thinking is not None
+            else os.getenv("OSWALD_LLM_ENABLE_THINKING", "").lower() in {"1", "true", "yes"}
+        )
+        self._default_max_tokens = default_max_tokens
         self._request_lock = asyncio.Lock()
         self._last_request_started: float | None = None
         self._api_key = api_key
@@ -236,15 +249,22 @@ class LiteLLMAdapter:
         )
 
     def _build_litellm_kwargs(self, request: LLMRequest) -> dict[str, Any]:
+        profile = resolve_provider_profile(request.model)
         messages = [
-            self._translate_message(m, auto_cache=self._enable_prompt_caching)
+            self._translate_message(m, auto_cache=bool(self._enable_prompt_caching))
             for m in request.messages
         ]
+
+        max_tokens = (
+            self._default_max_tokens
+            if self._default_max_tokens is not None
+            else min(request.max_tokens, profile.default_max_tokens)
+        )
 
         kwargs: dict[str, Any] = {
             "model": request.model,
             "messages": messages,
-            "max_tokens": request.max_tokens,
+            "max_tokens": max_tokens,
             "temperature": request.temperature,
             "api_key": self._api_key,
             "timeout": self._timeout_seconds,
@@ -255,10 +275,9 @@ class LiteLLMAdapter:
             kwargs["stream"] = True
             kwargs["stream_options"] = {"include_usage": True}
 
-        # V4 defaults to thinking, which requires replaying reasoning_content across tools.
-        # This bounded pipeline uses ordinary content/tool messages, so request non-thinking mode.
-        if request.model.startswith(("deepseek/deepseek-v4-", "deepseek/deepseek-flash")):
-            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        extra_body = profile.extra_body(request.model, enable_thinking=self._enable_thinking)
+        if extra_body is not None:
+            kwargs["extra_body"] = extra_body
 
         if self._api_base:
             kwargs["api_base"] = self._api_base

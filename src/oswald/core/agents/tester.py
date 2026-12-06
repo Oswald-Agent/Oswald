@@ -136,11 +136,20 @@ class TesterAgent:
                 + "\n".join(f"- {item}" for item in data.spec.acceptance_criteria)
             )
 
+        diff_text = data.changes.diff
+        max_diff_chars = 12000
+        if len(diff_text) > max_diff_chars:
+            diff_text = (
+                diff_text[:max_diff_chars]
+                + f"\n... [diff truncated at {max_diff_chars} of {len(data.changes.diff)} chars; "
+                "use read_file_range/get_file_summary to inspect full files]"
+            )
+
         parts.extend(
             [
                 "## Modified Files (Strict Source Isolation)\n"
                 + "\n".join(f"- `{item}`" for item in data.changes.modified_files),
-                f"## Unified Diff\n```diff\n{data.changes.diff}\n```",
+                f"## Unified Diff\n```diff\n{diff_text}\n```",
             ]
         )
 
@@ -504,14 +513,21 @@ class TesterAgent:
         schema_retries = 0
         tool_failures: dict[str, int] = {}
         per_tool_failures: dict[str, int] = {}
+        install_denial_count = 0
         verified_workspaces: dict[str, dict[str, str]] = {}
         report_requested = False
         tool_call_history: dict[str, tuple[int, str, str]] = {}
 
-        for turn in range(1, self.max_turns + 1):
+        effective_max_turns = self.max_turns
+        hard_turn_cap = self.max_turns + 15 if self.max_turns >= 10 else self.max_turns
+        successful_test_writes = 0
+        consecutive_read_only_turns = 0
+        turn = 0
+        while turn < effective_max_turns:
+            turn += 1
             self.budget_guard.check(data.task_id)
-            messages = compact_tool_history(messages, tool_call_history, turn)
-            report_only = turn == self.max_turns or report_requested
+            messages = compact_tool_history(messages, tool_call_history, turn, retention_turns=12)
+            report_only = turn == effective_max_turns or report_requested
             if report_only:
                 messages.append(
                     Message(
@@ -627,7 +643,15 @@ class TesterAgent:
                     if tool_success and call.name in {"write_test_file", "run_diagnostic_command"}:
                         report_requested = False
 
+                    if not tool_success and output.startswith(
+                        "PermissionDenied: do not install packages"
+                    ):
+                        install_denial_count += 1
+                        if install_denial_count >= 2:
+                            report_requested = True
+
                     if call.name == "write_test_file" and tool_success:
+                        successful_test_writes += 1
                         root = str(call.arguments.get("test_root") or "").strip("/")
                         if root:
                             test_roots.add(root)
@@ -729,6 +753,33 @@ class TesterAgent:
                         "content": "# Test Report\n\nCircuit breaker tripped: repeated tool execution failures.",
                     }
                     break
+
+                if any(
+                    c.name in {"write_test_file", "run_test_command", "run_http_probe"}
+                    for c in response.tool_calls
+                ):
+                    consecutive_read_only_turns = 0
+                else:
+                    consecutive_read_only_turns += 1
+
+                if (
+                    not report_requested
+                    and turn == effective_max_turns - 1
+                    and effective_max_turns < hard_turn_cap
+                    and (successful_test_writes > 0 or len(commands) > 0)
+                    and consecutive_read_only_turns < 6
+                    and not per_tool_failures
+                ):
+                    new_limit = min(effective_max_turns + 5, hard_turn_cap)
+                    logger.info(
+                        "tester.turn_budget_extended",
+                        task_id=data.task_id,
+                        from_turns=effective_max_turns,
+                        to_turns=new_limit,
+                        commands_run=len(commands),
+                    )
+                    effective_max_turns = new_limit
+
                 continue
 
             # Assistant response without tool calls -> parse completion report
