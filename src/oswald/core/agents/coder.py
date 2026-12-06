@@ -158,12 +158,19 @@ class CoderAgent:
         ]
 
         if input_data.spec.tasks:
-            tasks_md = "\n".join(
-                f"{t.step}. [{t.action.upper()}] `{t.target_file}`: {t.description} ({t.details})"
+            edit_tasks = [
+                t
                 for t in input_data.spec.tasks
-                if not is_test_path(t.target_file)
-            )
-            user_parts.append(f"## Planned Tasks\n{tasks_md}")
+                if t.action != "check"
+                and t.target_file is not None
+                and not is_test_path(t.target_file)
+            ]
+            if edit_tasks:
+                tasks_md = "\n".join(
+                    f"{t.step}. [{t.action.upper()}] `{t.target_file}`: {t.description} ({t.details})"
+                    for t in edit_tasks
+                )
+                user_parts.append(f"## Planned Tasks\n{tasks_md}")
 
         if input_data.spec.acceptance_criteria:
             crit_md = "\n".join(f"- {c}" for c in input_data.spec.acceptance_criteria)

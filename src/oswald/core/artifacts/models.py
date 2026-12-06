@@ -11,7 +11,7 @@ Architecture Rules:
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class BaseArtifact(BaseModel):
@@ -37,13 +37,23 @@ class TaskItem(BaseModel):
 
     step: int = Field(ge=1, description="1-indexed step number")
     description: str = Field(min_length=1, description="Description of the task")
-    target_file: str = Field(
-        min_length=1, description="Relative path of file to create/modify/delete"
+    target_file: str | None = Field(
+        default=None,
+        description="Relative path of file to create/modify/delete, or None for check-only steps",
     )
-    action: Literal["create", "modify", "delete"] = Field(
-        description="Action to perform on target_file"
+    action: Literal["create", "modify", "delete", "check"] = Field(
+        description="Action to perform (create/modify/delete require target_file; check is read-only)"
     )
     details: str = Field(default="", description="Optional additional instructions or context")
+
+    @model_validator(mode="after")
+    def _validate_target_file_for_action(self) -> "TaskItem":
+        if self.action == "check":
+            if self.target_file is not None:
+                raise ValueError("Check-only tasks must not specify an editable target_file")
+        elif not isinstance(self.target_file, str) or not self.target_file.strip():
+            raise ValueError(f"target_file must be a non-empty string for '{self.action}' tasks")
+        return self
 
 
 class DependencySpec(BaseModel):
@@ -106,7 +116,7 @@ class PlanSpec(BaseArtifact):
         if self.target_files and self.tasks:
             allowed = set(self.target_files)
             for t in self.tasks:
-                if t.target_file not in allowed:
+                if t.action != "check" and t.target_file not in allowed:
                     raise ValueError(
                         f"Task target_file '{t.target_file}' not permitted by target_files whitelist"
                     )
