@@ -188,6 +188,20 @@ async def _resolve_execution_image_with_plan(
     return await ensure_composite_image(matched, tag=compute_composite_tag(matched))
 
 
+def _format_python_requirement(package: str, version: str | None) -> str:
+    """Format a Python package and optional version/specifier into a valid PEP 508 requirement."""
+    if not version:
+        return package
+    ver = version.strip()
+    if not ver or ver in {"*", "latest"}:
+        return package
+    if ver.startswith(("==", ">=", "<=", "!=", "~=", "===", ">", "<", "@")):
+        return f"{package}{ver}"
+    if ver.startswith("^"):
+        return f"{package}>={ver[1:].strip()}"
+    return f"{package}=={ver}"
+
+
 class Orchestrator:
     """Run one task with at most one correction, persisting before deleting resources.
 
@@ -267,9 +281,42 @@ class Orchestrator:
         return await self._run(request, base_ref=base_ref)
 
     @staticmethod
+    def _read_python_manifest_requirements(workspace_root: Path | None) -> list[str]:
+        """Extract declared dependencies from pyproject.toml or requirements.txt if present."""
+        if workspace_root is None:
+            return []
+        reqs: list[str] = []
+        pyproject = workspace_root / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                import tomllib
+
+                data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                project_deps = data.get("project", {}).get("dependencies", [])
+                if isinstance(project_deps, list):
+                    reqs.extend(str(d).strip() for d in project_deps if str(d).strip())
+            except Exception as exc:
+                structlog.get_logger().warning(
+                    "pipeline.manifest_read_failed", path=str(pyproject), error=str(exc)
+                )
+        req_txt = workspace_root / "requirements.txt"
+        if req_txt.is_file():
+            try:
+                for line in req_txt.read_text(encoding="utf-8").splitlines():
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#"):
+                        reqs.append(stripped)
+            except Exception as exc:
+                structlog.get_logger().warning(
+                    "pipeline.manifest_read_failed", path=str(req_txt), error=str(exc)
+                )
+        return reqs
+
+    @staticmethod
     async def _setup_workspace_dependencies(
         runtime: SandboxRuntime,
         dependencies: Sequence[DependencySpec],
+        workspace_root: Path | None = None,
     ) -> None:
         """Execute dedicated setup turn installing dependencies strictly into workspace root."""
         logger = structlog.get_logger()
@@ -277,10 +324,31 @@ class Orchestrator:
         for dep in dependencies:
             by_eco.setdefault(dep.ecosystem.lower(), []).append(dep)
 
+        manifest_reqs = Orchestrator._read_python_manifest_requirements(workspace_root)
+        if manifest_reqs and "python" not in by_eco:
+            by_eco["python"] = []
+
         for eco_name, deps in by_eco.items():
             if eco_name == "python":
                 await runtime.exec_command(["python3", "-m", "venv", "/workspace/.venv"])
-                pkg_args = [f"{d.package}=={d.version}" if d.version else d.package for d in deps]
+                pkg_args = [_format_python_requirement(d.package, d.version) for d in deps]
+                seen_names = {d.package.split("[", 1)[0].strip().lower() for d in deps}
+                for req in manifest_reqs:
+                    req_name = (
+                        req.split("[", 1)[0]
+                        .split("=", 1)[0]
+                        .split(">", 1)[0]
+                        .split("<", 1)[0]
+                        .split("~", 1)[0]
+                        .split("!", 1)[0]
+                        .strip()
+                        .lower()
+                    )
+                    if req_name and req_name not in seen_names:
+                        pkg_args.append(req)
+                        seen_names.add(req_name)
+                if not pkg_args:
+                    continue
                 install_cmd = [
                     "/workspace/.venv/bin/pip",
                     "install",
@@ -292,7 +360,7 @@ class Orchestrator:
                     "/host-cache/python",
                     *pkg_args,
                 ]
-                res = await runtime.exec_command(install_cmd)
+                res = await runtime.exec_command(install_cmd, timeout_seconds=300.0)
                 if res.exit_code != 0:
                     logger.info(
                         "pipeline.dependency_setup.fallback",
@@ -311,7 +379,7 @@ class Orchestrator:
                         "/tmp/pip-cache",  # noqa: S108
                         *pkg_args,
                     ]
-                    fallback_res = await runtime.exec_command(fallback_cmd)
+                    fallback_res = await runtime.exec_command(fallback_cmd, timeout_seconds=300.0)
                     if fallback_res.exit_code != 0:
                         online_cmd = [
                             "/workspace/.venv/bin/pip",
@@ -322,10 +390,21 @@ class Orchestrator:
                             "/tmp/pip-cache",  # noqa: S108
                             *pkg_args,
                         ]
-                        await runtime.exec_command(online_cmd)
+                        online_res = await runtime.exec_command(online_cmd, timeout_seconds=300.0)
+                        if online_res.exit_code != 0:
+                            logger.warning(
+                                "pipeline.dependency_setup.failed",
+                                ecosystem="python",
+                                error=online_res.stderr.strip()[:200],
+                            )
 
             elif eco_name in {"node", "javascript", "typescript", "npm"}:
-                pkg_args = [f"{d.package}@{d.version}" if d.version else d.package for d in deps]
+                pkg_args = [
+                    f"{d.package}@{d.version.strip()}"
+                    if d.version and d.version.strip() not in {"*", "latest"}
+                    else d.package
+                    for d in deps
+                ]
                 install_cmd = [
                     "npm",
                     "install",
@@ -624,9 +703,17 @@ class Orchestrator:
                 )
                 deferred_runtime.bind(runtime)
                 await call(runtime.start())
-                if spec.dependencies:
+                if (
+                    spec.dependencies
+                    or (root / "pyproject.toml").is_file()
+                    or (root / "requirements.txt").is_file()
+                ):
                     stage = "setup"
-                    await invoke(self._setup_workspace_dependencies(runtime, spec.dependencies))
+                    await invoke(
+                        self._setup_workspace_dependencies(
+                            runtime, spec.dependencies, workspace_root=root
+                        )
+                    )
                 # Air-gap execution: lock container to --network none for subsequent Coder edits and Tester loops
                 await runtime.isolate_network()
                 for attempt in range(start_attempt, start_attempt + 2):

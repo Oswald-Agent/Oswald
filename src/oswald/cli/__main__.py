@@ -50,8 +50,11 @@ async def run(args: argparse.Namespace) -> int:
     client = LiteLLMAdapter(
         api_key=settings.llm_provider_key,
         api_base=settings.llm_base_url,
-        timeout_seconds=settings.llm_timeout_seconds,
-        min_request_interval_seconds=settings.llm_min_request_interval_seconds,
+        timeout_seconds=settings.effective_timeout_seconds(),
+        min_request_interval_seconds=settings.effective_min_request_interval_seconds(),
+        default_stream=settings.effective_stream(),
+        enable_thinking=settings.llm_enable_thinking,
+        default_max_tokens=settings.llm_max_tokens,
         retry_config=RetryConfig(max_retries=settings.llm_max_retries),
     )
 

@@ -352,6 +352,14 @@ def write_test_file(
             "Tester may only author test files (e.g. tests/, *.test.*, test_*.py) or within a valid test_root.",
         )
 
+    if new_str.lstrip().startswith("[Historical "):
+        return TestEditResult(
+            False,
+            clean,
+            "Error: new_str contains a compacted history placeholder ('[Historical ...]'). "
+            "Read the actual file with read_file_range and provide real code.",
+        )
+
     # File creation or overwrite path (old_str == "")
     if old_str == "":
         already_exists = target.exists()

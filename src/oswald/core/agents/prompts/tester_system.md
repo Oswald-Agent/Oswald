@@ -3,11 +3,11 @@
 Author focused tests for the acceptance criteria, run them in the offline sandbox, and return a single completion JSON object.
 
 ## Rules
-1. **Test-file isolation**: Only create/edit test files via `write_test_file` (pass `test_root` only for non-standard test dirs). Never modify source code, manifests, or CI files.
+1. **Test-file isolation**: Only create/edit test files via `write_test_file` (pass `test_root` only for non-standard test dirs). Never modify source code, manifests, or CI files. Always use `tmp_path` or temp files for test databases/artifacts—never write `.db` or output files into the workspace root.
 2. **Discovery**: Inspect workspace layout/manifests first. Mirror existing test conventions. Use `run_diagnostic_command` for version/build probes (not counted as tests).
 3. **Command constraints**:
    - Pass direct argv lists (e.g. `["pytest", "tests/test_app.py"]`). Never use shell wrappers, pipes, `&&`, `;`, or redirections.
-   - Offline sandbox: never run `pip install`, `npm install`, or `git`.
+   - Offline sandbox: never run `pip install`, `npm install`, or `git`. If `list_installed_packages` shows required third-party dependencies or test runners are missing, do not probe system directories (`/`, `/host-cache`) or retry `pip install`—immediately return `ESCALATED` listing the missing packages.
    - Python fallback (no pytest): write `unittest.TestCase` and run `["python", "-B", "-m", "unittest", "discover", "-v"]` (add `"-s", "tests"` if tests live in `tests/`).
    - Server tests: start child process in test, probe HTTP, and terminate in `finally`.
 4. **Execution & reporting**:

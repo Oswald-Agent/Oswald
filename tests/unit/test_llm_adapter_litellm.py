@@ -419,6 +419,21 @@ async def test_deepseek_flash_uses_content_mode(
     assert complete.call_args.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
 
 
+async def test_nemotron_3_disables_thinking_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OSWALD_LLM_ENABLE_THINKING", raising=False)
+    complete = AsyncMock(return_value=_make_dummy_response())
+    monkeypatch.setattr(litellm, "acompletion", complete)
+    await LiteLLMAdapter(api_key="test").complete(
+        LLMRequest(
+            model="nvidia/nemotron-3-ultra-550b-a55b",
+            messages=[Message(role=Role.USER, content="Hi")],
+        ),
+    )
+    assert complete.call_args.kwargs["extra_body"] == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+
+
 @pytest.mark.parametrize("missing", ["usage", "prompt_tokens", "completion_tokens", "none"])
 def test_usage_availability_distinguishes_missing_fields_from_reported_zero(missing: str) -> None:
     raw = _make_dummy_response(prompt_tokens=0, completion_tokens=0)

@@ -172,6 +172,16 @@ def edit_file(
         )
 
     # Surgical replacement or creation
+    if new_str.lstrip().startswith("[Historical "):
+        return EditResult(
+            success=False,
+            file_path=clean_path,
+            message=(
+                "Error: new_str contains a compacted history placeholder ('[Historical ...]'). "
+                "Read the actual file with read_file_range and provide real code."
+            ),
+        )
+
     if old_str == "":
         # File creation mode
         if target.exists():

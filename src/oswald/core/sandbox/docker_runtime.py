@@ -406,6 +406,15 @@ class DockerSandboxRuntime:
         try:
             await self._run_docker(run_args, timeout_seconds=60.0)
             self._status = SandboxStatus.RUNNING
+            _, path_out, _ = await self._run_docker(
+                ["exec", self.container_name, "printenv", "PATH"],
+                timeout_seconds=10.0,
+                check=False,
+            )
+            base_path = path_out.strip() or "/usr/local/bin:/usr/bin:/bin"
+            self._default_path: str | None = (
+                f"/workspace/.venv/bin:/workspace/node_modules/.bin:{base_path}"
+            )
         except asyncio.CancelledError:
             self._status = SandboxStatus.FAILED
             await self._run_docker(["rm", "-f", self.container_name], check=False)
@@ -432,6 +441,11 @@ class DockerSandboxRuntime:
             )
 
         exec_args = ["exec", "-i", "-w", "/workspace"]
+
+        if not env or "PATH" not in env:
+            default_path = getattr(self, "_default_path", None)
+            if default_path:
+                exec_args.extend(["-e", f"PATH={default_path}"])
 
         if env:
             for k, v in env.items():
