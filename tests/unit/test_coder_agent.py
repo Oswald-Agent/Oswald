@@ -601,3 +601,38 @@ async def test_coder_deduplicates_workspace_diff_calls(workspace: Path) -> None:
     assert res.modified_files == ["main.py"]
     assert counting_diff.diff_calls == 1
     assert counting_diff.changed_files_calls == 0
+
+
+def test_coder_excludes_check_tasks_and_keeps_edit_scope(workspace: Path) -> None:
+    """Check-only tasks are excluded from Coder's edit prompt while valid edit tasks remain."""
+    spec = PlanSpec(
+        task_id="task-scope",
+        summary="Update app",
+        target_files=["src/new.py", "src/app.py", "src/old.py"],
+        tasks=[
+            TaskItem(step=1, description="Discover tests", action="check"),
+            TaskItem(
+                step=2, description="Create module", target_file="src/new.py", action="create"
+            ),
+            TaskItem(step=3, description="Update app", target_file="src/app.py", action="modify"),
+            TaskItem(step=4, description="Delete old", target_file="src/old.py", action="delete"),
+        ],
+        content="# Spec",
+    )
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="task-scope", workspace_path=workspace))
+    agent = CoderAgent(
+        FakeLLMClient(),
+        sandbox,
+        FakeWorkspaceDiff(diff="", changed_files=[]),
+        workspace,
+    )
+    messages = agent._build_initial_messages(CoderInput(task_id="task-scope", spec=spec))
+    user_prompt = messages[1].content
+
+    assert "Discover tests" not in user_prompt
+    assert "[CREATE] `src/new.py`" in user_prompt
+    assert "[MODIFY] `src/app.py`" in user_prompt
+    assert "[DELETE] `src/old.py`" in user_prompt
+    assert '"src/new.py"' in user_prompt
+    assert '"src/app.py"' in user_prompt
+    assert '"src/old.py"' in user_prompt

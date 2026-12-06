@@ -412,3 +412,121 @@ async def test_planner_adapter_populates_skeleton_and_empty_state(tmp_path: Path
     user_msg = llm_pop.requests[0].messages[1].content
     assert "hello.py" in user_msg
     assert "def greet" in user_msg
+
+
+@pytest.mark.asyncio
+async def test_planner_keeps_check_only_steps_out_of_edit_allowlist(workspace: Path) -> None:
+    """Test discovery / check-only steps carry no editable target and never widen target_files."""
+    draft = {
+        "summary": "Discover tests and update main.py",
+        "target_files": ["main.py"],
+        "tasks": [
+            {
+                "step": 1,
+                "description": "Run test discovery",
+                "target_file": None,
+                "action": "check",
+                "details": "pytest --collect-only",
+            },
+            {
+                "step": 2,
+                "description": "Inspect existing tests",
+                "target_file": "tests/test_existing.py",
+                "action": "check",
+            },
+            {
+                "step": 3,
+                "description": "Add helper module",
+                "target_file": "helper.py",
+                "action": "create",
+            },
+            {
+                "step": 4,
+                "description": "Update main",
+                "target_file": "main.py",
+                "action": "modify",
+            },
+            {
+                "step": 5,
+                "description": "Remove obsolete file",
+                "target_file": "legacy.py",
+                "action": "delete",
+            },
+        ],
+        "acceptance_criteria": ["All checks pass"],
+        "has_open_questions": False,
+        "open_questions": [],
+        "content": "# Plan",
+    }
+
+    llm = FakeLLMClient()
+    llm.enqueue_text(f"```json\n{json.dumps(draft)}\n```")
+    spec = await PlannerAgent(llm=llm, workspace_root=workspace).run(
+        PlannerInput(task_id="task-check-only", prompt="Update main")
+    )
+
+    assert spec.target_files == ["main.py", "helper.py", "legacy.py"]
+    assert "None" not in spec.target_files
+    assert "tests/test_existing.py" not in spec.target_files
+    assert [t.action for t in spec.tasks] == ["check", "check", "create", "modify", "delete"]
+    assert spec.tasks[0].target_file is None
+    assert spec.tasks[1].target_file is None
+    assert spec.tasks[2].target_file == "helper.py"
+    assert spec.tasks[3].target_file == "main.py"
+    assert spec.tasks[4].target_file == "legacy.py"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_draft",
+    [
+        {
+            "summary": "Null target on modify",
+            "target_files": [],
+            "tasks": [
+                {
+                    "step": 1,
+                    "description": "Check step coerced to edit",
+                    "target_file": None,
+                    "action": "modify",
+                }
+            ],
+            "content": "# Bad",
+        },
+        {
+            "summary": "Unknown action",
+            "target_files": [],
+            "tasks": [
+                {
+                    "step": 1,
+                    "description": "Unknown action",
+                    "target_file": "secret.py",
+                    "action": "inspect",
+                }
+            ],
+            "content": "# Bad",
+        },
+        {
+            "summary": "Null entry in target_files",
+            "target_files": [None, "main.py"],
+            "tasks": [],
+            "content": "# Bad",
+        },
+    ],
+)
+async def test_planner_rejects_null_targets_and_unknown_actions(
+    workspace: Path, bad_draft: dict[str, object]
+) -> None:
+    """Null targets or unknown actions raise validation error and fall back to clarification."""
+    agent = PlannerAgent(llm=FakeLLMClient(), workspace_root=workspace, max_schema_retries=0)
+    with pytest.raises(ValueError):
+        agent._build_planspec("task-invalid", bad_draft)
+
+    llm = FakeLLMClient()
+    llm.enqueue_text(f"```json\n{json.dumps(bad_draft)}\n```")
+    spec = await PlannerAgent(llm=llm, workspace_root=workspace, max_schema_retries=0).run(
+        PlannerInput(task_id="task-invalid", prompt="Do work")
+    )
+    assert spec.has_open_questions is True
+    assert spec.target_files == []
+    assert spec.tasks == []

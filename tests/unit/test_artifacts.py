@@ -102,6 +102,58 @@ def test_planspec_tasks_whitelist_validation() -> None:
         )
 
 
+def test_task_item_check_and_edit_target_contracts() -> None:
+    """Check-only tasks carry no editable target; edit tasks require a non-empty target_file."""
+    check_task = TaskItem(
+        step=1,
+        description="Discover existing unit tests",
+        action="check",
+    )
+    assert check_task.target_file is None
+
+    spec = PlanSpec(
+        task_id="task-check",
+        summary="Plan with check and edit steps",
+        target_files=["src/app.py"],
+        tasks=[
+            check_task,
+            TaskItem(
+                step=2,
+                description="Update app",
+                target_file="src/app.py",
+                action="modify",
+            ),
+        ],
+        content="# Spec",
+    )
+    assert spec.target_files == ["src/app.py"]
+    assert spec.tasks[0].target_file is None
+
+    with pytest.raises(ValidationError):
+        TaskItem(
+            step=1,
+            description="Check with target",
+            target_file="src/app.py",
+            action="check",
+        )
+
+    for action in ("create", "modify", "delete"):
+        with pytest.raises(ValidationError):
+            TaskItem(
+                step=1,
+                description="Missing target",
+                target_file=None,
+                action=action,
+            )
+        with pytest.raises(ValidationError):
+            TaskItem(
+                step=1,
+                description="Blank target",
+                target_file="   ",
+                action=action,
+            )
+
+
 def test_planspec_rejects_extra_fields() -> None:
     """Verify PlanSpec rejects unexpected keys at runtime (extra='forbid')."""
     payload = {

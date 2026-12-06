@@ -188,7 +188,19 @@ class PlannerAgent:
         content = (
             str(draft.get("content", "")).strip() or f"# Specification for {task_id}\n\n{summary}"
         )
-        target_files = [str(f).strip() for f in draft.get("target_files", []) if str(f).strip()]
+        raw_target_files = draft.get("target_files", [])
+        if raw_target_files is None:
+            raw_target_files = []
+        if not isinstance(raw_target_files, list):
+            raise ValueError("target_files must be a list of file paths")
+        target_files: list[str] = []
+        for entry in raw_target_files:
+            if not isinstance(entry, str) or not entry.strip():
+                raise ValueError(f"Invalid target_files entry: {entry!r}")
+            cleaned = entry.strip()
+            if cleaned not in target_files:
+                target_files.append(cleaned)
+
         acceptance_criteria = [
             str(c).strip() for c in draft.get("acceptance_criteria", []) if str(c).strip()
         ]
@@ -196,30 +208,62 @@ class PlannerAgent:
         open_questions = [str(q).strip() for q in draft.get("open_questions", []) if str(q).strip()]
 
         raw_tasks = draft.get("tasks", [])
+        if raw_tasks is None:
+            raw_tasks = []
+        if not isinstance(raw_tasks, list):
+            raise ValueError("tasks must be a list of task objects")
+
         tasks: list[TaskItem] = []
-        if isinstance(raw_tasks, list):
-            for i, item in enumerate(raw_tasks, start=1):
-                if isinstance(item, dict):
-                    step = int(item.get("step", i))
-                    desc = str(item.get("description", f"Step {step}")).strip()
-                    target = str(item.get("target_file", "")).strip()
-                    act = str(item.get("action", "modify")).lower()
-                    if act not in ("create", "modify", "delete"):
-                        act = "modify"
-                    details = str(item.get("details", "")).strip()
-                    if target:
-                        # Ensure target is registered in target_files whitelist
-                        if target not in target_files:
-                            target_files.append(target)
-                        tasks.append(
-                            TaskItem(
-                                step=step,
-                                description=desc or f"Execute step {step}",
-                                target_file=target,
-                                action=act,  # type: ignore[arg-type]
-                                details=details,
-                            )
-                        )
+        for i, item in enumerate(raw_tasks, start=1):
+            if not isinstance(item, dict):
+                raise ValueError(f"Task entry {i} must be an object, got {type(item).__name__}")
+            step = int(item.get("step", i))
+            raw_desc = item.get("description")
+            desc = raw_desc.strip() if isinstance(raw_desc, str) else ""
+            raw_details = item.get("details")
+            details = raw_details.strip() if isinstance(raw_details, str) else ""
+
+            raw_action = item.get("action")
+            if not isinstance(raw_action, str):
+                raise ValueError(f"Task {step} is missing a valid string action: {raw_action!r}")
+            act = raw_action.strip().lower()
+            if act not in ("create", "modify", "delete", "check"):
+                raise ValueError(
+                    f"Task {step} has unknown action '{raw_action}'; "
+                    "expected 'create', 'modify', 'delete', or 'check'"
+                )
+
+            if act == "check":
+                # Read-only check steps carry no editable target and never widen target_files.
+                tasks.append(
+                    TaskItem(
+                        step=step,
+                        description=desc or f"Execute step {step}",
+                        target_file=None,
+                        action="check",
+                        details=details,
+                    )
+                )
+                continue
+
+            raw_target = item.get("target_file")
+            if not isinstance(raw_target, str) or not raw_target.strip():
+                raise ValueError(
+                    f"Task {step} with action '{act}' requires a non-empty string target_file, "
+                    f"got {raw_target!r}"
+                )
+            target = raw_target.strip()
+            if target not in target_files:
+                target_files.append(target)
+            tasks.append(
+                TaskItem(
+                    step=step,
+                    description=desc or f"Execute step {step}",
+                    target_file=target,
+                    action=act,  # type: ignore[arg-type]
+                    details=details,
+                )
+            )
 
         raw_deps = draft.get("dependencies", [])
         dependencies: list[DependencySpec] = []
