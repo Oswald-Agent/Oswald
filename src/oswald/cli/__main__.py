@@ -55,6 +55,7 @@ async def run(args: argparse.Namespace) -> int:
         default_stream=settings.effective_stream(),
         enable_thinking=settings.llm_enable_thinking,
         default_max_tokens=settings.llm_max_tokens,
+        provider_api_keys=settings.provider_api_keys(),
         retry_config=RetryConfig(max_retries=settings.llm_max_retries),
     )
 

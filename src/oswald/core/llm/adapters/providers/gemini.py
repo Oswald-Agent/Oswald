@@ -11,4 +11,5 @@ GEMINI_PROFILE = ProviderProfile(
     default_min_request_interval_seconds=0.0,
     default_stream=False,
     supports_prompt_caching=False,
+    api_key_env="GEMINI_API_KEY",
 )

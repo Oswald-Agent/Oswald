@@ -18,6 +18,12 @@ class Settings(BaseSettings):
         validation_alias="LLM_PROVIDER_KEY",
         description="API key for the configured LLM provider",
     )
+    gemini_api_key: str | None = Field(default=None, validation_alias="GEMINI_API_KEY")
+    groq_api_key: str | None = Field(default=None, validation_alias="GROQ_API_KEY")
+    nvidia_api_key: str | None = Field(default=None, validation_alias="NVIDIA_API_KEY")
+    deepseek_api_key: str | None = Field(default=None, validation_alias="DEEPSEEK_API_KEY")
+    openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY")
+    anthropic_api_key: str | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
     llm_base_url: str | None = Field(
         default=None,
         validation_alias="LLM_BASE_URL",
@@ -212,3 +218,15 @@ class Settings(BaseSettings):
         if self.llm_stream is not None:
             return self.llm_stream
         return self.resolve_llm_profile().default_stream
+
+    def provider_api_keys(self) -> dict[str, str]:
+        """Return non-empty per-provider API keys keyed by their env var name."""
+        mapping = {
+            "GEMINI_API_KEY": self.gemini_api_key,
+            "GROQ_API_KEY": self.groq_api_key,
+            "NVIDIA_API_KEY": self.nvidia_api_key,
+            "DEEPSEEK_API_KEY": self.deepseek_api_key,
+            "OPENAI_API_KEY": self.openai_api_key,
+            "ANTHROPIC_API_KEY": self.anthropic_api_key,
+        }
+        return {k: v for k, v in mapping.items() if v}

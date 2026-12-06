@@ -12,4 +12,5 @@ DEEPSEEK_PROFILE = ProviderProfile(
     default_stream=False,
     supports_prompt_caching=False,
     thinking_disable_extra_body={"thinking": {"type": "disabled"}},
+    api_key_env="DEEPSEEK_API_KEY",
 )

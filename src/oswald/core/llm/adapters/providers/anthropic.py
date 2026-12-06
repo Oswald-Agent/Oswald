@@ -11,4 +11,5 @@ ANTHROPIC_PROFILE = ProviderProfile(
     default_min_request_interval_seconds=0.0,
     default_stream=False,
     supports_prompt_caching=True,
+    api_key_env="ANTHROPIC_API_KEY",
 )

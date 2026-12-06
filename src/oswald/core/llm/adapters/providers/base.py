@@ -19,6 +19,7 @@ class ProviderProfile:
     default_stream: bool = False
     supports_prompt_caching: bool = False
     thinking_disable_extra_body: dict[str, Any] | None = None
+    api_key_env: str | None = None
 
     def matches(self, model: str) -> bool:
         """Return True if this profile applies to the given LiteLLM model identifier."""
