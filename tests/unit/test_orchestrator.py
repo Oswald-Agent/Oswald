@@ -1287,3 +1287,72 @@ async def test_orchestrator_dependency_setup_preserves_version_operators(
     assert "fastapi>=0.109.0" in pip_cmd
     assert "pytest==7.4.0" in pip_cmd
     assert "fastapi==>=0.109.0" not in pip_cmd
+
+
+def test_build_workspace_skeleton_bounds_large_repo_with_marker(tmp_path: Path) -> None:
+    """A large synthetic repo yields a bounded outline with a visible omission marker."""
+    from oswald.core.codeindex.indexer import CodeIndexer
+    from oswald.core.codeindex.storage import SQLiteSymbolIndex
+    from oswald.core.orchestrator.planner import (
+        _MAX_SKELETON_LINES,
+        _build_workspace_skeleton,
+    )
+
+    root = tmp_path / "big"
+    root.mkdir()
+    (root / "src").mkdir()
+    for f in range(80):
+        (root / "src" / f"mod_{f:03d}.py").write_text(
+            "\n".join(
+                f'def fn_{f}_{s}(value: int) -> int:\n    """Worker {s}."""\n    return value + {s}'
+                for s in range(12)
+            ),
+            encoding="utf-8",
+        )
+
+    indexer = CodeIndexer(repo_root=root, store=SQLiteSymbolIndex(":memory:"))
+    skeleton = _build_workspace_skeleton(root, indexer)
+
+    lines = skeleton.splitlines()
+    assert len(lines) <= _MAX_SKELETON_LINES + 1  # budget + marker line
+    assert "more files with symbols omitted" in lines[-1]
+    assert "read_symbol" in lines[-1]
+    rendered_files = sum(1 for line in lines if line.startswith("## "))
+    assert rendered_files < 80
+
+    # Symbols outside the initial outline stay retrievable on request
+    assert indexer.find_symbol("fn_79_11") != []
+    scoped = indexer.get_skeleton(target_files=["src/mod_079.py"])
+    assert "fn_79_11" in scoped
+
+
+def test_build_workspace_skeleton_small_repo_stays_complete(tmp_path: Path) -> None:
+    """A small outline remains complete and carries no omission marker."""
+    from oswald.core.orchestrator.planner import _build_workspace_skeleton
+
+    root = tmp_path / "small"
+    root.mkdir()
+    (root / "app.py").write_text(
+        'def main() -> int:\n    """Entry point."""\n    return 0\n', encoding="utf-8"
+    )
+    (root / "util.py").write_text(
+        'def helper() -> str:\n    """Helper."""\n    return "x"\n', encoding="utf-8"
+    )
+
+    skeleton = _build_workspace_skeleton(root)
+
+    assert "## app.py" in skeleton
+    assert "## util.py" in skeleton
+    assert "def main" in skeleton
+    assert "def helper" in skeleton
+    assert "omitted" not in skeleton
+
+
+def test_build_workspace_skeleton_empty_repo_marker(tmp_path: Path) -> None:
+    """An empty workspace still produces the explicit empty marker."""
+    from oswald.core.orchestrator.planner import _build_workspace_skeleton
+
+    root = tmp_path / "empty"
+    root.mkdir()
+
+    assert _build_workspace_skeleton(root) == "Workspace is empty (0 files)."

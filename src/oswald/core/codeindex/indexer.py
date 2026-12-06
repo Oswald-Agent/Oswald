@@ -124,10 +124,21 @@ class CodeIndexer:
 
         return updated_count, len(disk_files)
 
-    def get_skeleton(self, target_files: list[str] | None = None) -> str:
+    def get_skeleton(
+        self,
+        target_files: list[str] | None = None,
+        *,
+        max_lines: int | None = None,
+        truncation_note: str | None = None,
+    ) -> str:
         """Generate a compressed structural skeleton for the repository or scoped files."""
         symbols = self.store.get_all_symbols()
-        return build_repo_skeleton(symbols, target_files)
+        return build_repo_skeleton(
+            symbols,
+            target_files,
+            max_lines=max_lines,
+            truncation_note=truncation_note,
+        )
 
     def find_symbol(self, name: str) -> list[Symbol]:
         """Find symbol definitions matching an exact identifier."""

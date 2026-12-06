@@ -75,8 +75,17 @@ def build_file_skeleton(file_path: str, symbols: list[Symbol]) -> str:
 def build_repo_skeleton(
     symbols: list[Symbol],
     target_files: list[str] | None = None,
+    *,
+    max_lines: int | None = None,
+    truncation_note: str | None = None,
 ) -> str:
-    """Construct an aggregated structural skeleton for the repository or scoped files."""
+    """Construct an aggregated structural skeleton for the repository or scoped files.
+
+    With ``max_lines`` set, whole file blocks are included while they fit the line
+    budget (the first block is always kept, even if it alone exceeds it); the
+    remaining files collapse into a single visible omission marker, optionally
+    extended with ``truncation_note`` guidance for retrieving them.
+    """
     if not symbols:
         return ""
 
@@ -89,4 +98,34 @@ def build_repo_skeleton(
     for file_path in sorted(symbols_by_file.keys()):
         file_blocks.append(build_file_skeleton(file_path, symbols_by_file[file_path]))
 
-    return "\n\n".join(file_blocks)
+    if max_lines is None:
+        return "\n\n".join(file_blocks)
+
+    included: list[str] = []
+    total_lines = 0
+    omitted_files = 0
+    for index, block in enumerate(file_blocks):
+        # blocks are joined with a blank separator line, so every block after
+        # the first costs one extra line in the rendered skeleton
+        block_lines = block.count("\n") + 1 + (1 if included else 0)
+        if total_lines + block_lines > max_lines:
+            if not included:
+                # the first block is always kept, even if it alone exceeds the budget
+                included.append(block)
+                total_lines += block_lines
+                continue
+            omitted_files = len(file_blocks) - index
+            break
+        included.append(block)
+        total_lines += block_lines
+
+    if not included:
+        return ""
+
+    skeleton = "\n\n".join(included)
+    if omitted_files:
+        marker = f"... ({omitted_files} more files with symbols omitted)"
+        if truncation_note:
+            marker = f"{marker}; {truncation_note}"
+        skeleton = f"{skeleton}\n{marker}"
+    return skeleton

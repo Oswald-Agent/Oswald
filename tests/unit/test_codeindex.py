@@ -1,5 +1,6 @@
 """Unit tests for the codebase indexing subsystem (AST parser, SQLite storage, skeleton, indexer)."""
 
+import re
 from pathlib import Path
 
 from oswald.core.codeindex import (
@@ -539,3 +540,85 @@ def valid_func_2() -> int:
     assert "valid_func_1" in names
     assert "valid_func_2" in names
     assert "broken_syntax" not in names
+
+
+def _synthetic_symbols(file_count: int, symbols_per_file: int) -> list[Symbol]:
+    """Build symbols spanning many files for budget tests."""
+    out: list[Symbol] = []
+    for f in range(file_count):
+        path = f"src/mod_{f:03d}.py"
+        for s in range(symbols_per_file):
+            out.append(
+                Symbol(
+                    name=f"func_{f}_{s}",
+                    qualified_name=f"mod_{f}.func_{f}_{s}",
+                    kind=SymbolKind.FUNCTION,
+                    signature=f"def func_{f}_{s}(arg: int) -> int",
+                    docstring_first_line=f"Function {f}-{s}.",
+                    start_line=s * 2 + 1,
+                    end_line=s * 2 + 2,
+                    file_path=path,
+                    parent_name=None,
+                )
+            )
+    return out
+
+
+def test_build_repo_skeleton_max_lines_bounds_outline_with_marker() -> None:
+    """A line budget keeps whole file blocks and ends in a visible omission marker."""
+    symbols = _synthetic_symbols(file_count=20, symbols_per_file=10)  # 20 blocks * 21 lines
+
+    skeleton = build_repo_skeleton(
+        symbols,
+        max_lines=100,
+        truncation_note="use read_symbol to inspect",
+    )
+
+    lines = skeleton.splitlines()
+    assert len(lines) <= 101  # budget + marker
+    assert "## src/mod_000.py" in skeleton
+    assert "## src/mod_019.py" not in skeleton
+    assert "more files with symbols omitted" in lines[-1]
+    assert "use read_symbol to inspect" in lines[-1]
+    match = re.search(r"\(\d+ more files", lines[-1])
+    assert match is not None
+    omitted = int(match.group(0).split()[0][1:])
+    included = skeleton.count("## ")
+    assert included + omitted == 20
+    assert omitted > 0
+
+
+def test_build_repo_skeleton_without_budget_keeps_small_outline_complete() -> None:
+    """A small outline stays complete under a generous or absent budget."""
+    symbols = _synthetic_symbols(file_count=2, symbols_per_file=3)
+
+    default = build_repo_skeleton(symbols)
+    assert "## src/mod_000.py" in default
+    assert "## src/mod_001.py" in default
+    assert "omitted" not in default
+
+    generous = build_repo_skeleton(symbols, max_lines=10_000)
+    assert generous == default
+
+    unbounded_markerless = build_repo_skeleton(symbols, max_lines=1_000_000)
+    assert "omitted" not in unbounded_markerless
+
+
+def test_indexer_get_skeleton_threads_budget(tmp_path: Path) -> None:
+    """CodeIndexer.get_skeleton passes the line budget and note through to the renderer."""
+    (tmp_path / "src").mkdir()
+    for f in range(12):
+        (tmp_path / "src" / f"mod_{f:02d}.py").write_text(
+            "\n".join(f"def fn_{f}_{s}():\n    return {s}" for s in range(6)),
+            encoding="utf-8",
+        )
+    indexer = CodeIndexer(repo_root=tmp_path, store=SQLiteSymbolIndex(":memory:"))
+    indexer.scan_and_update()
+
+    full = indexer.get_skeleton()
+    assert full.count("## ") == 12
+
+    bounded = indexer.get_skeleton(max_lines=20, truncation_note="use read_symbol")
+    assert bounded.count("## ") < 12
+    assert "more files with symbols omitted" in bounded
+    assert "use read_symbol" in bounded
