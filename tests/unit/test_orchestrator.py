@@ -1294,6 +1294,157 @@ async def test_orchestrator_dependency_setup_preserves_version_operators(
     assert "fastapi==>=0.109.0" not in pip_cmd
 
 
+async def test_continue_task_rejects_tampered_artifact_payload(repo: Path, tmp_path: Path) -> None:
+    """Continuation rejects a tampered artifact payload with CheckpointRecoveryError."""
+    from oswald.core.orchestrator.pipeline import CheckpointRecoveryError
+
+    h = Harness(repo, tmp_path / "reports")
+    h.crash = "reviewer"
+    first = await h.pipeline.run("Fix")
+    assert first.status == "FAILED" and first.stage == "reviewer"
+
+    spec_ref = next(ref for ref in first.artifacts if ref.name == "spec")
+    spec_file = (
+        h.output / first.task_id / "spec" / f"v{spec_ref.version}_{spec_ref.sha256[:12]}.json"
+    )
+    tampered = json.loads(spec_file.read_text(encoding="utf-8"))
+    tampered["summary"] = "Tampered plan summary"
+    spec_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+
+    run_before = (h.output / first.task_id / "run.json").read_text(encoding="utf-8")
+    h.crash = ""
+    h.events.clear()
+    with pytest.raises(CheckpointRecoveryError, match="hash mismatch"):
+        await h.pipeline.continue_task(first.task_id)
+    assert not h.events
+    assert (h.output / first.task_id / "run.json").read_text(encoding="utf-8") == run_before
+
+
+async def test_continue_task_rejects_corrupted_run_report(repo: Path, tmp_path: Path) -> None:
+    """Continuation reports CheckpointRecoveryError when run.json is corrupted."""
+    from oswald.core.orchestrator.pipeline import CheckpointRecoveryError
+
+    h = Harness(repo, tmp_path / "reports")
+    h.crash = "tester"
+    first = await h.pipeline.run("Fix")
+    (h.output / first.task_id / "run.json").write_text("{corrupted", encoding="utf-8")
+
+    with pytest.raises(CheckpointRecoveryError, match="Corrupted run report"):
+        await h.pipeline.continue_task(first.task_id)
+
+
+async def test_report_write_failure_retains_worktree_and_fails_run(
+    repo: Path, tmp_path: Path
+) -> None:
+    """If run.json fails to persist, the worktree is retained, run fails, and a candidate is saved."""
+    from oswald.core.artifacts.storage import atomic_write_text as real_atomic_write_text
+    from oswald.core.orchestrator.pipeline import RunResult
+
+    h = Harness(repo, tmp_path / "reports")
+
+    def fail_on_run_json(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+        if path.name == "run.json":
+            raise OSError("disk full")
+        real_atomic_write_text(path, content, encoding=encoding)
+
+    with patch("oswald.core.orchestrator.pipeline.atomic_write_text", side_effect=fail_on_run_json):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert any("report: disk full" in err for err in result.cleanup_errors)
+    assert any("worktree retained at" in err for err in result.cleanup_errors)
+    assert Path(result.workspace_root).exists()
+    assert Path(result.patch_path).is_file()
+    candidates = list((h.output / result.task_id).glob("run-candidate-*.json"))
+    assert len(candidates) == 1
+    assert (
+        RunResult.model_validate_json(candidates[0].read_text(encoding="utf-8")).task_id
+        == result.task_id
+    )
+
+
+async def test_worktree_removal_failure_updates_persisted_run_report(
+    repo: Path, tmp_path: Path
+) -> None:
+    """If worktree removal fails after report write, run.json is updated to FAILED."""
+    from oswald.core.orchestrator.pipeline import RunResult
+    from oswald.core.vcs.worktree import WorktreeManager
+
+    h = Harness(repo, tmp_path / "reports")
+    original_remove = WorktreeManager.remove_worktree
+    calls = 0
+
+    async def fail_teardown_remove(self: WorktreeManager, task_id: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise RuntimeError("locked")
+        await original_remove(self, task_id)
+
+    with patch.object(WorktreeManager, "remove_worktree", fail_teardown_remove):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert any("worktree: locked" in err for err in result.cleanup_errors)
+    persisted = RunResult.model_validate_json(
+        (h.output / result.task_id / "run.json").read_text(encoding="utf-8")
+    )
+    assert persisted.status == "FAILED"
+    assert any("worktree: locked" in err for err in persisted.cleanup_errors)
+
+
+async def test_worktree_removal_and_report_rewrite_failure_preserves_candidate(
+    repo: Path, tmp_path: Path
+) -> None:
+    """If worktree removal fails and the run.json rewrite also fails, save a recovery candidate and block continue_task."""
+    from oswald.core.artifacts.storage import atomic_write_text as real_atomic_write_text
+    from oswald.core.orchestrator.pipeline import CheckpointRecoveryError, RunResult
+    from oswald.core.vcs.worktree import WorktreeManager
+
+    h = Harness(repo, tmp_path / "reports")
+    original_remove = WorktreeManager.remove_worktree
+    remove_calls = 0
+    run_json_writes = 0
+
+    async def fail_teardown_remove(self: WorktreeManager, task_id: str) -> None:
+        nonlocal remove_calls
+        remove_calls += 1
+        if remove_calls >= 2:
+            raise RuntimeError("locked")
+        await original_remove(self, task_id)
+
+    def fail_second_run_json(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+        nonlocal run_json_writes
+        if path.name == "run.json":
+            run_json_writes += 1
+            if run_json_writes >= 2:
+                raise OSError("disk full")
+        real_atomic_write_text(path, content, encoding=encoding)
+
+    with (
+        patch.object(WorktreeManager, "remove_worktree", fail_teardown_remove),
+        patch(
+            "oswald.core.orchestrator.pipeline.atomic_write_text",
+            side_effect=fail_second_run_json,
+        ),
+    ):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert any("worktree: locked" in err for err in result.cleanup_errors)
+    assert any("report: disk full" in err for err in result.cleanup_errors)
+    assert any("recoverable candidate:" in err for err in result.cleanup_errors)
+
+    candidates = list((h.output / result.task_id).glob("run-candidate-*.json"))
+    assert len(candidates) == 1
+    candidate_result = RunResult.model_validate_json(candidates[0].read_text(encoding="utf-8"))
+    assert candidate_result.status == "FAILED"
+    assert any("worktree: locked" in err for err in candidate_result.cleanup_errors)
+
+    with pytest.raises(CheckpointRecoveryError, match="unresolved recovery candidate"):
+        await h.pipeline.continue_task(result.task_id)
+
+
 async def test_orchestrator_binary_patch_roundtrip_on_base(repo: Path, tmp_path: Path) -> None:
     """Orchestrator exports binary additions and edits that replay byte-for-byte on base."""
     git = shutil.which("git") or "git"
