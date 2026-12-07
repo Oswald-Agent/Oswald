@@ -78,6 +78,7 @@ def configure_logging(
     *,
     verbose: bool = False,
     on_event: Callable[[EventDict], None] | None = None,
+    console_output: bool | None = None,
 ) -> Iterator[None]:
     """Write logs to stderr and at most three 1 MiB JSONL files; leave stdout for results."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -124,7 +125,9 @@ def configure_logging(
     )
     target = logging.getLogger("oswald")
     previous_level, previous_propagate = target.level, target.propagate
-    handlers = (console, disk) if on_event is None else (disk,)
+    if console_output is None:
+        console_output = on_event is None
+    handlers = (console, disk) if console_output else (disk,)
     for handler in handlers:
         target.addHandler(handler)
     target.setLevel(level)

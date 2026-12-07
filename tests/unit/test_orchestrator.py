@@ -433,7 +433,9 @@ async def test_cli_continuation_is_busy_until_worktree_removal(
                 contender.kill()
                 await contender.wait()
         assert contender.returncode == 1
-        assert stdout == b""
+        response = json.loads(stdout)
+        assert response["outcome"] == "FAILURE" and response["error"]["code"] == "busy"
+        assert response["task_id"] == published.task_id
         assert f"Task {published.task_id} is busy" in stderr.decode()
     finally:
         release.set()

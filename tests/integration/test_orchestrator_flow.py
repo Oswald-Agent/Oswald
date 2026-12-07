@@ -36,8 +36,6 @@ from oswald.core.services.interactive import (
 )
 from oswald.core.services.local import LocalExecution
 from oswald.core.services.runtime import RuntimeOptions
-from oswald.core.vcs.exceptions import WorktreeError
-from oswald.observability.logging import configure_logging
 
 
 def docker_ready() -> bool:
@@ -317,8 +315,18 @@ async def test_real_agents_complete_and_correct(
                 baseline.rename(moved)
                 with pytest.raises(ExecutionError, match="saved folder baseline is missing"):
                     await execution.resume(run_id, events.append)
-                with pytest.raises(WorktreeError, match="saved folder baseline is missing"):
-                    await run(argparse.Namespace(**vars(args), task_id=run_id))
+                assert (
+                    await run(
+                        argparse.Namespace(
+                            **(vars(args) | {"request": "continue", "task_id": run_id})
+                        )
+                    )
+                    == 1
+                )
+                assert (
+                    "saved folder baseline is missing"
+                    in json.loads(capsys.readouterr().out)["reason"]
+                )
                 moved.rename(baseline)
             reopened = await execution.resume(run_id, events.append)
             assert reopened.clarification == initial.clarification
@@ -332,10 +340,17 @@ async def test_real_agents_complete_and_correct(
             assert llm.call_count == 2 and not runtimes
             assert {request.model for request in llm.requests} == {"fake/planner"}
             assert '"status": "unanswered"' in llm.requests[1].messages[1].content
-            final = await execution.resume(
+            ready = await execution.resume(
                 run_id,
                 events.append,
                 answers=(Answer(questions[1], "Wrong return value"),),
+            )
+            assert ready.state == "Awaiting plan approval" and ready.plan is not None
+            assert not runtimes and llm.call_count == 4
+            final = await execution.resume(
+                run_id,
+                events.append,
+                approval_token=ready.plan.approval_token,
             )
             assert final.state == "Succeeded" and final.report == initial.report
             assert final.patch and runtimes[0].config.image == "python:3.12-slim"
@@ -348,13 +363,28 @@ async def test_real_agents_complete_and_correct(
             assert captured.out == captured.err == ""
             code, printed = 0, None
         else:
-            with configure_logging(output):
-                code = await run(args)
+            assert await run(args) == 3
+            preview = capsys.readouterr()
+            pending = json.loads(preview.out)
+            assert pending["input_required"] == "plan_approval"
+            assert "PLANNER" in preview.err and not runtimes and llm.call_count == 2
+            code = await run(
+                argparse.Namespace(
+                    **(
+                        vars(args)
+                        | {
+                            "request": "continue",
+                            "task_id": pending["task_id"],
+                            "approve": pending["plan"]["approval_token"],
+                        }
+                    )
+                )
+            )
             captured = capsys.readouterr()
             printed = json.loads(captured.out)
             assert printed["status"] == "SUCCEEDED"
             assert "network_disabled" not in printed
-            assert "PLANNER" in captured.err and "REVIEWER" in captured.err
+            assert "CODER" in captured.err and "REVIEWER" in captured.err
             assert "tool_calls=" in captured.err and "tokens=" in captured.err
     entries = [json.loads(line) for line in (output / "progress.jsonl").read_text().splitlines()]
     assert entries[-1]["event"] == "run.completed"
@@ -367,11 +397,11 @@ async def test_real_agents_complete_and_correct(
     assert result.repo_path == str(repo)
     assert result.attempts == len(edits)
     requests = llm.requests[2:] if interactive else llm.requests
-    assert result.metrics.llm_calls == len(requests)
-    assert result.metrics.tool_calls == 7 + int(docker) + (2 if correction else 0)
+    assert result.metrics.llm_calls == len(requests) - 2
+    assert result.metrics.tool_calls == 5 + int(docker) + (2 if correction else 0)
     assert result.metrics.tokens_in is not None and result.metrics.tokens_in > 0
     assert result.metrics.tokens_out is not None and result.metrics.tokens_out > 0
-    assert len(result.metrics.agents) == (7 if correction else 4)
+    assert len(result.metrics.agents) == (6 if correction else 3)
     if printed is not None:
         assert printed["metrics"] == result.metrics.model_dump()
     for key in ("tokens_in", "tokens_out", "tool_calls", "llm_calls"):
@@ -386,7 +416,7 @@ async def test_real_agents_complete_and_correct(
             "agent.stopped",
         }
     ]
-    assert len(completed) == len(result.metrics.agents) + (2 if interactive else 0)
+    assert len(completed) == len(result.metrics.agents) + (3 if interactive else 1)
     assert [r.model for r in requests[:2]] == ["fake/planner", "fake/planner"]
     inspected = next(m.content for m in requests[1].messages if m.tool_call_id == "inspect")
     assert "return 1" in inspected and "999" not in inspected

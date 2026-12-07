@@ -165,10 +165,10 @@ async def test_cli_continue_dispatches_task_id(tmp_path: Path, image: str | None
     with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.continue_task = AsyncMock(return_value=result)
         assert await run(args) == 0
-        if image is None:
-            pipeline.return_value.continue_task.assert_awaited_once_with("abc")
-        else:
-            pipeline.return_value.continue_task.assert_awaited_once_with("abc", image=image)
+        call = pipeline.return_value.continue_task.await_args
+        assert call.args == ("abc",)
+        assert call.kwargs["image"] == image
+        assert call.kwargs["require_plan_approval"] is True
         pipeline.return_value.run.assert_not_called()
 
 
@@ -188,9 +188,11 @@ async def test_cli_continue_forwards_clarification(tmp_path: Path) -> None:
     with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.continue_task = AsyncMock(return_value=result)
         assert await run(args) == 0
-        pipeline.return_value.continue_task.assert_awaited_once_with(
-            "abc", image="project:prepared", clarification="Use port 8080"
-        )
+        call = pipeline.return_value.continue_task.await_args
+        assert call.args == ("abc",)
+        assert call.kwargs["image"] == "project:prepared"
+        assert call.kwargs["clarification"] == "Use port 8080"
+        assert call.kwargs["require_plan_approval"] is True
 
 
 @pytest.mark.parametrize(
@@ -229,7 +231,7 @@ def test_cli_does_not_open_tui_without_a_terminal(
         main()
     assert exc.value.code == 2
     capture = capsys.readouterr()
-    assert capture.out == ""
+    assert json.loads(capture.out)["error"]["code"] == "usage"
     assert "a task request is required outside an interactive terminal" in capture.err
 
 
@@ -268,3 +270,79 @@ async def test_cli_surfaces_report_persistence_failure_with_recoverable_candidat
     assert "report: disk full" in captured.err
     assert str(tmp_path / "final.patch") in captured.err
     assert str(tmp_path / "wt") in captured.err
+
+
+@pytest.mark.parametrize("auto_approve", [False, True])
+def test_cli_machine_readable_results(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    auto_approve: bool,
+) -> None:
+    from oswald.core.artifacts.models import PlanSpec
+    from oswald.core.artifacts.storage import FileSystemArtifactStore
+
+    output = tmp_path / "runs"
+    task_id = "a" * 32
+    store = FileSystemArtifactStore(output)
+
+    async def start(
+        request: str, *, base_ref: str | None, require_plan_approval: bool
+    ) -> RunResult:
+        assert require_plan_approval is not auto_approve
+        print("Custom Planner progress")
+        spec = PlanSpec(task_id=task_id, summary="Test", content=request)
+        ref = await store.save(task_id, "spec", spec)
+        return RunResult(
+            task_id=task_id,
+            status="STOPPED" if require_plan_approval else "SUCCEEDED",
+            stage="planner" if require_plan_approval else "reviewer",
+            reason="result",
+            attempts=0,
+            artifacts=[ref],
+            stop_kind="plan_approval" if require_plan_approval else None,
+        )
+
+    args = ["oswald", "Task", "--output", str(output)]
+    if auto_approve:
+        args += ["--auto-approve"]
+    monkeypatch.setattr(sys, "argv", args)
+    with patch("oswald.cli.__main__.build_orchestrator") as build:
+        build.return_value.run = start
+        assert main() == (0 if auto_approve else 3)
+    capture = capsys.readouterr()
+    assert "Custom Planner progress" in capture.err
+    result = json.loads(capture.out)
+    if auto_approve:
+        assert result["outcome"] == "SUCCESS"
+    else:
+        assert result["input_required"] == "plan_approval"
+        checkpoint = result["plan"]
+        assert checkpoint["approval_token"] == f"{checkpoint['version']}:{checkpoint['sha256']}"
+        assert json.loads(Path(checkpoint["path"]).read_text())["content"] == "Task"
+
+
+@pytest.mark.parametrize(
+    ("exception", "error_code"),
+    [(ValueError("bad local settings"), "execution_error"), (KeyboardInterrupt(), None)],
+)
+def test_cli_emits_startup_and_interrupt_json(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    exception: BaseException,
+    error_code: str | None,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["oswald", "Task", "--output", str(tmp_path)])
+    # Inject interruption before the async runner starts, as can happen before a run ID exists.
+    if error_code is None:
+        with patch("oswald.cli.__main__.run", side_effect=exception):
+            assert main() == 130
+        result = json.loads(capsys.readouterr().out)
+        assert result["outcome"] == "CANCELLED"
+    else:
+        with patch("oswald.cli.__main__.build_orchestrator", side_effect=exception):
+            assert main() == 1
+        result = json.loads(capsys.readouterr().out)
+        assert result["error"]["code"] == error_code
+    assert result["task_id"] is None and result["report_path"] is None

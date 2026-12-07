@@ -1,24 +1,29 @@
 """Drive the Textual app with a deterministic substitute for local execution."""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 from textual import events
 from textual.pilot import Pilot
-from textual.widgets import Input, Static
+from textual.widgets import Button, Input, Static
 
 from oswald.cli.tui.app import OswaldApp
 from oswald.cli.tui.clarification import QuestionPanel
+from oswald.cli.tui.plan import PlanReviewScreen
 from oswald.cli.tui.resume import RunPicker
 from oswald.cli.tui.review import ReviewScreen
 from oswald.core.services.interactive import (
     Answer,
     AttemptProgress,
     Clarification,
+    ExecutionError,
     LogEvent,
     Outcome,
     PatchReview,
+    PlanReview,
+    PlanStep,
     ProgressSink,
     Project,
     ReviewFile,
@@ -34,11 +39,18 @@ class FakeExecution:
     def __init__(self) -> None:
         self.requests: list[str] = []
         self.continuations: list[tuple[str, tuple[Answer, ...]]] = []
+        self.approvals: list[tuple[str, str]] = []
+        self.plan_edits: list[tuple[str, str, str]] = []
+        self.plan_cancellations: list[tuple[str, str]] = []
+        self.cancel_release = asyncio.Event()
+        self.cancel_release.set()
+        self.plan_error = ""
         self.started = asyncio.Event()
         self.cancelling = asyncio.Event()
         self.cleaned = asyncio.Event()
         self.release_cleanup = asyncio.Event()
         self.block = False
+        self.cancel_outcome: Outcome | None = None
         self.review_calls: list[tuple[str, tuple[bool, ...]]] = []
         self.review_release = asyncio.Event()
         self.review_release.set()
@@ -46,7 +58,7 @@ class FakeExecution:
         self.run_logs: tuple[LogEvent, ...] = ()
         self.outcome = Outcome("Succeeded", "report.json", "final.patch")
         self.resume_outcome = Outcome("Awaiting clarification", clarification=QUESTIONS)
-        self.saved_runs = (
+        self.saved_runs: tuple[SavedRun, ...] = (
             SavedRun(
                 "internal",
                 "Fix errors",
@@ -85,17 +97,50 @@ class FakeExecution:
         if self.block:
             try:
                 await asyncio.Future[None]()
-            finally:
+            except asyncio.CancelledError:
                 self.cancelling.set()
                 await self.release_cleanup.wait()
                 self.cleaned.set()
+                if self.cancel_outcome is not None:
+                    return self.cancel_outcome
+                raise
         return self.outcome
 
     async def resume(
-        self, run_id: str, progress: ProgressSink, *, answers: tuple[Answer, ...] = ()
+        self,
+        run_id: str,
+        progress: ProgressSink,
+        *,
+        answers: tuple[Answer, ...] = (),
+        approval_token: str | None = None,
     ) -> Outcome:
+        if approval_token is not None:
+            self.approvals.append((run_id, approval_token))
+            if self.plan_error:
+                raise ExecutionError(self.plan_error)
+            return _review_outcome()
         self.continuations.append((run_id, answers))
         return self.resume_outcome
+
+    async def save_plan(
+        self, plan: PlanReview, *, specification: str, fields_json: str
+    ) -> PlanReview:
+        self.plan_edits.append((plan.approval_token, specification, fields_json))
+        if self.plan_error:
+            raise ExecutionError(self.plan_error)
+        return replace(
+            plan,
+            approval_token=f"edited:{plan.approval_token}",
+            specification=specification,
+            fields_json=fields_json,
+        )
+
+    async def cancel_plan(self, run_id: str, approval_token: str) -> Outcome:
+        self.plan_cancellations.append((run_id, approval_token))
+        await self.cancel_release.wait()
+        if self.plan_error:
+            raise ExecutionError(self.plan_error)
+        return Outcome("Cancelled", detail="Cancelled before running the plan.")
 
     async def complete_review(self, run_id: str, decisions: tuple[bool, ...]) -> None:
         self.review_calls.append((run_id, decisions))
@@ -142,6 +187,29 @@ async def test_submission_tokens_and_graceful_exit() -> None:
         assert not fake.cleaned.is_set()
         fake.release_cleanup.set()
         await asyncio.wait_for(fake.cleaned.wait(), 2)
+
+
+@pytest.mark.parametrize("outcome", [None, Outcome("Cancelled"), Outcome("Recovery required")])
+async def test_ctrl_c_returns_keyboard_to_new_task(outcome: Outcome | None) -> None:
+    fake = FakeExecution()
+    fake.block = True
+    fake.cancel_outcome = outcome
+    app = OswaldApp(fake)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _type_request(app, pilot, "First request")
+        await pilot.press("ctrl+l", "ctrl+c")
+        await asyncio.wait_for(fake.cancelling.wait(), 2)
+        await pilot.press("n", "o", "enter")
+        assert fake.requests == ["First request"]
+        assert app.composer.prompt.disabled
+
+        fake.block = False
+        fake.release_cleanup.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not app.composer.prompt.disabled and app.composer.prompt.has_focus
+        await pilot.press("n", "e", "w", "enter")
+        assert fake.requests == ["First request", "new"]
 
 
 async def test_composer_suggestions_do_not_submit_and_replace_one_mention() -> None:
@@ -467,8 +535,9 @@ async def test_transcript_follows_only_at_bottom_and_keeps_cancelled_tasks() -> 
         before = log.scroll_y
         await pilot.press("ctrl+c")
         await app.workers.wait_for_complete()
+        await pilot.pause()
         assert log.scroll_y == before
-        assert log.has_focus
+        assert app.composer.prompt.has_focus
         assert "→ Watch the live transcript." in _log(app)
         assert _log(app).endswith("Cancelled")
 
@@ -574,3 +643,173 @@ async def test_patch_review_action_requires_a_reviewable_success(state: RunState
         await _type_request(app, pilot, "Generate changes")
         assert not app.query(".patch-action")
         assert "Patch  final.patch" in _log(app)
+
+
+def _saved_plan() -> PlanReview:
+    return PlanReview(
+        "internal",
+        "2:" + "a" * 64,
+        "/out/spec.json",
+        "/repo",
+        "b" * 40,
+        "Add a health check [bold]",
+        (PlanStep(1, "check", "Check existing routes", None, "Use the test fixture"),),
+        ("src/" + "very-long-file-name-" * 7 + ".py",),
+        ("python · testing-package",),
+        ("Returns OK",),
+        "# Spec\n" + ("Long line " + "abcd" * 24 + "\n") * 35 + "END OF SPEC\x1b",
+    )
+
+
+@pytest.mark.parametrize("size", [(60, 20), (80, 24)])
+async def test_review_plan_keyboard_defer_reopen_and_approve(size: tuple[int, int]) -> None:
+    fake = FakeExecution()
+    plan = _saved_plan()
+    fake.outcome = fake.resume_outcome = Outcome("Awaiting plan approval", plan=plan)
+    fake.saved_runs = (
+        SavedRun(
+            plan.run_id,
+            "Health check",
+            datetime.now(UTC),
+            "Awaiting plan approval",
+            "planner",
+            "test-repo",
+            True,
+        ),
+    )
+    app = OswaldApp(fake)
+    async with app.run_test(size=size) as pilot:
+        await _type_request(app, pilot, "Add check")
+        assert isinstance(app.screen, PlanReviewScreen)
+        screen = app.screen
+        assert screen.body.has_focus
+        content = str(screen.query_one("#plan-document", Static).content)
+        assert "[bold]" in content and "Read-only check" in content and "END OF SPEC�" in content
+        for button in screen.query("#plan-actions Button"):
+            assert button.region.width > 0 and button.region.right <= size[0]
+        await pilot.press("enter", "end")
+        assert not fake.approvals
+        assert screen.body.scroll_target_y > 0
+        await pilot.press("home")
+        assert screen.body.scroll_target_y == 0
+        await pilot.press("escape")
+        assert app.composer.prompt.has_focus
+        assert "/resume" in _log(app)
+        await _type_request(app, pilot, "/resume")
+        assert isinstance(app.screen, RunPicker)
+        await pilot.press("enter")
+        assert isinstance(app.screen, PlanReviewScreen)
+        await pilot.press("tab")
+        assert app.screen.query_one("#plan-approve", Button).has_focus
+        await pilot.press("enter")
+        assert fake.approvals == [(plan.run_id, plan.approval_token)]
+        assert isinstance(app.screen, ReviewScreen)
+
+
+async def test_plan_cancellation_requires_confirmation_and_stays_open_on_failure() -> None:
+    fake = FakeExecution()
+    plan = _saved_plan()
+    fake.outcome = Outcome("Awaiting plan approval", plan=plan)
+    fake.plan_error = "Task is busy. Reopen it with /resume."
+    app = OswaldApp(fake)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _type_request(app, pilot, "Add check")
+        assert isinstance(app.screen, PlanReviewScreen)
+        screen = app.screen
+        await pilot.click("#plan-cancel")
+        assert screen.query_one("#plan-keep", Button).has_focus
+        await pilot.press("enter")
+        assert not fake.plan_cancellations
+        await pilot.click("#plan-cancel")
+        await pilot.click("#plan-confirm")
+        assert "Task is busy" in str(screen.error.content)
+        assert screen.error.display and app.screen is screen
+
+        fake.plan_error = ""
+        fake.cancel_release.clear()
+        await pilot.click("#plan-cancel")
+        await pilot.click("#plan-confirm")
+        assert screen.busy
+        await pilot.press("enter", "escape")
+        assert len(fake.plan_cancellations) == 2
+        fake.cancel_release.set()
+        await pilot.pause()
+        assert app.composer.prompt.has_focus
+        assert "Cancelled" in _log(app)
+        assert not fake.approvals
+        fake.outcome = Outcome("Succeeded")
+        await pilot.press("n", "e", "w", "enter")
+        assert fake.requests == ["Add check", "new"]
+
+
+async def test_clarification_opens_plan_review_and_stale_approval_is_actionable() -> None:
+    fake = FakeExecution()
+    plan = _saved_plan()
+    fake.outcome = Outcome(
+        "Awaiting clarification", clarification=Clarification(plan.run_id, ("Which route?",))
+    )
+    fake.resume_outcome = Outcome("Awaiting plan approval", plan=plan)
+    fake.plan_error = "The saved plan changed. Reopen it with /resume."
+    app = OswaldApp(fake)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _type_request(app, pilot, "Add check")
+        assert app.query_one(QuestionPanel)
+        await pilot.press("a")
+        await pilot.click("#question-next")
+        await pilot.click("#question-next")
+        assert isinstance(app.screen, PlanReviewScreen)
+        await pilot.click("#plan-approve")
+        assert "The saved plan changed" in _log(app) and "/resume" in _log(app)
+        assert app.composer.prompt.has_focus
+
+
+async def test_plan_edit_keyboard_saves_and_approves_new_version() -> None:
+    fake = FakeExecution()
+    plan = _saved_plan()
+    fake.outcome = Outcome("Awaiting plan approval", plan=plan)
+    app = OswaldApp(fake)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _type_request(app, pilot, "Add check")
+        assert isinstance(app.screen, PlanReviewScreen)
+        screen = app.screen
+        await pilot.press("e")
+        assert screen.specification.has_focus
+        screen.specification.load_text("Revised specification")
+        await pilot.press("ctrl+e")
+        assert screen.fields.has_focus
+        screen.fields.load_text('{"target_files": ["health.py"]}')
+        fake.plan_error = "Update the task target to match the file list"
+        await pilot.press("ctrl+s")
+        assert screen.fields.has_focus and screen.error.display
+        assert not fake.approvals
+        fake.plan_error = ""
+        await pilot.press("ctrl+s")
+        assert screen.body.has_focus
+        assert "Revised specification" in str(screen.document.content)
+        assert fake.plan_edits[-1] == (
+            plan.approval_token,
+            "Revised specification",
+            '{"target_files": ["health.py"]}',
+        )
+        await pilot.press("tab", "right")
+        assert screen.query_one("#plan-later", Button).has_focus
+        await pilot.press("left", "enter")
+        assert fake.approvals == [(plan.run_id, f"edited:{plan.approval_token}")]
+
+
+async def test_discarding_plan_edits_requires_confirmation() -> None:
+    fake = FakeExecution()
+    plan = _saved_plan()
+    fake.outcome = Outcome("Awaiting plan approval", plan=plan)
+    app = OswaldApp(fake)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _type_request(app, pilot, "Add check")
+        assert isinstance(app.screen, PlanReviewScreen)
+        screen = app.screen
+        await pilot.press("e")
+        screen.specification.load_text("Unsaved")
+        await pilot.press("escape")
+        assert screen.editing and "discards" in str(screen.hint.content)
+        await pilot.press("escape")
+        assert screen.body.has_focus and not fake.plan_edits
+        assert "Unsaved" not in str(screen.document.content)
