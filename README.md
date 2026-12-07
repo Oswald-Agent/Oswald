@@ -161,7 +161,7 @@ The deadline for each complete agent stage defaults to **1800 seconds** and is
 configurable with `--stage-timeout`. These limits bound waiting; provider rate
 limits, credentials, unavailable models, and network failures can still stop a run.
 
-### 2. Create a small repository to work on
+### 2. Create a small folder to work on
 
 This demo uses only Python's standard library, so the default sandbox image has
 all the runtime dependencies it needs. Keep these commands in the same shell so
@@ -169,17 +169,15 @@ all the runtime dependencies it needs. Keep these commands in the same shell so
 
 ```bash
 demo_dir=$(mktemp -d /tmp/oswald-demo.XXXXXX)
-git -C "$demo_dir" init -b main
 printf 'def value():\n    return 1\n' > "$demo_dir/app.py"
 printf '__pycache__/\n.oswald/\n' > "$demo_dir/.gitignore"
-git -C "$demo_dir" add .
-git -C "$demo_dir" -c user.name=Demo -c user.email=demo@example.com commit -m 'Demo baseline'
 echo "$demo_dir"
 ```
 
-The target must have a Git commit. The orchestrator snapshots `HEAD` by default;
-`--base-ref` can select another commit or branch. Uncommitted changes in the target
-checkout are excluded from the task snapshot.
+In a Git checkout, Oswald snapshots `HEAD` by default. Use `--base-ref` to select
+another commit or branch. In a plain folder, Oswald snapshots the current files
+and stores a private baseline with the run. The Git executable is used in both
+modes, and changes are delivered as a reviewable patch.
 
 ### 3. Submit the task
 
@@ -192,7 +190,7 @@ uv run python -m oswald.cli \
   --repo "$demo_dir" \
   --image python:3.12-slim \
   --stage-timeout 1800 \
-  --output .oswald/runs \
+  --output "$demo_dir/.oswald/runs" \
   > /tmp/oswald-demo-result.json
 
 cat /tmp/oswald-demo-result.json
@@ -223,7 +221,7 @@ From the Oswald checkout, use the task ID from the JSON result:
 
 ```bash
 task_id=$(uv run python -c 'import json; print(json.load(open("/tmp/oswald-demo-result.json"))["task_id"])')
-run_dir="$(pwd)/.oswald/runs/$task_id"
+run_dir="$demo_dir/.oswald/runs/$task_id"
 cat "$run_dir/run.json"
 less "$run_dir/final.patch"
 ls "$run_dir"
@@ -247,7 +245,7 @@ worktree before deleting it. Failed runs may contain only a partial patch and re
 
 ### 5. Apply the successful result and test it locally
 
-After inspecting the reports and patch, apply it to the original demo repository:
+After inspecting the reports and patch, apply it to the original demo folder:
 
 ```bash
 git -C "$demo_dir" apply --check "$run_dir/final.patch"

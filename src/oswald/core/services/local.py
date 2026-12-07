@@ -36,7 +36,8 @@ from oswald.core.services.interactive import (
 )
 from oswald.core.services.progress import publish_progress
 from oswald.core.services.runtime import RuntimeOptions, build_orchestrator
-from oswald.core.vcs.exceptions import WorktreeError
+from oswald.core.vcs.exceptions import GitUnavailableError, WorktreeError
+from oswald.core.vcs.folder import folder_baseline, folder_paths
 from oswald.core.vcs.patch import FilePatch, PatchError, apply_selected, parse_patch, validate_patch
 from oswald.core.vcs.snapshot import Snapshot, resolve_snapshot, snapshot_paths
 from oswald.observability.logging import configure_logging
@@ -78,22 +79,28 @@ class LocalExecution:
 
     async def _project_snapshot(self) -> Snapshot:
         if self._snapshot is None:
-            try:
-                self._snapshot = await resolve_snapshot(self.options.repo, self.options.base_ref)
-            except WorktreeError as exc:
-                raise ExecutionError(
-                    "Open Oswald in a Git repository with a committed base, or pass --repo and --base-ref."
-                ) from exc
+            self._snapshot = await resolve_snapshot(self.options.repo, self.options.base_ref)
         return self._snapshot
 
     async def workspace(self) -> Workspace:
-        if self._workspace is None:
+        if self._workspace is not None:
+            return self._workspace
+        try:
             snapshot = await self._project_snapshot()
-            try:
-                paths = await snapshot_paths(snapshot, self.options.output)
-            except WorktreeError as exc:
-                raise ExecutionError("Unable to list the selected committed snapshot.") from exc
-            self._workspace = Workspace(Project(snapshot.root.name, snapshot.reference), paths)
+        except GitUnavailableError as exc:
+            if self.options.base_ref is not None:
+                raise ExecutionError(str(exc)) from exc
+            return Workspace(Project(self.options.repo.resolve().name, "Folder"), ())
+        except WorktreeError as exc:
+            raise ExecutionError(str(exc)) from exc
+        project = Project(snapshot.root.name, snapshot.reference)
+        try:
+            if snapshot.commit is None:
+                return Workspace(project, await folder_paths(snapshot.root, self.options.output))
+            paths = await snapshot_paths(snapshot, self.options.output)
+        except (OSError, WorktreeError) as exc:
+            raise ExecutionError(f"Cannot list workspace files: {exc}") from exc
+        self._workspace = Workspace(project, paths)
         return self._workspace
 
     def _report_dir(self, run_id: str) -> Path:
@@ -179,7 +186,7 @@ class LocalExecution:
     async def runs(self) -> tuple[SavedRun, ...]:
         try:
             project = (await self._project_snapshot()).root
-        except ExecutionError:
+        except WorktreeError:
             project = None
         try:
             directories = await asyncio.to_thread(
@@ -222,13 +229,21 @@ class LocalExecution:
             )
         if result.patch_path and not (report / "final.patch").is_file():
             raise ExecutionError("The saved patch is missing. Restore final.patch before resuming.")
+        if result.workspace_kind == "folder":
+            try:
+                folder_baseline(report)
+            except WorktreeError as exc:
+                raise ExecutionError(str(exc)) from exc
 
     async def submit(self, request: str, progress: ProgressSink) -> Outcome:
-        snapshot = await self._project_snapshot()
+        try:
+            snapshot = await self._project_snapshot()
+        except WorktreeError as exc:
+            raise ExecutionError(str(exc)) from exc
         options = replace(self.options, repo=snapshot.root)
         progress(Project(snapshot.root.name, snapshot.reference))
         return await self._execute(
-            options, progress, lambda pipeline: pipeline.run(request, base_ref=snapshot.commit)
+            options, progress, lambda pipeline: pipeline.run(request, snapshot=snapshot)
         )
 
     async def resume(
@@ -246,17 +261,23 @@ class LocalExecution:
             ) from exc
         self._validate_continuation(report, previous)
         repo = Path(previous.repo_path)
-        try:
-            snapshot = await resolve_snapshot(repo, previous.base_commit)
-        except WorktreeError as exc:
-            raise ExecutionError(
-                "The saved repository or commit is unavailable. Restore it before resuming."
-            ) from exc
-        if snapshot.root != repo or snapshot.commit != previous.base_commit:
-            raise ExecutionError(
-                "The saved repository or commit no longer matches. Restore it before resuming."
+        if previous.workspace_kind == "git":
+            try:
+                snapshot = await resolve_snapshot(repo, previous.base_commit)
+            except WorktreeError as exc:
+                raise ExecutionError(
+                    "The saved repository or commit is unavailable. Restore it before resuming."
+                ) from exc
+            if snapshot.root != repo or snapshot.commit != previous.base_commit:
+                raise ExecutionError(
+                    "The saved repository or commit no longer matches. Restore it before resuming."
+                )
+        progress(
+            Project(
+                repo.name,
+                "Folder" if previous.workspace_kind == "folder" else previous.base_commit[:12],
             )
-        progress(Project(repo.name, snapshot.commit[:12]))
+        )
         questions = await self._questions(previous)
         if questions is not None:
             if not any(answer.text and answer.text.strip() for answer in answers):
@@ -338,7 +359,7 @@ class LocalExecution:
                 result = await Orchestrator.read_run(options.output / completed_id)
             except (OSError, ValueError) as exc:
                 raise ExecutionError("Cancelled. The final report could not be read.") from exc
-        except (RunInUseError, SavedRunChangedError) as exc:
+        except (RunInUseError, SavedRunChangedError, WorktreeError) as exc:
             raise ExecutionError(str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise ExecutionError(
@@ -365,6 +386,10 @@ class LocalExecution:
             files = parse_patch(data)
             if not files:
                 return None
+            if result.workspace_kind == "folder":
+                raise ExecutionError(
+                    "TUI patch application requires a committed Git workspace. See the saved final.patch."
+                )
             if not Path(result.repo_path).is_absolute() or not re.fullmatch(
                 r"(?:[0-9a-f]{40}|[0-9a-f]{64})", result.base_commit
             ):
@@ -432,6 +457,7 @@ class LocalExecution:
             result = await Orchestrator.read_run(report)
             if (
                 result.status != "SUCCEEDED"
+                or result.workspace_kind != "git"
                 or result.cleanup_errors
                 or result.repo_path != prepared.review.repository
                 or result.base_commit != prepared.base_commit

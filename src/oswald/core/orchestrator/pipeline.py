@@ -38,6 +38,13 @@ from oswald.core.sandbox.composite import ensure_composite_image
 from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.vcs.folder import (
+    create_folder_baseline,
+    folder_baseline,
+    private_git_env,
+    verify_folder_baseline,
+)
+from oswald.core.vcs.snapshot import Snapshot, resolve_snapshot
 from oswald.core.vcs.workspace import WorkspaceDiff, WorktreeWorkspaceDiff
 from oswald.core.vcs.worktree import WorktreeManager
 
@@ -81,6 +88,7 @@ class RunResult(BaseArtifact):
     cleanup_errors: list[str] = Field(default_factory=list)
     metrics: RunStats = Field(default_factory=RunStats)
     repo_path: str = ""
+    workspace_kind: Literal["git", "folder"] = "git"
     image: str = ""
     network_disabled: bool = True
     resume_stage: str = ""
@@ -217,7 +225,7 @@ class Orchestrator:
     """Run one task with at most one correction, persisting before deleting resources.
 
     A private worktree parent avoids collisions with other WorktreeManager users.
-    No commits, pushes, or merges are performed. Reports live outside the worktree.
+    Source workspaces are left untouched. Reports live outside the worktree.
     """
 
     def __init__(
@@ -310,6 +318,8 @@ class Orchestrator:
         if previous.cleanup_errors:
             raise ValueError("Recover the retained workspace/cleanup errors before continuing")
         data = await self.read_request(report_dir, previous)
+        if previous.workspace_kind == "folder":
+            await verify_folder_baseline(report_dir, data.base_commit)
         # Keep the preceding outcome reviewable even after run.json is updated.
         await asyncio.to_thread(
             shutil.copyfile, report_dir / "run.json", report_dir / f"run-{uuid4().hex}.json"
@@ -326,8 +336,10 @@ class Orchestrator:
 
         return await self._run(request, base_ref=data.base_commit, previous=previous)
 
-    async def run(self, request: str, *, base_ref: str = "HEAD") -> RunResult:
-        return await self._run(request, base_ref=base_ref)
+    async def run(
+        self, request: str, *, base_ref: str | None = None, snapshot: Snapshot | None = None
+    ) -> RunResult:
+        return await self._run(request, base_ref=base_ref, snapshot=snapshot)
 
     @staticmethod
     def _read_python_manifest_requirements(workspace_root: Path | None) -> list[str]:
@@ -550,7 +562,12 @@ class Orchestrator:
                         await runtime.exec_command(cmd, env=fallback_env)
 
     async def _run(
-        self, request: str, *, base_ref: str, previous: RunResult | None = None
+        self,
+        request: str,
+        *,
+        base_ref: str | None,
+        snapshot: Snapshot | None = None,
+        previous: RunResult | None = None,
     ) -> RunResult:
         if not request.strip():
             raise ValueError("Task request must not be blank")
@@ -571,6 +588,7 @@ class Orchestrator:
         workspace_restored = previous is None or not previous.patch_path
         start_attempt = max(previous.attempts, 1) if previous else 1
         repo_path = Path(previous.repo_path) if previous and previous.repo_path else self.repo_path
+        workspace_kind = previous.workspace_kind if previous else "git"
         # Explicit image override takes absolute precedence across all pipeline stages
         image = (
             self.image
@@ -681,7 +699,32 @@ class Orchestrator:
                 if test_results_art or review_art:
                     findings = corrections(test_results_art, review_art)
             attempt = start_attempt if previous else 0
-            manager = WorktreeManager(repo_path, report_dir / "workspace")
+            if previous is None:
+                selected = (
+                    snapshot
+                    if snapshot is not None
+                    else await call(resolve_snapshot(repo_path, base_ref))
+                )
+                repo_path = selected.root
+                base_ref = selected.commit
+                worktree_repo = repo_path
+                if base_ref is None:
+                    workspace_kind = "folder"
+                    worktree_repo, folder_commit = await call(
+                        create_folder_baseline(repo_path, self.output_dir, report_dir)
+                    )
+                    base_ref = base_commit = folder_commit
+            else:
+                worktree_repo = (
+                    folder_baseline(report_dir) if workspace_kind == "folder" else repo_path
+                )
+            manager = WorktreeManager(
+                worktree_repo,
+                report_dir / "workspace",
+                git_env=private_git_env() if workspace_kind == "folder" else None,
+            )
+            if not base_ref:
+                raise ValueError("The run has no saved workspace baseline.")
             context = await call(manager.create_worktree(task_id, base_ref=base_ref))
             root = context.worktree_path
             base_commit = context.base_ref
@@ -954,6 +997,7 @@ class Orchestrator:
                 cleanup_errors=cleanup_errors,
                 metrics=progress.snapshot(),
                 repo_path=str(repo_path),
+                workspace_kind=workspace_kind,
                 image=image,
                 network_disabled=self.network_disabled,
                 resume_stage=resume_stage if stage in {"workspace", "sandbox"} else stage,

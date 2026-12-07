@@ -71,6 +71,9 @@ class Composer(Vertical):
             super().__init__()
             self.request = request
 
+    class PathSearchStarted(Message):
+        pass
+
     def __init__(self) -> None:
         super().__init__(id="composer")
         self.paths: tuple[tuple[str, bool], ...] = ()
@@ -91,6 +94,7 @@ class Composer(Vertical):
 
     def refresh_suggestions(self) -> None:
         value, cursor = self.prompt.value, self.prompt.cursor_position
+        previous_mention = self._mention
         self._mention = active_mention(value, cursor)
         options = []
         self._matches = []
@@ -102,6 +106,8 @@ class Composer(Vertical):
                         options.append(Option(Text(f"{command}  {description}")))
                 self._mention = None
             elif self._mention is not None:
+                if previous_mention is None or previous_mention.start != self._mention.start:
+                    self.post_message(self.PathSearchStarted())
                 query = self._mention.query.casefold()
                 ranked = (
                     (rank, directory)

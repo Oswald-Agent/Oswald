@@ -16,3 +16,7 @@ class WorktreeError(VCSError):
         super().__init__(message)
         self.task_id = task_id
         self.details = details
+
+
+class GitUnavailableError(WorktreeError):
+    """The Git executable is missing."""

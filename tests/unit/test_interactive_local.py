@@ -95,6 +95,49 @@ async def test_workspace_uses_pinned_commit_and_excludes_unsafe_paths(checkout: 
     assert detached.project.reference == f"detached {base[:12]}"
 
 
+@pytest.mark.parametrize("unborn", [False, True])
+async def test_folder_launch_and_path_completion(tmp_path: Path, unborn: bool) -> None:
+    root = tmp_path / "demo"
+    root.mkdir()
+    if unborn:
+        git(root, "init", "-b", "main")
+    output = root / "reports"
+    execution = LocalExecution(RuntimeOptions(root, output))
+    empty = await execution.workspace()
+    assert empty.project == Project("demo", "Folder")
+    assert empty.paths == ()
+    assert not output.exists()
+
+    (root / ".gitignore").write_text("ignored.txt\n")
+    (root / "ignored.txt").touch()
+    (root / ".env").touch()
+    (root / "secrets.pem").touch()
+    output.mkdir()
+    (output / "saved.json").touch()
+    if os.name != "nt":
+        (root / "outside").symlink_to(tmp_path, target_is_directory=True)
+        os.mkfifo(root / "named-pipe")
+    assert (await execution.workspace()).paths == ((".gitignore", False),)
+
+    app = OswaldApp(execution)
+    async with app.run_test() as pilot:
+        await app.workers.wait_for_complete()
+        assert "Folder" in str(app.status_line.content)
+        assert not app.log_view.lines
+        (root / "new.py").touch()
+        await pilot.press("at", "n", "e", "w")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert ("new.py", False) in app.composer.paths
+        assert app.composer.suggestions.option_count == 1
+        await pilot.press("tab")
+        assert app.composer.prompt.value == "@new.py "
+    explicit = LocalExecution(RuntimeOptions(root, output, base_ref="missing"))
+    with pytest.raises(ExecutionError, match=r"requires a Git repository|Cannot resolve Git base"):
+        await explicit.submit("Check the folder", lambda event: None)
+    assert not (root / ".git").exists() or unborn
+
+
 async def test_discovery_and_clarification_handle_recovery_and_legacy(checkout: Path) -> None:
     git(checkout, "commit", "--allow-empty", "-m", "Base")
     base = git(checkout, "rev-parse", "HEAD")
@@ -132,9 +175,8 @@ async def test_discovery_and_clarification_handle_recovery_and_legacy(checkout: 
         open_questions=["What is the retry limit?"],
     )
     reference = await execution.store.save(result.task_id, "spec", artifact)
-    (directory / "run.json").write_text(
-        result.model_copy(update={"artifacts": [reference]}).model_dump_json()
-    )
+    saved = result.model_copy(update={"artifacts": [reference]})
+    (directory / "run.json").write_text(saved.model_dump_json(exclude={"workspace_kind"}))
     legacy, legacy_directory = make_report(stage="tester", repo_path="")
     raw = json.loads((legacy_directory / "run.json").read_text())
     del raw["network_disabled"]
@@ -191,8 +233,14 @@ async def test_pipeline_declines_locked_or_changed_run(checkout: Path) -> None:
         await pipeline.continue_task(task_id, expected_report=old_result)
 
 
-async def test_adapter_cancellation_persists_before_returning(checkout: Path) -> None:
-    git(checkout, "commit", "--allow-empty", "-m", "Base")
+@pytest.mark.parametrize("folder", [False, True])
+async def test_adapter_cancellation_persists_before_returning(checkout: Path, folder: bool) -> None:
+    if folder:
+        root = checkout.parent / "demo"
+        root.mkdir()
+    else:
+        root = checkout
+        git(checkout, "commit", "--allow-empty", "-m", "Base")
     output = checkout.parent / "reports"
     reached_model = asyncio.Event()
 
@@ -201,7 +249,7 @@ async def test_adapter_cancellation_persists_before_returning(checkout: Path) ->
             reached_model.set()
             return await asyncio.Future[LLMResponse]()
 
-    execution = LocalExecution(RuntimeOptions(checkout, output))
+    execution = LocalExecution(RuntimeOptions(root, output))
     previous_logging = structlog.get_config()
     with (
         patch(
@@ -219,6 +267,9 @@ async def test_adapter_cancellation_persists_before_returning(checkout: Path) ->
     assert result.status == "CANCELLED"
     assert not await asyncio.to_thread(Path(result.workspace_root).exists)
     assert await asyncio.to_thread(Path(outcome.patch).is_file)
+    if folder:
+        assert (Path(outcome.report).parent / "baseline" / ".git").is_dir()
+        assert not (root / ".git").exists()
     assert structlog.get_config() == previous_logging
 
 

@@ -27,9 +27,16 @@ from oswald.core.sandbox import DockerSandboxRuntime
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig
 from oswald.core.sandbox.protocol import SandboxRuntime
-from oswald.core.services.interactive import Answer, AttemptProgress, LogEvent, Project
+from oswald.core.services.interactive import (
+    Answer,
+    AttemptProgress,
+    ExecutionError,
+    LogEvent,
+    Project,
+)
 from oswald.core.services.local import LocalExecution
 from oswald.core.services.runtime import RuntimeOptions
+from oswald.core.vcs.exceptions import WorktreeError
 from oswald.observability.logging import configure_logging
 
 
@@ -62,15 +69,28 @@ def enqueue_tools(client: FakeLLMClient, *calls: ToolCall) -> None:
 
 
 @pytest.mark.parametrize(
-    ("docker", "interactive"),
-    [(False, False), pytest.param(True, False, marks=pytest.mark.integration), (False, True)],
-    ids=["cli-fake-runtime", "cli-docker", "interactive-clarification"],
+    ("docker", "interactive", "folder"),
+    [
+        (False, False, False),
+        pytest.param(True, False, False, marks=pytest.mark.integration),
+        (False, True, False),
+        (False, False, True),
+        (False, True, True),
+    ],
+    ids=[
+        "cli-fake-runtime",
+        "cli-docker",
+        "interactive-clarification",
+        "cli-folder",
+        "interactive-folder",
+    ],
 )
 @pytest.mark.parametrize("correction", [False, True], ids=["first-attempt", "correction"])
 async def test_real_agents_complete_and_correct(
     tmp_path: Path,
     docker: bool,
     interactive: bool,
+    folder: bool,
     correction: bool,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -82,15 +102,32 @@ async def test_real_agents_complete_and_correct(
     (repo / "app.py").write_text("def value():\n    return 1\n")
     (repo / ".gitignore").write_text("__pycache__/\n.oswald/\n")
     git = shutil.which("git") or "git"
-    for git_args in (
-        ["init", "-b", "main"],
-        ["add", "."],
-        ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture"],
-    ):
-        subprocess.run([git, *git_args], cwd=repo, capture_output=True, check=True)  # noqa: S603
-    # Planner must read committed source in its task worktree, not this dirty checkout.
-    (repo / "app.py").write_text("def value():\n    return 999\n")
-    output = tmp_path / "reports"
+    if not folder:
+        for git_args in (
+            ["init", "-b", "main"],
+            ["add", "."],
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        ):
+            subprocess.run([git, *git_args], cwd=repo, capture_output=True, check=True)  # noqa: S603
+        # Planner reads the committed file even when the checkout is dirty.
+        (repo / "app.py").write_text("def value():\n    return 999\n")
+    output = repo / "reports" if folder else tmp_path / "reports"
+    if folder:
+        (repo / ".gitignore").write_text("__pycache__/\n.oswald/\nignored.txt\n")
+        (repo / ".gitattributes").write_text("example.txt text eol=lf\n")
+        (repo / "example.txt").write_bytes(b"original\r\n")
+        (repo / "ignored.txt").touch()
+        (repo / ".env").touch()
+        output.mkdir()
+        (output / "old-report.txt").touch()
     store = FileSystemArtifactStore(output)
     runtimes: list[SandboxRuntime] = []
 
@@ -243,7 +280,7 @@ async def test_real_agents_complete_and_correct(
         image="python:3.12-slim",
         stage_timeout=60,
         request="Return 2",
-        base_ref="HEAD",
+        base_ref=None if folder else "HEAD",
     )
     with (
         patch("oswald.core.llm.adapters.litellm_adapter.LiteLLMAdapter", return_value=llm),
@@ -266,11 +303,23 @@ async def test_real_agents_complete_and_correct(
             assert report.status == "STOPPED"
             assert not runtimes and llm.call_count == 1
             assert not Path(report.workspace_root).exists()
+            if folder:
+                # Resume must restore the original baseline even from another folder.
+                (repo / "app.py").write_text("def value():\n    return 999\n")
             # Select the saved repository and base even if defaults changed between invocations.
             different_repo = tmp_path / "different"
             different_repo.mkdir()
             subprocess.run([git, "init", str(different_repo)], capture_output=True, check=True)  # noqa: S603
             execution = LocalExecution(RuntimeOptions(different_repo, output, image="unused:new"))
+            if folder:
+                baseline = Path(initial.report).parent / "baseline"
+                moved = baseline.with_name("backup")
+                baseline.rename(moved)
+                with pytest.raises(ExecutionError, match="saved folder baseline is missing"):
+                    await execution.resume(run_id, events.append)
+                with pytest.raises(WorktreeError, match="saved folder baseline is missing"):
+                    await run(argparse.Namespace(**vars(args), task_id=run_id))
+                moved.rename(baseline)
             reopened = await execution.resume(run_id, events.append)
             assert reopened.clarification == initial.clarification
             assert llm.call_count == 1
@@ -290,6 +339,10 @@ async def test_real_agents_complete_and_correct(
             )
             assert final.state == "Succeeded" and final.report == initial.report
             assert final.patch and runtimes[0].config.image == "python:3.12-slim"
+            if folder:
+                assert final.review is None and "committed Git workspace" in final.review_error
+            else:
+                assert final.review is not None, final.review_error
             assert not runtimes[0].config.network_disabled
             assert any(isinstance(e, AttemptProgress) and e.stage == "coder" for e in events)
             assert structlog.get_config() == previous_logging
@@ -312,6 +365,8 @@ async def test_real_agents_complete_and_correct(
     manifest = next(output.glob("*/run.json"))
     result = RunResult.model_validate_json(manifest.read_text())
     assert code == 0 and result.status == "SUCCEEDED", result.reason
+    assert result.workspace_kind == ("folder" if folder else "git")
+    assert result.repo_path == str(repo)
     assert result.attempts == len(edits)
     requests = llm.requests[2:] if interactive else llm.requests
     assert result.metrics.llm_calls == len(requests)
@@ -381,7 +436,8 @@ async def test_real_agents_complete_and_correct(
     assert not Path(result.workspace_root).exists()
     assert runtimes[0].config.workspace_path == Path(result.workspace_root)
     assert not await runtimes[0].is_running()
-    assert (repo / "app.py").read_text() == "def value():\n    return 999\n"
+    source_value = 1 if folder and not interactive else 999
+    assert (repo / "app.py").read_text() == f"def value():\n    return {source_value}\n"
     # Restore only our fixture's intentional dirty change to check applicability to base.
     (repo / "app.py").write_text("def value():\n    return 1\n")
     subprocess.run(  # noqa: S603
@@ -390,9 +446,32 @@ async def test_real_agents_complete_and_correct(
         capture_output=True,
         check=True,
     )
+    if folder:
+        assert not (repo / ".git").exists()
+        baseline = manifest.parent / "baseline"
+        assert (baseline / ".git").is_dir()
+        tree = subprocess.run(  # noqa: S603
+            [git, "ls-tree", "-r", "--name-only", result.base_commit],
+            cwd=baseline,
+            capture_output=True,
+            check=True,
+        )
+        assert set(tree.stdout.splitlines()) == {
+            b".gitattributes",
+            b".gitignore",
+            b"app.py",
+            b"example.txt",
+        }
+        original = subprocess.run(  # noqa: S603
+            [git, "show", f"{result.base_commit}:example.txt"],
+            cwd=baseline,
+            capture_output=True,
+            check=True,
+        )
+        assert original.stdout == b"original\r\n"
     branches = subprocess.run(  # noqa: S603
         [git, "branch", "--list", "oswald/task-*"],
-        cwd=repo,
+        cwd=manifest.parent / "baseline" if folder else repo,
         capture_output=True,
         check=True,
     )

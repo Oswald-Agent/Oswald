@@ -75,7 +75,7 @@ class OswaldApp(App[None]):
         self.composer.prompt.focus()
         self._load_workspace()
 
-    @work(exit_on_error=False)
+    @work(group="workspace", exclusive=True, exit_on_error=False)
     async def _load_workspace(self) -> None:
         try:
             workspace = await self.execution.workspace()
@@ -85,8 +85,14 @@ class OswaldApp(App[None]):
         if self.project.name == "Project":
             self.project = workspace.project
             self._refresh_status()
-        self.composer.paths = workspace.paths
-        self.composer.refresh_suggestions()
+        if self.composer.paths != workspace.paths:
+            self.composer.paths = workspace.paths
+            self.composer.refresh_suggestions()
+
+    @on(Composer.PathSearchStarted)
+    def _refresh_folder_paths(self) -> None:
+        if self.project.reference == "Folder" and self._execution_task is None:
+            self._load_workspace()
 
     def _refresh_status(self) -> None:
         self.status_line.update(status(self.project, self.state, self.attempt))

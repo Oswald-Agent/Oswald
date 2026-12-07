@@ -59,9 +59,11 @@ uv run pytest
 ## Interactive terminal
 
 Run `uv run oswald` or `uv run python -m oswald.cli` in a terminal with no task
-argument. Use `--repo`, `--base-ref`, and `--output` to select the target and report
-directory. The app pins the selected commit when it opens the workspace. Type
-`@` to insert a repository-relative path from that commit. Use the arrow keys to
+argument. It opens the current directory by default. Use `--repo` and `--output`
+to select a workspace and report directory. In a Git checkout, the app pins the
+selected commit at startup. In a plain folder or a repository without commits,
+the status bar shows **Folder** and each task snapshots the current files.
+Type `@` to insert a workspace-relative path. Use the arrow keys to
 highlight a suggestion, Tab or Enter to select it, and Enter again to submit
 the task. The pipeline still uses the configured models and Docker runtime.
 
@@ -86,30 +88,30 @@ with `LLM_PROVIDER_KEY`, `PLANNER_MODEL`, `CODER_MODEL`, `TESTER_MODEL`, and
 `REVIEWER_MODEL`. Use your provider's key and supported LiteLLM model identifiers.
 A Git worktree does not automatically inherit another checkout's ignored `.env`.
 
-The following Bash example creates a separate demo repository. Keep Oswald as your
+The following Bash example creates a separate demo folder. Keep Oswald as your
 current directory so `uv run` uses Oswald's environment:
 
 ```bash
 demo_dir=$(mktemp -d)
-git -C "$demo_dir" init -b main
 printf 'def value():\n    return 1\n' > "$demo_dir/app.py"
 printf '__pycache__/\n.oswald/\n' > "$demo_dir/.gitignore"
-git -C "$demo_dir" add .
-git -C "$demo_dir" -c user.name=Demo -c user.email=demo@example.com commit -m 'Demo baseline'
 uv run python -m oswald.cli \
   'Make value() in app.py return 2. Verify it with Python unittest, which is available in the sandbox.' \
   --repo "$demo_dir" \
   --image python:3.12-slim \
-  --output .oswald/runs
+  --output "$demo_dir/.oswald/runs"
 ```
 
 This command makes real model API calls. The automated tests do not require model
 credentials. For your own project, replace `--repo` with its absolute path and
 `--image` with a prebuilt image containing its test dependencies.
 
-`--repo` must point to the Git repository root (containing `.git`), with at least
-one commit. An empty subfolder of another repository is not a standalone project.
-For a new project, initialize Git in that folder and commit its baseline first.
+Oswald uses `HEAD` in a committed Git checkout. Pass `--base-ref` to select another
+commit, branch, or tag. Plain folders need no Git history. Task execution uses
+the installed Git command to store a private baseline in the run's report directory.
+Folder snapshots skip ignored files, common credential and dependency paths,
+symlinks, special files, and the configured output directory. Review and apply
+`final.patch` from the workspace root.
 React/Node projects need a Node image with their npm dependencies cached or installed;
 `python:3.12-slim` does not provide Node/npm, and sandbox networking is disabled.
 
@@ -237,8 +239,10 @@ Use the same `--output` directory (default `.oswald/runs`). New runs remember
 the source repository and sandbox image automatically. For older runs, supply
 the original `--repo` and `--image`. An explicit `--image` overrides the saved image
 when resuming, for example after preparing missing dependencies on the host.
-The command restores the saved patch on the original base
-commit and keeps the same task ID. A failed Tester resumes at Tester; a failed
+The command restores the saved patch on the original baseline and keeps the same
+task ID. For plain-folder runs, keep the report's `baseline` directory so resume
+can restore the original files after the source folder changes.
+A failed Tester resumes at Tester; a failed
 Reviewer reuses the saved passing/failing test report and resumes at Reviewer.
 Completed Planner and Coder outputs are reused. The unfinished agent starts a new
 agent call; its internal conversation/tool loop is not resumed.

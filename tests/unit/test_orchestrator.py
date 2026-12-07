@@ -478,11 +478,19 @@ async def test_teardown_failure_is_visible_and_preserves_workspace(
     assert result.cleanup_errors
 
 
-async def test_invalid_repository_reports_workspace_failure(tmp_path: Path) -> None:
-    h = Harness(tmp_path, tmp_path / "reports")
+@pytest.mark.parametrize("damaged_git", [False, True])
+async def test_invalid_workspace_reports_workspace_failure(
+    tmp_path: Path, damaged_git: bool
+) -> None:
+    root = tmp_path / "project"
+    if damaged_git:
+        (root / ".git").mkdir(parents=True)
+    h = Harness(root, tmp_path / "reports")
     result = await h.pipeline.run("Fix")
     assert result.status == "FAILED" and result.stage == "workspace"
-    assert "not a valid Git repository" in result.reason
+    assert (
+        "Cannot inspect Git workspace" if damaged_git else "Workspace folder is unavailable"
+    ) in (result.reason)
 
 
 async def test_revalidation_rejects_constructed_invalid_artifact(
@@ -731,7 +739,7 @@ async def test_continue_legacy_report_and_pinned_commit(repo: Path, tmp_path: Pa
     result = await h.pipeline.run("Fix")
     manifest = h.output / result.task_id / "run.json"
     legacy = json.loads(manifest.read_text())
-    for field in ("repo_path", "image", "resume_stage", "findings"):
+    for field in ("repo_path", "workspace_kind", "image", "resume_stage", "findings"):
         legacy.pop(field)
     manifest.write_text(json.dumps(legacy))
     (repo / "app.py").write_text("value = 999\n")
@@ -1150,18 +1158,20 @@ async def test_continue_task_with_clarification_from_stopped_stage(
     assert "Clarification: Use simplified implementation" in planner_input.prompt
 
 
-async def test_greenfield_repo_resolves_image_from_planspec(tmp_path: Path) -> None:
+@pytest.mark.parametrize("folder", [False, True])
+async def test_greenfield_repo_resolves_image_from_planspec(tmp_path: Path, folder: bool) -> None:
     """Empty greenfield repo resolves sandbox image from PlanSpec dependencies instead of locking to python:3.12-slim."""
     empty_repo = tmp_path / "greenfield"
     empty_repo.mkdir()
     git = shutil.which("git") or "git"
-    for args in (
-        ["init", "-b", "main"],
-        ["config", "user.name", "Test"],
-        ["config", "user.email", "test@example.com"],
-        ["commit", "--allow-empty", "-m", "empty root"],
-    ):
-        subprocess.run([git, *args], cwd=empty_repo, check=True, capture_output=True)  # noqa: S603, ASYNC221
+    if not folder:
+        for args in (
+            ["init", "-b", "main"],
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.com"],
+            ["commit", "--allow-empty", "-m", "empty root"],
+        ):
+            subprocess.run([git, *args], cwd=empty_repo, check=True, capture_output=True)  # noqa: S603, ASYNC221
 
     output = tmp_path / "reports"
     store = FileSystemArtifactStore(output)
@@ -1222,6 +1232,9 @@ async def test_greenfield_repo_resolves_image_from_planspec(tmp_path: Path) -> N
     pipeline = Orchestrator(empty_repo, output, store, factory, sandbox)
     result = await pipeline.run("Build Node app")
     assert result.status == "SUCCEEDED"
+    if folder:
+        assert list(empty_repo.iterdir()) == []
+        assert "index.js" in Path(result.patch_path).read_text()
     assert result.image == "node:20-bookworm-slim"
     assert captured_runtime is not None
     assert captured_runtime.config.image == "node:20-bookworm-slim"

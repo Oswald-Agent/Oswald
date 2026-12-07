@@ -19,7 +19,7 @@ from pathlib import Path
 
 import structlog
 
-from oswald.core.vcs.exceptions import WorktreeError
+from oswald.core.vcs.exceptions import GitUnavailableError, WorktreeError
 from oswald.core.vcs.models import DiffResult, WorktreeContext
 
 _TASK_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_\-\.]+$")
@@ -59,6 +59,12 @@ async def run_git(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+    except FileNotFoundError as exc:
+        if await asyncio.to_thread(cwd.is_dir):
+            raise GitUnavailableError(
+                "Git is required to run tasks. Install git and retry."
+            ) from exc
+        raise WorktreeError(f"Workspace folder is unavailable: {cwd}") from exc
     except OSError as exc:
         raise WorktreeError(f"Failed to execute git process: {exc}") from exc
 
@@ -128,6 +134,8 @@ class WorktreeManager:
         repo_path: Path,
         worktree_base_dir: Path | None = None,
         command_timeout_seconds: float = 30.0,
+        *,
+        git_env: dict[str, str] | None = None,
     ) -> None:
         self.repo_path = repo_path.resolve()
         if not (self.repo_path / ".git").exists():
@@ -140,6 +148,7 @@ class WorktreeManager:
 
         self.worktree_base_dir.mkdir(parents=True, exist_ok=True)
         self._timeout = command_timeout_seconds
+        self._git_env = git_env
         self._log = structlog.get_logger(component="vcs.worktree")
         self._active_contexts: dict[str, WorktreeContext] = {}
 
@@ -167,7 +176,11 @@ class WorktreeManager:
         check: bool = True,
     ) -> tuple[int, str, str]:
         return await run_git(
-            cwd or self.repo_path, args, timeout_seconds=self._timeout, check=check
+            cwd or self.repo_path,
+            args,
+            timeout_seconds=self._timeout,
+            check=check,
+            env=self._git_env,
         )
 
     async def create_worktree(

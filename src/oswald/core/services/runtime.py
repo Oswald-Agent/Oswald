@@ -43,7 +43,7 @@ class SavedPlanPlanner:
 class RuntimeOptions:
     repo: Path
     output: Path
-    base_ref: str = "HEAD"
+    base_ref: str | None = None
     image: str | None = None
     network_disabled: bool = True
     stage_timeout: float = 1800

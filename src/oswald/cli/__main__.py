@@ -15,7 +15,7 @@ def _options(args: argparse.Namespace) -> RuntimeOptions:
     return RuntimeOptions(
         repo=Path(args.repo),
         output=Path(args.output),
-        base_ref=getattr(args, "base_ref", "HEAD"),
+        base_ref=getattr(args, "base_ref", None),
         image=args.image,
         network_disabled=not getattr(args, "allow_network", False),
         stage_timeout=args.stage_timeout,
@@ -36,7 +36,7 @@ async def run(args: argparse.Namespace) -> int:
             kwargs["clarification"] = clarification
         result = await orchestrator.continue_task(args.task_id, **kwargs)
     else:
-        result = await orchestrator.run(args.request, base_ref=args.base_ref)
+        result = await orchestrator.run(args.request, base_ref=getattr(args, "base_ref", None))
     print(result.model_dump_json(indent=2, exclude={"network_disabled"}))
     return 0 if result.status == "SUCCEEDED" else 1
 
@@ -55,9 +55,10 @@ def main() -> int:
     parser.add_argument(
         "request", nargs="?", help="Task request, or continue to resume a saved task"
     )
-    parser.add_argument("--repo", default=".")
+    parser.add_argument("--repo", default=".", help="Workspace folder (default: current directory)")
     parser.add_argument(
-        "--base-ref", default="HEAD", help="Committed snapshot; uncommitted changes are excluded"
+        "--base-ref",
+        help="Git commit, branch, or tag to use instead of the default workspace snapshot",
     )
     parser.add_argument("--output", default=".oswald/runs")
     parser.add_argument(
