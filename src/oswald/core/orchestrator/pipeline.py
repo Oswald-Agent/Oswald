@@ -5,10 +5,10 @@ import contextlib
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 import structlog
@@ -262,7 +262,31 @@ def _format_python_requirement(package: str, version: str | None) -> str:
 
 
 class RunInUseError(ValueError):
-    """Another local invocation holds the continuation lock."""
+    """Another local invocation owns the task."""
+
+
+@contextlib.contextmanager
+def _own_task(report_dir: Path) -> Iterator[None]:
+    lock = FileLock(report_dir / ".continue.lock")
+    try:
+        lock.acquire(timeout=0)
+    except LockTimeout as exc:
+        raise RunInUseError(f"Task {report_dir.name} is busy in another invocation") from exc
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+async def _finish_cleanup[T](operation: Coroutine[Any, Any, T]) -> T:
+    """Wait for a single cleanup operation to settle even if the caller is cancelled."""
+    task = asyncio.create_task(operation)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
 
 
 class SavedRunChangedError(ValueError):
@@ -592,20 +616,17 @@ class Orchestrator:
         report_dir = self.output_dir / task_id
         if not report_dir.is_dir():
             raise FileNotFoundError(f"Saved run directory missing: {report_dir}")
-        lock = FileLock(report_dir / ".continue.lock")
-        try:
-            lock.acquire(timeout=0)
-        except LockTimeout as exc:
-            raise RunInUseError("This saved run is already being continued") from exc
-        try:
+        # A fresh run creates its directory before it acquires ownership. Only a
+        # published checkpoint is eligible for continuation.
+        if not (report_dir / "run.json").is_file():
+            raise FileNotFoundError(f"Saved run report missing: {report_dir / 'run.json'}")
+        with _own_task(report_dir):
             return await self._continue(
                 report_dir,
                 image=image,
                 clarification=clarification,
                 expected_report=expected_report,
             )
-        finally:
-            lock.release()
 
     async def _continue(
         self,
@@ -670,12 +691,17 @@ class Orchestrator:
             request = f"{data.request}\n\nClarification: {clarification.strip()}"
             previous = previous.model_copy(update={"resume_stage": "planner"})
 
-        return await self._run(request, base_ref=data.base_commit, previous=previous)
+        return await self._run(request, report_dir, base_ref=data.base_commit, previous=previous)
 
     async def run(
         self, request: str, *, base_ref: str | None = None, snapshot: Snapshot | None = None
     ) -> RunResult:
-        return await self._run(request, base_ref=base_ref, snapshot=snapshot)
+        if not request.strip():
+            raise ValueError("Task request must not be blank")
+        report_dir = self.output_dir / uuid4().hex
+        await asyncio.to_thread(report_dir.mkdir, parents=True)
+        with _own_task(report_dir):
+            return await self._run(request, report_dir, base_ref=base_ref, snapshot=snapshot)
 
     @staticmethod
     def _read_python_manifest_requirements(workspace_root: Path | None) -> list[str]:
@@ -933,6 +959,7 @@ class Orchestrator:
     async def _run(
         self,
         request: str,
+        report_dir: Path,
         *,
         base_ref: str | None,
         snapshot: Snapshot | None = None,
@@ -940,11 +967,9 @@ class Orchestrator:
     ) -> RunResult:
         if not request.strip():
             raise ValueError("Task request must not be blank")
-        task_id = previous.task_id if previous else uuid4().hex
+        task_id = report_dir.name
         progress = RunProgress(task_id, interval=self.progress_interval)
         logger = structlog.get_logger()
-        report_dir = self.output_dir / task_id
-        await asyncio.to_thread(report_dir.mkdir, parents=True, exist_ok=previous is not None)
         manager: WorktreeManager | None = None
         runtime: SandboxRuntime | None = None
         root: Path | None = None
@@ -1435,12 +1460,10 @@ class Orchestrator:
                     except BaseException as exc:
                         cleanup_errors.append(f"patch: {exc}; worktree retained at {root}")
 
-            teardown_task = asyncio.create_task(_teardown())
-            while not teardown_task.done():
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(teardown_task)
-            if teardown_task.exception() is not None:
-                cleanup_errors.append(f"teardown: {teardown_task.exception()}")
+            try:
+                await _finish_cleanup(_teardown())
+            except BaseException as exc:
+                cleanup_errors.append(f"teardown: {exc}")
 
             if cleanup_errors and status != "CANCELLED":
                 status = "FAILED"
@@ -1466,19 +1489,13 @@ class Orchestrator:
             )
 
             async def _persist_report(res: RunResult) -> None:
-                payload = res.model_dump_json(indent=2)
-                while True:
-                    try:
-                        await asyncio.shield(
-                            asyncio.to_thread(
-                                atomic_write_text,
-                                report_dir / "run.json",
-                                payload,
-                            )
-                        )
-                        return
-                    except asyncio.CancelledError:
-                        continue
+                await _finish_cleanup(
+                    asyncio.to_thread(
+                        atomic_write_text,
+                        report_dir / "run.json",
+                        res.model_dump_json(indent=2),
+                    )
+                )
 
             def _write_recovery_candidate(res: RunResult) -> Path | None:
                 payload = res.model_dump_json(indent=2)
@@ -1521,7 +1538,9 @@ class Orchestrator:
                         "cleanup_errors": list(cleanup_errors),
                     }
                 )
-                candidate_path = await asyncio.to_thread(_write_recovery_candidate, result)
+                candidate_path = await _finish_cleanup(
+                    asyncio.to_thread(_write_recovery_candidate, result)
+                )
                 if candidate_path is not None:
                     cleanup_errors.append(f"recoverable candidate: {candidate_path}")
                     result = result.model_copy(update={"cleanup_errors": list(cleanup_errors)})
@@ -1542,7 +1561,7 @@ class Orchestrator:
                 and not cleanup_errors
             ):
                 try:
-                    await call(manager.remove_worktree(task_id))
+                    await _finish_cleanup(call(manager.remove_worktree(task_id)))
                     if await asyncio.to_thread(root.exists):
                         logger.warning(
                             "run.worktree_residual",

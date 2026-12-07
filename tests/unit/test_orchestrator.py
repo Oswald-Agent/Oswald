@@ -7,6 +7,7 @@ import asyncio
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -26,13 +27,15 @@ from oswald.core.artifacts.models import (
 )
 from oswald.core.artifacts.storage import FileSystemArtifactStore
 from oswald.core.llm.adapters.fake import FakeLLMClient
-from oswald.core.orchestrator import Agents, Orchestrator, PlannerInput
+from oswald.core.orchestrator import Agents, Orchestrator, PlannerInput, RunResult
+from oswald.core.sandbox import DockerSandboxRuntime
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
 from oswald.core.services.runtime import SavedPlanPlanner
 from oswald.core.tools.coder.edit import edit_file
 from oswald.core.vcs.workspace import WorkspaceDiff
+from oswald.core.vcs.worktree import WorktreeManager
 
 
 @pytest.fixture
@@ -57,6 +60,7 @@ class Harness:
         self.output = output
         self.events: list[str] = []
         self.inputs: list[object] = []
+        self.value = 2
         self.questions = False
         self.escalated = False
         self.dependencies: list[DependencySpec] = []
@@ -96,7 +100,7 @@ class Harness:
             self.inputs.append(data)
             if self.crash == "coder":
                 raise RuntimeError("coder unavailable")
-            (root / "app.py").write_text("value = 2\n")
+            (root / "app.py").write_text(f"value = {self.value}\n")
             if self.escalated:
                 return CodeChanges(
                     task_id=data.task_id,
@@ -185,6 +189,130 @@ async def test_success_persists_cumulative_patch_and_lineage(repo: Path, tmp_pat
     assert all(entry.outcome == "completed" for entry in result.metrics.agents)
     assert result.metrics.elapsed_seconds > 0
     assert manifest["metrics"] == result.metrics.model_dump()
+
+
+@pytest.mark.parametrize("continuation", [False, True], ids=["new-run", "saved-run"])
+async def test_cli_continuation_is_busy_until_worktree_removal(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    continuation: bool,
+) -> None:
+    h = Harness(repo, tmp_path / "reports")
+    if continuation:
+        h.crash = "tester"
+        saved = await h.pipeline.run("Change value")
+        assert saved.status == "FAILED"
+        h.crash = ""
+
+    removing: asyncio.Future[str] = asyncio.Future()
+    release = asyncio.Event()
+    remove = WorktreeManager.remove_worktree
+
+    async def pause_removal(
+        manager: WorktreeManager, task_id: str, delete_branch: bool = True
+    ) -> None:
+        if manager.get_worktree_path(task_id).is_dir():
+            removing.set_result(task_id)
+            await release.wait()
+        await remove(manager, task_id, delete_branch)
+
+    monkeypatch.setattr(WorktreeManager, "remove_worktree", pause_removal)
+    owner = asyncio.create_task(
+        h.pipeline.continue_task(saved.task_id) if continuation else h.pipeline.run("Change value")
+    )
+    try:
+        task_id = await asyncio.wait_for(removing, timeout=20)
+        report = h.output / task_id / "run.json"
+        published = RunResult.model_validate_json(report.read_text())
+        assert Path(published.workspace_root).is_dir()
+        if continuation:
+            owner.cancel()
+            await asyncio.sleep(0)
+            assert not owner.done()
+
+        monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+        contender = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "oswald.cli",
+            "continue",
+            published.task_id,
+            "--output",
+            str(h.output),
+            cwd=repo,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(contender.communicate(), timeout=20)
+        finally:
+            if contender.returncode is None:
+                contender.kill()
+                await contender.wait()
+        assert contender.returncode == 1
+        assert stdout == b""
+        assert f"Task {published.task_id} is busy" in stderr.decode()
+    finally:
+        release.set()
+        result = await owner
+    assert result.status == "SUCCEEDED", result.reason
+    assert not result.cleanup_errors
+    assert not Path(result.workspace_root).exists()
+    assert await h.pipeline.continue_task(result.task_id) == result
+
+
+@pytest.mark.parametrize(
+    "docker", [False, pytest.param(True, marks=pytest.mark.integration)], ids=["fake", "docker"]
+)
+@pytest.mark.parametrize("shared_output", [True, False], ids=["shared-root", "separate-roots"])
+async def test_independent_tasks_on_one_repository(
+    repo: Path, tmp_path: Path, docker: bool, shared_output: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_type = DockerSandboxRuntime if docker else FakeSandboxRuntime
+    if docker:
+        executable = shutil.which("docker")
+        if executable is None:
+            pytest.skip("Docker CLI is unavailable")
+        info = await asyncio.create_subprocess_exec(
+            executable, "info", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        )
+        if await info.wait() != 0:
+            pytest.skip("Docker daemon is unavailable")
+
+    first = Harness(repo, tmp_path / "reports")
+    second = Harness(repo, first.output if shared_output else tmp_path / "other-reports")
+    second.value = 3
+    # Give one run a different terminal outcome and ensure both still clean up.
+    second.crash = "tester"
+    first.pipeline.sandbox = second.pipeline.sandbox = runtime_type
+    running: list[SandboxRuntime] = []
+    barrier = asyncio.Barrier(2)
+    start = runtime_type.start
+
+    async def overlap(runtime: Any) -> None:
+        await start(runtime)
+        running.append(runtime)
+        await asyncio.wait_for(barrier.wait(), timeout=30)
+
+    monkeypatch.setattr(runtime_type, "start", overlap)
+    results = await asyncio.gather(first.pipeline.run("Set two"), second.pipeline.run("Set three"))
+    assert [result.status for result in results] == ["SUCCEEDED", "FAILED"], results
+    assert len({result.task_id for result in results}) == 2
+    assert len({result.patch_path for result in results}) == 2
+    assert len({result.workspace_root for result in results}) == 2
+    for harness, result in zip((first, second), results, strict=True):
+        report_dir = harness.output / result.task_id
+        assert RunResult.model_validate_json((report_dir / "run.json").read_text()) == result
+        assert Path(result.patch_path).parent == report_dir
+        assert f"+value = {harness.value}" in Path(result.patch_path).read_text()
+        assert not result.cleanup_errors
+        assert not Path(result.workspace_root).exists()
+    assert len(running) == 2
+    for runtime in running:
+        assert not await runtime.is_running()
+    assert (repo / "app.py").read_text() == "value = 1\n"
+    assert not await WorktreeManager(repo).list_worktrees()
 
 
 @pytest.mark.parametrize("source", ["tester", "reviewer"])
