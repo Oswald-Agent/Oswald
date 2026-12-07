@@ -97,7 +97,10 @@ async def test_workspace_uses_pinned_commit_and_excludes_unsafe_paths(checkout: 
 
 
 @pytest.mark.parametrize("unborn", [False, True])
-async def test_folder_launch_and_path_completion(tmp_path: Path, unborn: bool) -> None:
+async def test_folder_launch_and_path_completion(
+    tmp_path: Path, unborn: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     root = tmp_path / "demo"
     root.mkdir()
     if unborn:
