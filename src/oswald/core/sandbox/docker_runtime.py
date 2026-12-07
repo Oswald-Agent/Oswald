@@ -195,6 +195,7 @@ class DockerSandboxRuntime:
         self._workspace_path = Path(config.workspace_path).resolve()
         self._status: SandboxStatus = SandboxStatus.PENDING
         self._empty_git_file: Path | None = None
+        self._image_digest: str = ""
         self._log = structlog.get_logger(
             component="sandbox.docker",
             task_id=config.task_id,
@@ -209,6 +210,11 @@ class DockerSandboxRuntime:
     def status(self) -> SandboxStatus:
         """Current lifecycle status."""
         return self._status
+
+    @property
+    def image_digest(self) -> str:
+        """Resolved image ID/digest for the running container."""
+        return self._image_digest
 
     @property
     def container_name(self) -> str:
@@ -406,6 +412,12 @@ class DockerSandboxRuntime:
         try:
             await self._run_docker(run_args, timeout_seconds=60.0)
             self._status = SandboxStatus.RUNNING
+            _, image_out, _ = await self._run_docker(
+                ["inspect", "--format", "{{.Image}}", self.container_name],
+                timeout_seconds=10.0,
+                check=False,
+            )
+            self._image_digest = image_out.strip()
             _, path_out, _ = await self._run_docker(
                 ["exec", self.container_name, "printenv", "PATH"],
                 timeout_seconds=10.0,

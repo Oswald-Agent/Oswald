@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import re
 import shutil
 from collections.abc import Awaitable, Callable, Sequence
@@ -15,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from oswald.core.agents.coder import CoderInput
 from oswald.core.agents.reviewer import ReviewerInput
+from oswald.core.agents.scope import collect_candidate_paths
 from oswald.core.agents.telemetry import RunProgress, RunStats, agent_scope
 from oswald.core.agents.tester import TesterInput
 from oswald.core.artifacts.models import (
@@ -25,11 +28,15 @@ from oswald.core.artifacts.models import (
     Finding,
     PlanSpec,
     Provenance,
+    ResolvedEnvironment,
+    ReviewProvenance,
     ReviewVerdict,
+    TestProvenance,
     TestResults,
 )
-from oswald.core.artifacts.storage import ArtifactStore
+from oswald.core.artifacts.storage import ArtifactStore, compute_artifact_sha256
 from oswald.core.sandbox import (
+    SandboxError,
     default_manifest_registry,
     resolve_execution_image,
 )
@@ -37,6 +44,7 @@ from oswald.core.sandbox.composite import ensure_composite_image
 from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.tools.tester import hash_workspace_state
 from oswald.core.vcs.workspace import WorkspaceDiff, WorktreeWorkspaceDiff
 from oswald.core.vcs.worktree import WorktreeManager
 
@@ -119,6 +127,12 @@ class _DeferredSandboxRuntime:
         if self._runtime is None:
             return SandboxStatus.PENDING
         return self._runtime.status
+
+    @property
+    def image_digest(self) -> str:
+        if self._runtime is None:
+            return ""
+        return str(getattr(self._runtime, "image_digest", "") or "")
 
     async def start(self) -> None:
         await self._require().start()
@@ -213,6 +227,236 @@ def _format_python_requirement(package: str, version: str | None) -> str:
     if ver.startswith("^"):
         return _format_caret_requirement(package, ver[1:].strip())
     return f"{package}=={ver}"
+
+
+@dataclass(frozen=True)
+class _SetupAttempt:
+    """One command invocation within a dependency provisioning step."""
+
+    command: list[str]
+    env: dict[str, str] | None = None
+    timeout_seconds: float = 120.0
+
+
+async def _run_setup_attempts(
+    runtime: SandboxRuntime,
+    *,
+    ecosystem: str,
+    step: str,
+    attempts: Sequence[_SetupAttempt],
+    target: str | None = None,
+) -> None:
+    """Execute provisioning command attempts in order, raising SandboxError if all fail."""
+    logger = structlog.get_logger()
+    last_result: ExecResult | None = None
+    for index, attempt in enumerate(attempts):
+        result = await runtime.exec_command(
+            attempt.command,
+            timeout_seconds=attempt.timeout_seconds,
+            env=attempt.env,
+        )
+        if result.exit_code == 0:
+            return
+        last_result = result
+        detail = result.stderr.strip() or result.stdout.strip() or "no output captured"
+        if index < len(attempts) - 1:
+            logger.info(
+                "pipeline.dependency_setup.fallback",
+                ecosystem=ecosystem,
+                step=step,
+                attempt=index + 1,
+                exit_code=result.exit_code,
+                target=target,
+                error=detail[:200],
+            )
+
+    if last_result is None:
+        raise ValueError(f"No setup attempts provided for {ecosystem} {step}")
+
+    detail = last_result.stderr.strip() or last_result.stdout.strip() or "no output captured"
+    target_ctx = f" for '{target}'" if target else ""
+    attempts_ctx = f" after {len(attempts)} attempts" if len(attempts) > 1 else ""
+    logger.warning(
+        "pipeline.dependency_setup.failed",
+        ecosystem=ecosystem,
+        step=step,
+        exit_code=last_result.exit_code,
+        target=target,
+        error=detail[:200],
+    )
+    raise SandboxError(
+        f"Dependency setup failed during {step}{target_ctx} "
+        f"({ecosystem}){attempts_ctx} (exit {last_result.exit_code}): {detail[:500]}",
+        details=detail,
+    )
+
+
+async def _inspect_python_versions(
+    runtime: SandboxRuntime,
+    root: Path,
+) -> list[tuple[str, str]] | None:
+    """Return sorted (name, version) pairs from sandbox pip, or None if unavailable."""
+    candidates: list[list[str]] = []
+    if (root / ".venv").is_dir():
+        candidates.append(["/workspace/.venv/bin/python", "-m", "pip", "list", "--format=json"])
+    candidates.append(["python3", "-m", "pip", "list", "--format=json"])
+    for cmd in candidates:
+        try:
+            res = await runtime.exec_command(cmd, timeout_seconds=15.0)
+        except Exception as exc:
+            structlog.get_logger().debug("pipeline.pip_inspect_failed", cmd=cmd, error=str(exc))
+            continue
+        if res.exit_code == 0 and res.stdout.strip():
+            try:
+                raw = json.loads(res.stdout)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(raw, list):
+                return sorted(
+                    (str(item["name"]).lower(), str(item.get("version", "")))
+                    for item in raw
+                    if isinstance(item, dict) and "name" in item
+                )
+    return None
+
+
+async def _inspect_node_versions(runtime: SandboxRuntime) -> list[tuple[str, str]] | None:
+    """Return sorted (name, version) pairs from sandbox npm, or None if unavailable."""
+    try:
+        res = await runtime.exec_command(["npm", "ls", "--depth=0", "--json"], timeout_seconds=15.0)
+    except Exception:
+        return None
+    if res.exit_code != 0 or not res.stdout.strip():
+        return None
+    try:
+        raw = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    deps = raw.get("dependencies") if isinstance(raw, dict) else None
+    if not isinstance(deps, dict):
+        return None
+    return sorted(
+        (str(name).lower(), str(meta.get("version", "")) if isinstance(meta, dict) else "")
+        for name, meta in deps.items()
+    )
+
+
+async def _resolve_setup_hash(
+    runtime: SandboxRuntime,
+    root: Path,
+    spec: PlanSpec,
+    manifest_reqs: Sequence[str],
+    host_cache_mounts: dict[str, str],
+) -> str:
+    """Return a deterministic SHA-256 digest of setup inputs and resolved package versions.
+
+    Fails closed (returns "") when dependencies are declared/installed and resolved
+    package versions cannot be verified from the sandbox.
+    """
+    ecosystems = {
+        _ECOSYSTEM_ALIASES.get(d.ecosystem.lower(), d.ecosystem.lower()) for d in spec.dependencies
+    }
+    if manifest_reqs:
+        ecosystems.add("python")
+
+    resolved_packages: dict[str, object] = {}
+    if "python" in ecosystems:
+        py_versions = await _inspect_python_versions(runtime, root)
+        if py_versions is None:
+            return ""
+        resolved_packages["python"] = py_versions
+    if "node" in ecosystems:
+        node_versions = await _inspect_node_versions(runtime)
+        if node_versions is None:
+            return ""
+        resolved_packages["node"] = node_versions
+    if "go" in ecosystems:
+        try:
+            res = await runtime.exec_command(["go", "list", "-m", "all"], timeout_seconds=15.0)
+        except Exception:
+            return ""
+        if res.exit_code != 0 or not res.stdout.strip():
+            return ""
+        resolved_packages["go"] = sorted(
+            line.strip() for line in res.stdout.splitlines() if line.strip()
+        )
+    if "rust" in ecosystems:
+        try:
+            res = await runtime.exec_command(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+                timeout_seconds=15.0,
+            )
+        except Exception:
+            return ""
+        if res.exit_code != 0 or not res.stdout.strip():
+            return ""
+        resolved_packages["rust"] = hashlib.sha256(res.stdout.encode("utf-8")).hexdigest()
+
+    payload = {
+        "dependencies": [d.model_dump() for d in spec.dependencies],
+        "manifest_reqs": sorted(manifest_reqs),
+        "host_cache_mounts": sorted(host_cache_mounts.items()),
+        "resolved_packages": resolved_packages,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+async def _build_resolved_environment(
+    runtime: SandboxRuntime,
+    root: Path,
+    spec: PlanSpec,
+    manifest_reqs: Sequence[str],
+    host_cache_mounts: dict[str, str],
+) -> ResolvedEnvironment:
+    """Capture the resolved sandbox execution environment."""
+    return ResolvedEnvironment(
+        image=runtime.config.image,
+        image_digest=str(getattr(runtime, "image_digest", "") or ""),
+        network_disabled=runtime.config.network_disabled,
+        setup_hash=await _resolve_setup_hash(runtime, root, spec, manifest_reqs, host_cache_mounts),
+    )
+
+
+def _is_test_evidence_compatible(
+    tests: TestResults,
+    *,
+    base_commit: str,
+    candidate_hash: str,
+    environment: ResolvedEnvironment,
+    require_verified_env: bool = False,
+) -> bool:
+    """Return True only if saved test evidence is proven compatible with candidate & environment."""
+    prov = tests.provenance
+    if prov is None:
+        return False
+    if prov.base_commit != base_commit:
+        return False
+    if prov.candidate_hash != candidate_hash:
+        return False
+    env = prov.environment
+    if env.image != environment.image:
+        return False
+    if require_verified_env and (not env.image_digest or not environment.image_digest):
+        return False
+    if env.image_digest != environment.image_digest:
+        return False
+    if env.network_disabled != environment.network_disabled:
+        return False
+    if require_verified_env and (not env.setup_hash or not environment.setup_hash):
+        return False
+    if env.setup_hash != environment.setup_hash:
+        return False
+    if tests.passed and prov.evidence:
+        current_evidence = [
+            e for e in prov.evidence if not e.stale and e.candidate_hash == candidate_hash
+        ]
+        if not current_evidence:
+            return False
+        if any(e.exit_code != 0 or e.tests_failed > 0 for e in current_evidence):
+            return False
+        if not any(e.tests_run > 0 for e in current_evidence):
+            return False
+    return True
 
 
 class Orchestrator:
@@ -332,10 +576,11 @@ class Orchestrator:
         workspace_root: Path | None = None,
     ) -> None:
         """Execute dedicated setup turn installing dependencies strictly into workspace root."""
-        logger = structlog.get_logger()
         by_eco: dict[str, list[DependencySpec]] = {}
         for dep in dependencies:
-            by_eco.setdefault(dep.ecosystem.lower(), []).append(dep)
+            raw_eco = dep.ecosystem.lower().strip()
+            eco_key = _ECOSYSTEM_ALIASES.get(raw_eco, raw_eco)
+            by_eco.setdefault(eco_key, []).append(dep)
 
         manifest_reqs = Orchestrator._read_python_manifest_requirements(workspace_root)
         if manifest_reqs and "python" not in by_eco:
@@ -343,7 +588,12 @@ class Orchestrator:
 
         for eco_name, deps in by_eco.items():
             if eco_name == "python":
-                await runtime.exec_command(["python3", "-m", "venv", "/workspace/.venv"])
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="python",
+                    step="virtual environment creation",
+                    attempts=(_SetupAttempt(["python3", "-m", "venv", "/workspace/.venv"]),),
+                )
                 pkg_args = [_format_python_requirement(d.package, d.version) for d in deps]
                 seen_names = {d.package.split("[", 1)[0].strip().lower() for d in deps}
                 for req in manifest_reqs:
@@ -362,156 +612,183 @@ class Orchestrator:
                         seen_names.add(req_name)
                 if not pkg_args:
                     continue
-                install_cmd = [
-                    "/workspace/.venv/bin/pip",
-                    "install",
-                    "--only-binary",
-                    ":all:",
-                    "--cache-dir",
-                    "/tmp/pip-cache",  # noqa: S108
-                    "--find-links",
-                    "/host-cache/python",
-                    *pkg_args,
-                ]
-                res = await runtime.exec_command(install_cmd, timeout_seconds=300.0)
-                if res.exit_code != 0:
-                    logger.info(
-                        "pipeline.dependency_setup.fallback",
-                        ecosystem="python",
-                        error=res.stderr.strip()[:200],
-                    )
-                    fallback_cmd = [
-                        "/workspace/.venv/bin/pip",
-                        "install",
-                        "--no-index",
-                        "--find-links",
-                        "/host-cache/python",
-                        "--only-binary",
-                        ":all:",
-                        "--cache-dir",
-                        "/tmp/pip-cache",  # noqa: S108
-                        *pkg_args,
-                    ]
-                    fallback_res = await runtime.exec_command(fallback_cmd, timeout_seconds=300.0)
-                    if fallback_res.exit_code != 0:
-                        online_cmd = [
-                            "/workspace/.venv/bin/pip",
-                            "install",
-                            "--only-binary",
-                            ":all:",
-                            "--cache-dir",
-                            "/tmp/pip-cache",  # noqa: S108
-                            *pkg_args,
-                        ]
-                        online_res = await runtime.exec_command(online_cmd, timeout_seconds=300.0)
-                        if online_res.exit_code != 0:
-                            logger.warning(
-                                "pipeline.dependency_setup.failed",
-                                ecosystem="python",
-                                error=online_res.stderr.strip()[:200],
-                            )
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="python",
+                    step="package installation",
+                    target=", ".join(pkg_args),
+                    attempts=(
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                "--find-links",
+                                "/host-cache/python",
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--no-index",
+                                "--find-links",
+                                "/host-cache/python",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                    ),
+                )
 
-            elif eco_name in {"node", "javascript", "typescript", "npm"}:
+            elif eco_name == "node":
+                if not deps:
+                    continue
                 pkg_args = [
                     f"{d.package}@{d.version.strip()}"
                     if d.version and d.version.strip() not in {"*", "latest"}
                     else d.package
                     for d in deps
                 ]
-                install_cmd = [
-                    "npm",
-                    "install",
-                    "--ignore-scripts",
-                    "--no-audit",
-                    "--no-fund",
-                    "--cache",
-                    "/tmp/npm-cache",  # noqa: S108
-                    "--prefer-offline",
-                    *pkg_args,
-                ]
-                res = await runtime.exec_command(install_cmd)
-                if res.exit_code != 0:
-                    logger.info(
-                        "pipeline.dependency_setup.fallback",
-                        ecosystem="node",
-                        error=res.stderr.strip()[:200],
-                    )
-                    fallback_cmd = [
-                        "npm",
-                        "install",
-                        "--ignore-scripts",
-                        "--no-audit",
-                        "--no-fund",
-                        "--cache",
-                        "/host-cache/node",
-                        "--offline",
-                        *pkg_args,
-                    ]
-                    await runtime.exec_command(fallback_cmd)
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="node",
+                    step="package installation",
+                    target=", ".join(pkg_args),
+                    attempts=(
+                        _SetupAttempt(
+                            [
+                                "npm",
+                                "install",
+                                "--ignore-scripts",
+                                "--no-audit",
+                                "--no-fund",
+                                "--cache",
+                                "/tmp/npm-cache",  # noqa: S108
+                                "--prefer-offline",
+                                *pkg_args,
+                            ]
+                        ),
+                        _SetupAttempt(
+                            [
+                                "npm",
+                                "install",
+                                "--ignore-scripts",
+                                "--no-audit",
+                                "--no-fund",
+                                "--cache",
+                                "/host-cache/node",
+                                "--offline",
+                                *pkg_args,
+                            ]
+                        ),
+                    ),
+                )
 
             elif eco_name == "go":
                 go_env = {
                     "GOPATH": "/tmp/go",  # noqa: S108
                     "GOCACHE": "/tmp/go-cache",  # noqa: S108
                 }
+                if workspace_root is not None and not (workspace_root / "go.mod").is_file():
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="go",
+                        step="manifest initialization",
+                        target="go.mod",
+                        attempts=(_SetupAttempt(["go", "mod", "init", "app"], env=go_env),),
+                    )
+                offline_env = {
+                    **go_env,
+                    "GOPROXY": "file:///host-cache/go,direct",
+                    "GONOSUMDB": "*",
+                }
                 for d in deps:
                     target = f"{d.package}@{d.version}" if d.version else d.package
-                    res = await runtime.exec_command(["go", "get", target], env=go_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="go",
-                            target=target,
-                            error=res.stderr.strip()[:200],
-                        )
-                        offline_env = {
-                            **go_env,
-                            "GOPROXY": "file:///host-cache/go,direct",
-                            "GONOSUMDB": "*",
-                        }
-                        await runtime.exec_command(["go", "get", target], env=offline_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="go",
+                        step="package installation",
+                        target=target,
+                        attempts=(
+                            _SetupAttempt(["go", "get", target], env=go_env),
+                            _SetupAttempt(["go", "get", target], env=offline_env),
+                        ),
+                    )
 
             elif eco_name == "rust":
                 cargo_env = {
                     "CARGO_HOME": "/tmp/cargo",  # noqa: S108
                     "CARGO_TARGET_DIR": "/workspace/target",
                 }
+                if workspace_root is not None and not (workspace_root / "Cargo.toml").is_file():
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="rust",
+                        step="manifest initialization",
+                        target="Cargo.toml",
+                        attempts=(
+                            _SetupAttempt(["cargo", "init", "--name", "app"], env=cargo_env),
+                        ),
+                    )
                 for d in deps:
                     cmd = ["cargo", "add", d.package]
                     if d.version:
                         cmd.extend(["--version", d.version])
-                    res = await runtime.exec_command(cmd, env=cargo_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="rust",
-                            package=d.package,
-                            error=res.stderr.strip()[:200],
-                        )
-                        offline_cmd = [*cmd, "--offline"]
-                        await runtime.exec_command(offline_cmd, env=cargo_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="rust",
+                        step="package installation",
+                        target=d.package,
+                        attempts=(
+                            _SetupAttempt(cmd, env=cargo_env),
+                            _SetupAttempt([*cmd, "--offline"], env=cargo_env),
+                        ),
+                    )
 
             elif eco_name == "zig":
                 zig_env = {
                     "ZIG_GLOBAL_CACHE_DIR": "/tmp/zig-cache",  # noqa: S108
                     "ZIG_LOCAL_CACHE_DIR": "/workspace/.zig-cache",
                 }
+                fallback_env = {
+                    **zig_env,
+                    "ZIG_GLOBAL_CACHE_DIR": "/host-cache/zig",
+                }
                 for d in deps:
                     target = f"{d.package}@{d.version}" if d.version else d.package
                     cmd = ["zig", "fetch", "--save", target]
-                    res = await runtime.exec_command(cmd, env=zig_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="zig",
-                            target=target,
-                            error=res.stderr.strip()[:200],
-                        )
-                        fallback_env = {
-                            **zig_env,
-                            "ZIG_GLOBAL_CACHE_DIR": "/host-cache/zig",
-                        }
-                        await runtime.exec_command(cmd, env=fallback_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="zig",
+                        step="package installation",
+                        target=target,
+                        attempts=(
+                            _SetupAttempt(cmd, env=zig_env),
+                            _SetupAttempt(cmd, env=fallback_env),
+                        ),
+                    )
 
     async def _run(
         self, request: str, *, base_ref: str, previous: RunResult | None = None
@@ -547,6 +824,9 @@ class Orchestrator:
         cleanup_errors: list[str] = []
         latest_tests: TestResults | None = None
         latest_review: ReviewVerdict | None = None
+        approved_diff: str | None = None
+        approved_workspace_hash: str = ""
+        approved_base_commit: str = ""
 
         async def save[T: BaseArtifact](name: str, artifact: T, model: type[T]) -> T:
             # Revalidate even model_construct()/model_copy() outputs at every handoff.
@@ -729,6 +1009,12 @@ class Orchestrator:
                     )
                 # Air-gap execution: lock container to --network none for subsequent Coder edits and Tester loops
                 await runtime.isolate_network()
+                manifest_reqs = await asyncio.to_thread(
+                    self._read_python_manifest_requirements, root
+                )
+                resolved_env = await _build_resolved_environment(
+                    runtime, root, spec, manifest_reqs, host_cache_mounts
+                )
                 for attempt in range(start_attempt, start_attempt + 2):
                     stage = "coder"
                     changes: CodeChanges | None = None
@@ -768,66 +1054,138 @@ class Orchestrator:
                         and attempt == start_attempt
                         and resume_stage == "reviewer"
                     ):
-                        tests = await saved("test_results", TestResults)
+                        saved_tests = await saved("test_results", TestResults)
+                        if saved_tests is not None:
+                            current_candidate_hash = await asyncio.to_thread(
+                                hash_workspace_state, root
+                            )
+                            if _is_test_evidence_compatible(
+                                saved_tests,
+                                base_commit=base_commit,
+                                candidate_hash=current_candidate_hash,
+                                environment=resolved_env,
+                                require_verified_env=True,
+                            ):
+                                tests = saved_tests
                     if tests is None:
+                        raw_tests = await invoke(
+                            agents.tester.run(
+                                TesterInput(
+                                    task_id=task_id,
+                                    attempt=attempt,
+                                    spec=spec,
+                                    changes=changes,
+                                    baseline_context=request,
+                                    base_commit=base_commit,
+                                    environment=resolved_env,
+                                )
+                            )
+                        )
+                        if raw_tests.provenance is None:
+                            post_tester_hash = await asyncio.to_thread(hash_workspace_state, root)
+                            raw_tests = raw_tests.model_copy(
+                                update={
+                                    "provenance": TestProvenance(
+                                        base_commit=base_commit,
+                                        candidate_hash=post_tester_hash,
+                                        environment=resolved_env,
+                                    )
+                                }
+                            )
                         tests = await save(
                             "test_results",
-                            await invoke(
-                                agents.tester.run(
-                                    TesterInput(
-                                        task_id=task_id,
-                                        attempt=attempt,
-                                        spec=spec,
-                                        changes=changes,
-                                        baseline_context=request,
-                                    )
-                                )
-                            ),
+                            raw_tests,
                             TestResults,
                         )
                     latest_tests = tests
                     if tests.execution_error:
                         status, reason = "FAILED", tests.execution_error
                         break
-                    # Tester can author tests: Reviewer must see the current cumulative patch.
+                    # Tester can author tests: Reviewer must see the current cumulative patch
+                    # and the full set of paths present in that candidate.
                     current_diff = await call(manager.get_diff(task_id))
-                    reviewed_changes = changes.model_copy(update={"diff": current_diff.diff})
+                    reviewed_workspace_hash = await asyncio.to_thread(hash_workspace_state, root)
+                    test_evidence_matches_candidate = _is_test_evidence_compatible(
+                        tests,
+                        base_commit=base_commit,
+                        candidate_hash=reviewed_workspace_hash,
+                        environment=resolved_env,
+                    )
+                    reviewed_files = collect_candidate_paths(
+                        current_diff.diff, current_diff.files_changed
+                    )
+                    reviewed_changes = changes.model_copy(
+                        update={
+                            "diff": current_diff.diff,
+                            "modified_files": reviewed_files,
+                        }
+                    )
                     reviewed_changes = await save("review_changes", reviewed_changes, CodeChanges)
                     stage = "reviewer"
-                    review = await save(
-                        "review",
-                        await invoke(
-                            agents.reviewer.run(
-                                ReviewerInput(
-                                    task_id=task_id,
-                                    attempt=attempt,
-                                    spec=spec,
-                                    changes=reviewed_changes,
-                                    test_results=tests,
-                                    baseline_context=request,
-                                )
+                    raw_review = await invoke(
+                        agents.reviewer.run(
+                            ReviewerInput(
+                                task_id=task_id,
+                                attempt=attempt,
+                                spec=spec,
+                                changes=reviewed_changes,
+                                test_results=tests,
+                                baseline_context=request,
                             )
-                        ),
-                        ReviewVerdict,
+                        )
                     )
+                    if raw_review.provenance is None:
+                        raw_review = raw_review.model_copy(
+                            update={
+                                "provenance": ReviewProvenance(
+                                    base_commit=base_commit,
+                                    candidate_hash=reviewed_workspace_hash,
+                                    diff_sha256=hashlib.sha256(
+                                        reviewed_changes.diff.encode("utf-8")
+                                    ).hexdigest(),
+                                    test_results_sha256=compute_artifact_sha256(tests),
+                                )
+                            }
+                        )
+                    review = await save("review", raw_review, ReviewVerdict)
                     latest_review = review
                     clean_tests = (
                         tests.passed
                         and not tests.execution_error
                         and tests.exit_code == 0
                         and tests.tests_failed == 0
+                        and test_evidence_matches_candidate
                     )
                     if not clean_tests and review.verdict == "APPROVED":
+                        blocking_msg = (
+                            "Test evidence is stale or incompatible with the reviewed candidate"
+                            if not test_evidence_matches_candidate
+                            else "Changes cannot be approved while tests fail"
+                        )
                         review = review.model_copy(
                             update={
                                 "verdict": "CHANGES_REQUESTED",
-                                "blocking_issues": review.blocking_issues
-                                or ["Changes cannot be approved while tests fail"],
+                                "blocking_issues": review.blocking_issues or [blocking_msg],
                             }
                         )
                         review = await save("review", review, ReviewVerdict)
                         latest_review = review
                     if clean_tests and review.verdict == "APPROVED" and not review.blocking_issues:
+                        post_review_diff = await call(manager.get_diff(task_id))
+                        post_review_hash = await asyncio.to_thread(hash_workspace_state, root)
+                        if (
+                            post_review_diff.diff != reviewed_changes.diff
+                            or post_review_hash != reviewed_workspace_hash
+                        ):
+                            status, reason = (
+                                "FAILED",
+                                "Candidate changed after review; exported patch would not match "
+                                "reviewed candidate.",
+                            )
+                            break
+                        approved_diff = reviewed_changes.diff
+                        approved_workspace_hash = reviewed_workspace_hash
+                        approved_base_commit = base_commit
                         status, reason = "SUCCEEDED", "Tests passed and Reviewer approved"
                         break
                     if review.verdict == "REJECTED":
@@ -856,7 +1214,7 @@ class Orchestrator:
         finally:
             # Stop even after partial startup; preserve changes if snapshot or teardown fails.
             async def _teardown() -> None:
-                nonlocal root, patch_path, cleanup_errors
+                nonlocal root, patch_path, cleanup_errors, status, reason
                 if runtime is not None:
                     try:
                         await call(runtime.stop())
@@ -875,6 +1233,19 @@ class Orchestrator:
                     )
                 if root is not None and manager is not None and workspace_restored:
                     try:
+                        final_diff = await call(manager.get_diff(task_id))
+                        final_hash = await asyncio.to_thread(hash_workspace_state, root)
+                        if status == "SUCCEEDED" and (
+                            approved_diff is None
+                            or final_diff.diff != approved_diff
+                            or final_hash != approved_workspace_hash
+                            or base_commit != approved_base_commit
+                        ):
+                            status = "FAILED"
+                            reason = (
+                                "Candidate changed after review; exported patch would not match "
+                                "reviewed candidate."
+                            )
                         target = report_dir / "final.patch"
                         await call(
                             manager.export_patch(
