@@ -21,11 +21,7 @@ class BudgetExceededError(RuntimeError):
 class BudgetGuard(Protocol):
     """Protocol enforcing resource and token ceilings during agent execution."""
 
-    def check_dispatch(self, task_id: str, est_tokens: int = 0) -> None:
-        """Verify task has remaining budget before dispatching a new LLM request."""
-        self.check(task_id, est_tokens=est_tokens, for_dispatch=True)
-
-    def check(self, task_id: str, est_tokens: int = 0, *, for_dispatch: bool = False) -> None:
+    def check(self, task_id: str, est_tokens: int = 0) -> None:
         """Verify task has remaining budget; raises BudgetExceededError if exhausted."""
         ...
 
@@ -61,11 +57,7 @@ class BudgetPersister(BudgetRecorder, Protocol):
 class NoOpBudgetGuard:
     """Default pass-through budget guard for testing and unconstrained runs."""
 
-    def check_dispatch(self, task_id: str, est_tokens: int = 0) -> None:
-        """Verify task has remaining budget before dispatching a new LLM request."""
-        self.check(task_id, est_tokens=est_tokens, for_dispatch=True)
-
-    def check(self, task_id: str, est_tokens: int = 0, *, for_dispatch: bool = False) -> None:
+    def check(self, task_id: str, est_tokens: int = 0) -> None:
         pass
 
 
