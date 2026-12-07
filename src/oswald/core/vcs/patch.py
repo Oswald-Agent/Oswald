@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from oswald.core.vcs.exceptions import WorktreeError
+from oswald.core.vcs.folder import private_git_env
 from oswald.core.vcs.worktree import run_git
 
 type ChangeKind = Literal[
@@ -314,20 +315,29 @@ async def apply_selected(
     decisions: tuple[bool, ...],
     *,
     protected: str | None,
+    baseline: Path | None = None,
 ) -> None:
     # Git environment overrides can redirect a command to a different repository or index.
-    env = _git_environment()
+    env = _git_environment() if baseline is None else private_git_env()
+    git_args = (
+        [] if baseline is None else [f"--git-dir={baseline / '.git'}", f"--work-tree={repository}"]
+    )
     try:
         if (await asyncio.to_thread(repository.resolve, strict=True)) != repository:
             raise PatchError("The saved repository path has moved or become a symbolic link.")
-        _, root, _ = await run_git(repository, ["rev-parse", "--show-toplevel"], env=env)
+        _, root, _ = await run_git(repository, [*git_args, "rev-parse", "--show-toplevel"], env=env)
         if Path(root.removesuffix("\n")) != repository:
             raise PatchError("The saved path is no longer the Git working-tree root.")
-        _, object_type, _ = await run_git(repository, ["cat-file", "-t", base_commit], env=env)
+        _, object_type, _ = await run_git(
+            repository, [*git_args, "cat-file", "-t", base_commit], env=env
+        )
         if object_type.strip() != "commit":
             raise PatchError("The saved base commit is unavailable in the target repository.")
         code, ignore_case, _ = await run_git(
-            repository, ["config", "--type=bool", "--get", "core.ignoreCase"], env=env, check=False
+            repository,
+            [*git_args, "config", "--type=bool", "--get", "core.ignoreCase"],
+            env=env,
+            check=False,
         )
         if code not in {0, 1}:
             raise PatchError("Cannot read core.ignoreCase from the target Git configuration.")
@@ -343,7 +353,7 @@ async def apply_selected(
         protected=protected,
         ignore_case=os.name == "nt" or ignore_case.strip() == "true",
     )
-    args = ["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn"]
+    args = [*git_args, "-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn"]
     try:
         await run_git(repository, [*args, "--check", "--", "-"], input_bytes=selected, env=env)
     except WorktreeError as exc:
