@@ -39,6 +39,49 @@ _IGNORED_DIFF_PREFIXES = (
 )
 
 
+async def run_git(
+    cwd: Path, args: list[str], *, timeout_seconds: float = 30, check: bool = True
+) -> tuple[int, str, str]:
+    cmd = ["git", *args]
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise WorktreeError(f"Failed to execute git process: {exc}") from exc
+
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=timeout_seconds,
+        )
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise WorktreeError(
+            f"Git command timed out after {timeout_seconds}s: {' '.join(cmd)}"
+        ) from exc
+
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    exit_code = proc.returncode if proc.returncode is not None else 1
+
+    if check and exit_code != 0:
+        raise WorktreeError(
+            f"Git command failed ({exit_code}): {' '.join(cmd)}\nStderr: {stderr.strip()}",
+            details=stderr.strip(),
+        )
+
+    return exit_code, stdout, stderr
+
+
 def _handle_rmtree_exc(func: Callable[[str], object], path: str, exc: BaseException) -> None:
     """Clear read-only attribute on Windows PermissionError and retry removal."""
     if isinstance(exc, PermissionError):
@@ -115,42 +158,9 @@ class WorktreeManager:
         cwd: Path | None = None,
         check: bool = True,
     ) -> tuple[int, str, str]:
-        """Execute a git command asynchronously with timeout and error capturing."""
-        working_dir = cwd or self.repo_path
-        cmd = ["git", *args]
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(working_dir),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=self._timeout,
-            )
-        except TimeoutError as exc:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            raise WorktreeError(
-                f"Git command timed out after {self._timeout}s: {' '.join(cmd)}"
-            ) from exc
-        except OSError as exc:
-            raise WorktreeError(f"Failed to execute git process: {exc}") from exc
-
-        stdout = stdout_bytes.decode("utf-8", errors="replace")
-        stderr = stderr_bytes.decode("utf-8", errors="replace")
-        exit_code = proc.returncode if proc.returncode is not None else 1
-
-        if check and exit_code != 0:
-            raise WorktreeError(
-                f"Git command failed ({exit_code}): {' '.join(cmd)}\nStderr: {stderr.strip()}",
-                details=stderr.strip(),
-            )
-
-        return exit_code, stdout, stderr
+        return await run_git(
+            cwd or self.repo_path, args, timeout_seconds=self._timeout, check=check
+        )
 
     async def create_worktree(
         self,

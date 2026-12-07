@@ -31,6 +31,7 @@ from oswald.core.llm.types import (
     TokenUsage,
     ToolCall,
 )
+from oswald.core.orchestrator import RunResult
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import ExecResult, SandboxConfig
 from oswald.core.tools.coder import CODER_TOOL_DEFINITIONS, SHARED_READ_TOOL_DEFINITIONS
@@ -434,11 +435,14 @@ async def test_cli_wires_budget_guard_tuned_max_turns_and_reviewer_workspace(
         request="Test",
         base_ref="HEAD",
     )
-    with patch("oswald.cli.__main__.Orchestrator") as pipeline:
+    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.run = AsyncMock(
-            return_value=AsyncMock(
+            return_value=RunResult(
+                task_id="fixture",
                 status="SUCCEEDED",
-                model_dump_json=lambda indent=2: '{"status":"SUCCEEDED"}',
+                stage="reviewer",
+                reason="ok",
+                attempts=1,
             )
         )
         await cli_run(args)

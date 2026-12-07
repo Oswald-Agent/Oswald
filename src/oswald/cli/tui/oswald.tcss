@@ -1,0 +1,106 @@
+Screen {
+    background: $surface;
+}
+
+#heading {
+    padding: 0 1;
+    text-style: bold;
+    color: $accent;
+}
+
+#log {
+    height: 1fr;
+    min-height: 1;
+    padding: 0 1;
+    scrollbar-size: 1 1;
+}
+
+#input-area, #composer, #questions {
+    height: auto;
+}
+
+#suggestions {
+    max-height: 5;
+    padding: 0 1;
+    border: none;
+}
+
+#task-input, #answer, #run-search {
+    border: none;
+    padding: 0 1;
+}
+
+#hints, #status {
+    width: 100%;
+    height: auto;
+    padding: 0 1;
+}
+
+#hints {
+    color: $text-muted;
+}
+
+#status {
+    dock: bottom;
+    background: $boost;
+}
+
+#questions {
+    padding: 0 1;
+}
+
+#question-heading {
+    color: $warning;
+    text-style: bold;
+    height: auto;
+}
+
+#question-scroll {
+    height: auto;
+    max-height: 5;
+    scrollbar-size: 1 1;
+}
+
+#answer {
+    height: 3;
+}
+
+#question-actions {
+    grid-size: 2;
+    grid-rows: 1;
+    grid-gutter: 0 1;
+    height: 2;
+}
+
+#question-actions Button {
+    width: 1fr;
+    height: 1;
+    min-width: 0;
+    border: none;
+}
+
+RunPicker {
+    align: center middle;
+    background: $background 60%;
+}
+
+#run-picker {
+    width: 92%;
+    max-width: 86;
+    height: 85%;
+    border: solid $accent;
+    background: $surface;
+    padding: 0 1;
+}
+
+#run-options {
+    height: 1fr;
+    border: none;
+    padding: 0;
+}
+
+#run-detail {
+    width: 100%;
+    height: auto;
+    color: $text-muted;
+}

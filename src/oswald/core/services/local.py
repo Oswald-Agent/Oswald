@@ -1,0 +1,354 @@
+"""Local interactive adapter for the existing pipeline and its saved reports."""
+
+import asyncio
+import json
+import re
+import threading
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID
+
+from structlog.typing import EventDict
+
+from oswald.core.artifacts.models import PlanSpec
+from oswald.core.artifacts.storage import FileSystemArtifactStore
+from oswald.core.orchestrator.pipeline import (
+    Orchestrator,
+    RunInUseError,
+    RunResult,
+    SavedRunChangedError,
+)
+from oswald.core.services.interactive import (
+    Answer,
+    Clarification,
+    ExecutionError,
+    Outcome,
+    ProgressSink,
+    Project,
+    RunState,
+    SavedRun,
+    Workspace,
+)
+from oswald.core.services.progress import publish_progress
+from oswald.core.services.runtime import RuntimeOptions, build_orchestrator
+from oswald.core.vcs.exceptions import WorktreeError
+from oswald.core.vcs.snapshot import Snapshot, resolve_snapshot, snapshot_paths
+from oswald.observability.logging import configure_logging
+
+_STATES: dict[str, RunState] = {
+    "SUCCEEDED": "Succeeded",
+    "FAILED": "Failed",
+    "STOPPED": "Stopped",
+    "CANCELLED": "Cancelled",
+}
+
+
+def _run_id(value: str) -> bool:
+    try:
+        return UUID(value).hex == value
+    except ValueError:
+        return False
+
+
+class LocalExecution:
+    def __init__(self, options: RuntimeOptions, *, verbose: bool = False) -> None:
+        self.options = replace(options, output=options.output.resolve())
+        self.verbose = verbose
+        self.store = FileSystemArtifactStore(self.options.output)
+        self._snapshot: Snapshot | None = None
+        self._workspace: Workspace | None = None
+        self._running = False
+
+    async def _project_snapshot(self) -> Snapshot:
+        if self._snapshot is None:
+            try:
+                self._snapshot = await resolve_snapshot(self.options.repo, self.options.base_ref)
+            except WorktreeError as exc:
+                raise ExecutionError(
+                    "Open Oswald in a Git repository with a committed base, or pass --repo and --base-ref."
+                ) from exc
+        return self._snapshot
+
+    async def workspace(self) -> Workspace:
+        if self._workspace is None:
+            snapshot = await self._project_snapshot()
+            try:
+                paths = await snapshot_paths(snapshot, self.options.output)
+            except WorktreeError as exc:
+                raise ExecutionError("Unable to list the selected committed snapshot.") from exc
+            self._workspace = Workspace(Project(snapshot.root.name, snapshot.reference), paths)
+        return self._workspace
+
+    def _report_dir(self, run_id: str) -> Path:
+        if not _run_id(run_id):
+            raise ExecutionError("Invalid saved run identifier.")
+        directory = self.options.output / run_id
+        if directory.is_symlink() or not directory.is_dir():
+            raise ExecutionError("Saved run directory is missing or invalid.")
+        if any(
+            (directory / name).is_symlink()
+            for name in ("run.json", "request.json", "final.patch", "spec")
+        ):
+            raise ExecutionError(
+                "Saved run contains linked artifacts. Inspect the report directory."
+            )
+        return directory
+
+    async def _questions(self, result: RunResult) -> Clarification | None:
+        if result.status != "STOPPED" or result.stage != "planner":
+            return None
+        ref = next((ref for ref in reversed(result.artifacts) if ref.name == "spec"), None)
+        if (
+            ref is None
+            or ref.task_id != result.task_id
+            or not re.fullmatch(r"[0-9a-f]{64}", ref.sha256)
+        ):
+            raise ExecutionError(
+                "Saved Planner specification is missing or invalid. Inspect the run report."
+            )
+        try:
+            spec = await self.store.load(ref, PlanSpec)
+        except (OSError, ValueError) as exc:
+            raise ExecutionError(
+                "Cannot read the saved Planner specification. Restore its artifact before resuming."
+            ) from exc
+        if spec.task_id != result.task_id:
+            raise ExecutionError("Saved Planner specification belongs to another run.")
+        questions = tuple(spec.open_questions)
+        if spec.has_open_questions or questions:
+            if not questions or any(not question.strip() for question in questions):
+                raise ExecutionError(
+                    "The saved Planner specification has empty questions. Inspect the saved spec."
+                )
+            return Clarification(result.task_id, questions)
+        return None
+
+    async def _summary(self, directory: Path, project: Path | None) -> SavedRun:
+        run_id = directory.name
+        title, repository, stage = "Untitled run", "", "—"
+        current = False
+        state: RunState = "Recovery required"
+        unavailable = ""
+        activity = datetime.fromtimestamp((await asyncio.to_thread(directory.stat)).st_mtime, UTC)
+        try:
+            report = await asyncio.to_thread(self._report_dir, run_id)
+            manifest = report / "run.json"
+            activity = datetime.fromtimestamp(
+                (await asyncio.to_thread(manifest.stat)).st_mtime, UTC
+            )
+            result = await Orchestrator.read_run(report)
+            stage = result.stage
+            repository = Path(result.repo_path).name
+            current = bool(result.repo_path and project and Path(result.repo_path) == project)
+            state = _STATES[result.status]
+            if result.status != "SUCCEEDED" or (report / "request.json").is_file():
+                request = await Orchestrator.read_request(report, result)
+                title = " ".join(request.request.splitlines()[0].split())[:120] or title
+            if result.status == "SUCCEEDED":
+                unavailable = "This run already completed."
+            else:
+                self._validate_continuation(report, result)
+                if await self._questions(result):
+                    state = "Awaiting clarification"
+        except ExecutionError as exc:
+            state, unavailable = "Recovery required", str(exc)
+        except (OSError, ValueError):
+            state = "Recovery required"
+            unavailable = (
+                "Saved run or request is missing or malformed. Inspect its report directory."
+            )
+        return SavedRun(run_id, title, activity, state, stage, repository, current, unavailable)
+
+    async def runs(self) -> tuple[SavedRun, ...]:
+        try:
+            project = (await self._project_snapshot()).root
+        except ExecutionError:
+            project = None
+        try:
+            directories = await asyncio.to_thread(
+                lambda: (
+                    tuple(
+                        path
+                        for path in self.options.output.iterdir()
+                        if _run_id(path.name) and path.is_dir() and not path.is_symlink()
+                    )
+                    if self.options.output.is_dir()
+                    else ()
+                )
+            )
+        except OSError as exc:
+            raise ExecutionError(
+                "Cannot list the run directory. Check --output and its permissions."
+            ) from exc
+        summaries = []
+        for directory in directories:
+            try:
+                summaries.append(await self._summary(directory, project))
+            except FileNotFoundError:
+                # A run can be removed between listing and reading.
+                continue
+        return tuple(sorted(summaries, key=lambda run: (run.activity, run.id), reverse=True))
+
+    @staticmethod
+    def _validate_continuation(report: Path, result: RunResult) -> None:
+        if result.cleanup_errors:
+            raise ExecutionError(
+                "Recover the retained workspace and resolve cleanup errors before resuming."
+            )
+        if (
+            not result.repo_path
+            or not result.base_commit
+            or not Path(result.repo_path).is_absolute()
+        ):
+            raise ExecutionError(
+                "Saved repository or base commit is missing. Confirm them before continuing from the CLI."
+            )
+        if result.patch_path and not (report / "final.patch").is_file():
+            raise ExecutionError("The saved patch is missing. Restore final.patch before resuming.")
+
+    async def submit(self, request: str, progress: ProgressSink) -> Outcome:
+        snapshot = await self._project_snapshot()
+        options = replace(self.options, repo=snapshot.root)
+        progress(Project(snapshot.root.name, snapshot.reference))
+        return await self._execute(
+            options, progress, lambda pipeline: pipeline.run(request, base_ref=snapshot.commit)
+        )
+
+    async def resume(
+        self, run_id: str, progress: ProgressSink, *, answers: tuple[Answer, ...] = ()
+    ) -> Outcome:
+        report = await asyncio.to_thread(self._report_dir, run_id)
+        try:
+            previous = await Orchestrator.read_run(report)
+            if previous.status == "SUCCEEDED":
+                return await self._outcome(previous)
+            await Orchestrator.read_request(report, previous)
+        except (OSError, ValueError) as exc:
+            raise ExecutionError(
+                "Cannot read this run or its saved request. Inspect the run report."
+            ) from exc
+        self._validate_continuation(report, previous)
+        repo = Path(previous.repo_path)
+        try:
+            snapshot = await resolve_snapshot(repo, previous.base_commit)
+        except WorktreeError as exc:
+            raise ExecutionError(
+                "The saved repository or commit is unavailable. Restore it before resuming."
+            ) from exc
+        if snapshot.root != repo or snapshot.commit != previous.base_commit:
+            raise ExecutionError(
+                "The saved repository or commit no longer matches. Restore it before resuming."
+            )
+        progress(Project(repo.name, snapshot.commit[:12]))
+        questions = await self._questions(previous)
+        if questions is not None:
+            if not any(answer.text and answer.text.strip() for answer in answers):
+                return await self._outcome(previous, questions=questions)
+            if tuple(answer.question for answer in answers) != questions.questions:
+                raise ExecutionError(
+                    "The saved questions have changed. Reopen the run before answering."
+                )
+        elif answers:
+            raise ExecutionError("This run has no pending questions. Reopen it before continuing.")
+        answers = tuple(
+            Answer(answer.question, (answer.text or "").strip() or None) for answer in answers
+        )
+        clarification = (
+            json.dumps(
+                [
+                    {
+                        "question": answer.question,
+                        "answer": answer.text or None,
+                        "status": "answered" if answer.text else "unanswered",
+                    }
+                    for answer in answers
+                ],
+                ensure_ascii=False,
+                indent=2,
+            )
+            if answers
+            else None
+        )
+        options = replace(
+            self.options,
+            repo=repo,
+            image=None,  # The pipeline restores the saved execution image.
+            network_disabled=previous.network_disabled,
+        )
+        return await self._execute(
+            options,
+            progress,
+            lambda pipeline: pipeline.continue_task(
+                run_id, clarification=clarification, expected_report=previous
+            ),
+        )
+
+    async def _execute(
+        self,
+        options: RuntimeOptions,
+        progress: ProgressSink,
+        execute: Callable[[Orchestrator], Awaitable[RunResult]],
+    ) -> Outcome:
+        if self._running:
+            raise ExecutionError("An execution is already in progress.")
+        self._running = True
+        completed_id: str | None = None
+        loop = asyncio.get_running_loop()
+        owner = threading.get_ident()
+
+        def receive(event: EventDict) -> None:
+            nonlocal completed_id
+            if threading.get_ident() != owner:
+                loop.call_soon_threadsafe(receive, dict(event))
+                return
+            task_id = event.get("task_id")
+            if (
+                event.get("event") == "run.completed"
+                and isinstance(task_id, str)
+                and _run_id(task_id)
+            ):
+                completed_id = task_id
+            publish_progress(event, progress)
+
+        try:
+            pipeline = await asyncio.to_thread(build_orchestrator, options)
+            with configure_logging(options.output, verbose=self.verbose, on_event=receive):
+                result = await execute(pipeline)
+        except asyncio.CancelledError:
+            if completed_id is None:
+                raise
+            try:
+                result = await Orchestrator.read_run(options.output / completed_id)
+            except (OSError, ValueError) as exc:
+                raise ExecutionError("Cancelled. The final report could not be read.") from exc
+        except (RunInUseError, SavedRunChangedError) as exc:
+            raise ExecutionError(str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise ExecutionError(
+                f"Execution could not start ({type(exc).__name__}). Check the runtime settings and saved logs."
+            ) from exc
+        finally:
+            self._running = False
+        return await self._outcome(result)
+
+    async def _outcome(
+        self, result: RunResult, *, questions: Clarification | None = None
+    ) -> Outcome:
+        report = self.options.output / result.task_id / "run.json"
+        state = _STATES[result.status]
+        detail = ""
+        if result.cleanup_errors:
+            state = "Recovery required"
+            detail = "Inspect cleanup errors in the saved run report."
+        else:
+            try:
+                questions = questions or await self._questions(result)
+            except ExecutionError as exc:
+                state, detail = "Recovery required", str(exc)
+            if questions:
+                state = "Awaiting clarification"
+        if state == "Failed":
+            detail = f"Execution failed during {result.stage}. See the saved report for details."
+        return Outcome(state, str(report), result.patch_path, questions, detail)

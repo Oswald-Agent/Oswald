@@ -10,16 +10,22 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.16.0",
+    "filelock>=3.0",
     "litellm>=1.112.0",
     "opentelemetry-api>=1.45.3",
     "opentelemetry-sdk>=1.45.1",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
+    "rich>=15.0.0",
     "structlog>=26.1.0",
     "taskiq>=0.11.0",
     "taskiq-redis>=1.0.0",
+    "textual>=8.0",
     "tree-sitter-language-pack>=1.28.0",
 ]
+
+[project.scripts]
+oswald = "oswald.cli.__main__:main"
 
 [dependency-groups]
 dev = [
@@ -78,6 +84,19 @@ modules = [
     "oswald.core.vcs",
     "oswald.core.sandbox",
 ]
+
+[[tool.importlinter.contracts]]
+name = "Interactive presentation depends only on the application contract"
+type = "forbidden"
+source_modules = ["oswald.cli.tui"]
+forbidden_modules = ["oswald.core", "oswald.observability", "oswald.config"]
+ignore_imports = ["oswald.cli.tui.* -> oswald.core.services.interactive"]
+
+[[tool.importlinter.contracts]]
+name = "Core and observability are independent of Textual"
+type = "forbidden"
+source_modules = ["oswald.core", "oswald.observability"]
+forbidden_modules = ["textual", "oswald.cli.tui"]
 
 [tool.ruff]
 line-length = 100

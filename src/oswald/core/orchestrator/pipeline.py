@@ -10,6 +10,8 @@ from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 import structlog
+from filelock import FileLock
+from filelock import Timeout as LockTimeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from oswald.core.agents.coder import CoderInput
@@ -80,6 +82,7 @@ class RunResult(BaseArtifact):
     metrics: RunStats = Field(default_factory=RunStats)
     repo_path: str = ""
     image: str = ""
+    network_disabled: bool = True
     resume_stage: str = ""
     findings: list[Finding] = Field(default_factory=list)
 
@@ -202,6 +205,14 @@ def _format_python_requirement(package: str, version: str | None) -> str:
     return f"{package}=={ver}"
 
 
+class RunInUseError(ValueError):
+    """Another local invocation holds the continuation lock."""
+
+
+class SavedRunChangedError(ValueError):
+    """A saved report was replaced after a client inspected it."""
+
+
 class Orchestrator:
     """Run one task with at most one correction, persisting before deleting resources.
 
@@ -236,31 +247,69 @@ class Orchestrator:
         RunProgress("", interval=progress_interval)
         self.progress_interval = progress_interval
 
+    @staticmethod
+    async def read_run(report_dir: Path) -> RunResult:
+        previous = RunResult.model_validate_json(
+            await asyncio.to_thread((report_dir / "run.json").read_text, encoding="utf-8")
+        )
+        if previous.task_id != report_dir.name:
+            raise ValueError("Saved run belongs to another task")
+        return previous
+
+    @staticmethod
+    async def read_request(report_dir: Path, previous: RunResult) -> PlannerInput:
+        data = PlannerInput.model_validate_json(
+            await asyncio.to_thread((report_dir / "request.json").read_text, encoding="utf-8")
+        )
+        if data.task_id != previous.task_id or data.base_commit != previous.base_commit:
+            raise ValueError("Saved request does not match the run")
+        return data
+
     async def continue_task(
         self,
         task_id: str,
         *,
         image: str | None = None,
         clarification: str | None = None,
+        expected_report: RunResult | None = None,
     ) -> RunResult:
         """Restore a finished invocation and retry its unfinished stage, without replanning."""
         if UUID(task_id).hex != task_id:
             raise ValueError("Expected the task ID printed by the orchestrator")
         report_dir = self.output_dir / task_id
-        previous = RunResult.model_validate_json(
-            await asyncio.to_thread((report_dir / "run.json").read_text, encoding="utf-8")
-        )
-        if previous.task_id != task_id:
-            raise ValueError("Saved run belongs to another task")
+        if not report_dir.is_dir():
+            raise FileNotFoundError(f"Saved run directory missing: {report_dir}")
+        lock = FileLock(report_dir / ".continue.lock")
+        try:
+            lock.acquire(timeout=0)
+        except LockTimeout as exc:
+            raise RunInUseError("This saved run is already being continued") from exc
+        try:
+            return await self._continue(
+                report_dir,
+                image=image,
+                clarification=clarification,
+                expected_report=expected_report,
+            )
+        finally:
+            lock.release()
+
+    async def _continue(
+        self,
+        report_dir: Path,
+        *,
+        image: str | None,
+        clarification: str | None,
+        expected_report: RunResult | None,
+    ) -> RunResult:
+        previous = await self.read_run(report_dir)
+        if expected_report is not None and previous != expected_report:
+            raise SavedRunChangedError("The saved run has changed. Reopen it before continuing.")
         if previous.status == "SUCCEEDED":
             return previous
         if previous.cleanup_errors:
             raise ValueError("Recover the retained workspace/cleanup errors before continuing")
-        data = PlannerInput.model_validate_json(
-            await asyncio.to_thread((report_dir / "request.json").read_text, encoding="utf-8")
-        )
-        if data.task_id != task_id or data.base_commit != previous.base_commit:
-            raise ValueError("Saved request does not match the run")
+        data = await self.read_request(report_dir, previous)
         # Keep the preceding outcome reviewable even after run.json is updated.
         await asyncio.to_thread(
             shutil.copyfile, report_dir / "run.json", report_dir / f"run-{uuid4().hex}.json"
@@ -906,6 +955,7 @@ class Orchestrator:
                 metrics=progress.snapshot(),
                 repo_path=str(repo_path),
                 image=image,
+                network_disabled=self.network_disabled,
                 resume_stage=resume_stage if stage in {"workspace", "sandbox"} else stage,
                 findings=findings,
             )

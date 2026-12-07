@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from oswald.cli.__main__ import SavedPlanPlanner
 from oswald.core.agents.coder import CoderInput
 from oswald.core.agents.reviewer import ReviewerInput
 from oswald.core.agents.tester import TesterInput
@@ -30,6 +29,7 @@ from oswald.core.orchestrator import Agents, Orchestrator, PlannerInput
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.services.runtime import SavedPlanPlanner
 from oswald.core.vcs.workspace import WorkspaceDiff
 
 

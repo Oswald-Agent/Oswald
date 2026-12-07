@@ -8,13 +8,14 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from oswald.cli.__main__ import SavedPlanPlanner, main, run
+from oswald.cli.__main__ import main, run
 from oswald.core.agents.coder import CoderAgent
 from oswald.core.agents.reviewer import ReviewerAgent
 from oswald.core.agents.tester import TesterAgent
 from oswald.core.orchestrator import PlannerAdapter, RunResult
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig
+from oswald.core.services.runtime import SavedPlanPlanner
 from oswald.core.vcs.workspace import FakeWorkspaceDiff
 
 
@@ -62,7 +63,7 @@ async def test_cli_forwards_explicit_image_to_orchestrator(tmp_path: Path) -> No
         reason="ok",
         attempts=1,
     )
-    with patch("oswald.cli.__main__.Orchestrator") as pipeline:
+    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.run = AsyncMock(return_value=result)
         code = await run(args)
     assert code == 0
@@ -87,7 +88,7 @@ async def test_cli_forwards_none_image_when_omitted(tmp_path: Path) -> None:
         reason="ok",
         attempts=1,
     )
-    with patch("oswald.cli.__main__.Orchestrator") as pipeline:
+    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.run = AsyncMock(return_value=result)
         code = await run(args)
     assert code == 0
@@ -119,7 +120,7 @@ async def test_cli_composes_real_agents_and_returns_exit_code(
         reason="result",
         attempts=1,
     )
-    with patch("oswald.cli.__main__.Orchestrator") as pipeline:
+    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.run = AsyncMock(return_value=result)
         code = await run(args)
     assert code == (0 if success else 1)
@@ -161,7 +162,7 @@ async def test_cli_continue_dispatches_task_id(tmp_path: Path, image: str | None
         task_id="abc",
     )
     result = RunResult(task_id="abc", status="SUCCEEDED", stage="reviewer", reason="ok", attempts=1)
-    with patch("oswald.cli.__main__.Orchestrator") as pipeline:
+    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.continue_task = AsyncMock(return_value=result)
         assert await run(args) == 0
         if image is None:
@@ -184,7 +185,7 @@ async def test_cli_continue_forwards_clarification(tmp_path: Path) -> None:
         clarification="Use port 8080",
     )
     result = RunResult(task_id="abc", status="SUCCEEDED", stage="reviewer", reason="ok", attempts=1)
-    with patch("oswald.cli.__main__.Orchestrator") as pipeline:
+    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.continue_task = AsyncMock(return_value=result)
         assert await run(args) == 0
         pipeline.return_value.continue_task.assert_awaited_once_with(
@@ -208,7 +209,21 @@ async def test_cli_forwards_allow_network_to_orchestrator(
         allow_network=allow_network,
     )
     result = RunResult(task_id="abc", status="SUCCEEDED", stage="reviewer", reason="ok", attempts=1)
-    with patch("oswald.cli.__main__.Orchestrator") as pipeline:
+    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
         pipeline.return_value.run = AsyncMock(return_value=result)
         assert await run(args) == 0
         assert pipeline.call_args.kwargs["network_disabled"] is expected_network_disabled
+
+
+def test_cli_does_not_open_tui_without_a_terminal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["oswald"])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    capture = capsys.readouterr()
+    assert capture.out == ""
+    assert "a task request is required outside an interactive terminal" in capture.err

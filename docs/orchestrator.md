@@ -56,6 +56,26 @@ uv run lint-imports
 uv run pytest
 ```
 
+## Interactive terminal
+
+Run `uv run oswald` or `uv run python -m oswald.cli` in a terminal with no task
+argument. Use `--repo`, `--base-ref`, and `--output` to select the target and report
+directory. The app pins the selected commit when it opens the workspace. Type
+`@` to insert a repository-relative path from that commit. Use the arrow keys to
+highlight a suggestion, Tab or Enter to select it, and Enter again to submit
+the task. The pipeline still uses the configured models and Docker runtime.
+
+`/resume` lists saved runs for the current project. Use the **All repositories**
+toggle to find other runs in the same report directory. A run awaiting Planner
+clarification opens its saved questions. Review answers before continuing, or
+choose **Answer later** to return to the composer. Unsubmitted drafts are kept in
+memory for the current terminal session. Exit and restart the app to select a
+new base snapshot.
+
+Use `/help` for keyboard shortcuts. Ctrl+C cancels the active run. Ctrl+Q waits
+for cancellation, artifact persistence, and cleanup before returning to the
+shell. The final log shows patch and report paths.
+
 ## Run a task through the CLI with real models
 
 The CLI is `uv run python -m oswald.cli`. The real Planner runs by default;
