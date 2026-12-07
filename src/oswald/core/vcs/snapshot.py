@@ -60,7 +60,7 @@ async def resolve_snapshot(repo: Path, reference: str | None = None) -> Snapshot
         repo, ["rev-parse", "--show-toplevel"], check=False, env={**os.environ, "LC_ALL": "C"}
     )
     if code:
-        if error.startswith("fatal: not a git repository (or any parent") and not (
+        if error.startswith("fatal: not a git repository (") and not (
             await asyncio.to_thread(_has_git_metadata, repo)
         ):
             if reference is not None:
