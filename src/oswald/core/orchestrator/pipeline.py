@@ -42,7 +42,7 @@ from oswald.core.sandbox.composite import ensure_composite_image
 from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
-from oswald.core.tools.tester import WorkspaceSnapshot
+from oswald.core.tools.tester import hash_workspace_state
 from oswald.core.vcs.workspace import WorkspaceDiff, WorktreeWorkspaceDiff
 from oswald.core.vcs.worktree import WorktreeManager
 
@@ -227,30 +227,119 @@ def _format_python_requirement(package: str, version: str | None) -> str:
     return f"{package}=={ver}"
 
 
-def _hash_workspace(root: Path) -> str:
-    """Return a deterministic SHA-256 digest of workspace files."""
-    snapshot = WorkspaceSnapshot.capture(root)
-    return hashlib.sha256(
-        json.dumps(sorted((p, entry.sha256) for p, entry in snapshot.files.items())).encode("utf-8")
-    ).hexdigest()
+async def _inspect_python_versions(
+    runtime: SandboxRuntime,
+    root: Path,
+) -> list[tuple[str, str]] | None:
+    """Return sorted (name, version) pairs from sandbox pip, or None if unavailable."""
+    candidates: list[list[str]] = []
+    if (root / ".venv").is_dir():
+        candidates.append(["/workspace/.venv/bin/python", "-m", "pip", "list", "--format=json"])
+    candidates.append(["python3", "-m", "pip", "list", "--format=json"])
+    for cmd in candidates:
+        try:
+            res = await runtime.exec_command(cmd, timeout_seconds=15.0)
+        except Exception as exc:
+            structlog.get_logger().debug("pipeline.pip_inspect_failed", cmd=cmd, error=str(exc))
+            continue
+        if res.exit_code == 0 and res.stdout.strip():
+            try:
+                raw = json.loads(res.stdout)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(raw, list):
+                return sorted(
+                    (str(item["name"]).lower(), str(item.get("version", "")))
+                    for item in raw
+                    if isinstance(item, dict) and "name" in item
+                )
+    return None
 
 
-def _compute_setup_hash(
+async def _inspect_node_versions(runtime: SandboxRuntime) -> list[tuple[str, str]] | None:
+    """Return sorted (name, version) pairs from sandbox npm, or None if unavailable."""
+    try:
+        res = await runtime.exec_command(["npm", "ls", "--depth=0", "--json"], timeout_seconds=15.0)
+    except Exception:
+        return None
+    if res.exit_code != 0 or not res.stdout.strip():
+        return None
+    try:
+        raw = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    deps = raw.get("dependencies") if isinstance(raw, dict) else None
+    if not isinstance(deps, dict):
+        return None
+    return sorted(
+        (str(name).lower(), str(meta.get("version", "")) if isinstance(meta, dict) else "")
+        for name, meta in deps.items()
+    )
+
+
+async def _resolve_setup_hash(
+    runtime: SandboxRuntime,
+    root: Path,
     spec: PlanSpec,
     manifest_reqs: Sequence[str],
     host_cache_mounts: dict[str, str],
 ) -> str:
-    """Return a deterministic SHA-256 digest of dependency and environment setup inputs."""
+    """Return a deterministic SHA-256 digest of setup inputs and resolved package versions.
+
+    Fails closed (returns "") when dependencies are declared/installed and resolved
+    package versions cannot be verified from the sandbox.
+    """
+    ecosystems = {
+        _ECOSYSTEM_ALIASES.get(d.ecosystem.lower(), d.ecosystem.lower()) for d in spec.dependencies
+    }
+    if manifest_reqs:
+        ecosystems.add("python")
+
+    resolved_packages: dict[str, object] = {}
+    if "python" in ecosystems:
+        py_versions = await _inspect_python_versions(runtime, root)
+        if py_versions is None:
+            return ""
+        resolved_packages["python"] = py_versions
+    if "node" in ecosystems:
+        node_versions = await _inspect_node_versions(runtime)
+        if node_versions is None:
+            return ""
+        resolved_packages["node"] = node_versions
+    if "go" in ecosystems:
+        try:
+            res = await runtime.exec_command(["go", "list", "-m", "all"], timeout_seconds=15.0)
+        except Exception:
+            return ""
+        if res.exit_code != 0 or not res.stdout.strip():
+            return ""
+        resolved_packages["go"] = sorted(
+            line.strip() for line in res.stdout.splitlines() if line.strip()
+        )
+    if "rust" in ecosystems:
+        try:
+            res = await runtime.exec_command(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+                timeout_seconds=15.0,
+            )
+        except Exception:
+            return ""
+        if res.exit_code != 0 or not res.stdout.strip():
+            return ""
+        resolved_packages["rust"] = hashlib.sha256(res.stdout.encode("utf-8")).hexdigest()
+
     payload = {
         "dependencies": [d.model_dump() for d in spec.dependencies],
         "manifest_reqs": sorted(manifest_reqs),
         "host_cache_mounts": sorted(host_cache_mounts.items()),
+        "resolved_packages": resolved_packages,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _build_resolved_environment(
+async def _build_resolved_environment(
     runtime: SandboxRuntime,
+    root: Path,
     spec: PlanSpec,
     manifest_reqs: Sequence[str],
     host_cache_mounts: dict[str, str],
@@ -260,7 +349,7 @@ def _build_resolved_environment(
         image=runtime.config.image,
         image_digest=str(getattr(runtime, "image_digest", "") or ""),
         network_disabled=runtime.config.network_disabled,
-        setup_hash=_compute_setup_hash(spec, manifest_reqs, host_cache_mounts),
+        setup_hash=await _resolve_setup_hash(runtime, root, spec, manifest_reqs, host_cache_mounts),
     )
 
 
@@ -270,6 +359,7 @@ def _is_test_evidence_compatible(
     base_commit: str,
     candidate_hash: str,
     environment: ResolvedEnvironment,
+    require_verified_env: bool = False,
 ) -> bool:
     """Return True only if saved test evidence is proven compatible with candidate & environment."""
     prov = tests.provenance
@@ -282,13 +372,13 @@ def _is_test_evidence_compatible(
     env = prov.environment
     if env.image != environment.image:
         return False
-    if (
-        not env.image_digest
-        or not environment.image_digest
-        or env.image_digest != environment.image_digest
-    ):
+    if require_verified_env and (not env.image_digest or not environment.image_digest):
+        return False
+    if env.image_digest != environment.image_digest:
         return False
     if env.network_disabled != environment.network_disabled:
+        return False
+    if require_verified_env and (not env.setup_hash or not environment.setup_hash):
         return False
     if env.setup_hash != environment.setup_hash:
         return False
@@ -825,8 +915,8 @@ class Orchestrator:
                 manifest_reqs = await asyncio.to_thread(
                     self._read_python_manifest_requirements, root
                 )
-                resolved_env = _build_resolved_environment(
-                    runtime, spec, manifest_reqs, host_cache_mounts
+                resolved_env = await _build_resolved_environment(
+                    runtime, root, spec, manifest_reqs, host_cache_mounts
                 )
                 for attempt in range(start_attempt, start_attempt + 2):
                     stage = "coder"
@@ -869,12 +959,15 @@ class Orchestrator:
                     ):
                         saved_tests = await saved("test_results", TestResults)
                         if saved_tests is not None:
-                            current_candidate_hash = await asyncio.to_thread(_hash_workspace, root)
+                            current_candidate_hash = await asyncio.to_thread(
+                                hash_workspace_state, root
+                            )
                             if _is_test_evidence_compatible(
                                 saved_tests,
                                 base_commit=base_commit,
                                 candidate_hash=current_candidate_hash,
                                 environment=resolved_env,
+                                require_verified_env=True,
                             ):
                                 tests = saved_tests
                     if tests is None:
@@ -892,7 +985,7 @@ class Orchestrator:
                             )
                         )
                         if raw_tests.provenance is None:
-                            post_tester_hash = await asyncio.to_thread(_hash_workspace, root)
+                            post_tester_hash = await asyncio.to_thread(hash_workspace_state, root)
                             raw_tests = raw_tests.model_copy(
                                 update={
                                     "provenance": TestProvenance(
@@ -913,7 +1006,7 @@ class Orchestrator:
                         break
                     # Tester can author tests: Reviewer must see the current cumulative patch.
                     current_diff = await call(manager.get_diff(task_id))
-                    reviewed_workspace_hash = await asyncio.to_thread(_hash_workspace, root)
+                    reviewed_workspace_hash = await asyncio.to_thread(hash_workspace_state, root)
                     test_evidence_matches_candidate = _is_test_evidence_compatible(
                         tests,
                         base_commit=base_commit,
@@ -973,7 +1066,7 @@ class Orchestrator:
                         latest_review = review
                     if clean_tests and review.verdict == "APPROVED" and not review.blocking_issues:
                         post_review_diff = await call(manager.get_diff(task_id))
-                        post_review_hash = await asyncio.to_thread(_hash_workspace, root)
+                        post_review_hash = await asyncio.to_thread(hash_workspace_state, root)
                         if (
                             post_review_diff.diff != reviewed_changes.diff
                             or post_review_hash != reviewed_workspace_hash
@@ -1035,7 +1128,7 @@ class Orchestrator:
                 if root is not None and manager is not None and workspace_restored:
                     try:
                         final_diff = await call(manager.get_diff(task_id))
-                        final_hash = await asyncio.to_thread(_hash_workspace, root)
+                        final_hash = await asyncio.to_thread(hash_workspace_state, root)
                         if status == "SUCCEEDED" and (
                             approved_diff is None
                             or final_diff.diff != approved_diff

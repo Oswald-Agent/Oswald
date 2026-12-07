@@ -46,6 +46,7 @@ from oswald.core.tools.tester import (
     CommandResult,
     WorkspaceSnapshot,
     execute_test_command,
+    hash_workspace_state,
     is_test_related_path,
     list_installed_packages,
     run_http_probe,
@@ -80,13 +81,6 @@ class TesterInput(BaseModel):
     baseline_context: str = ""
     base_commit: str = ""
     environment: ResolvedEnvironment | None = None
-
-
-def _hash_workspace_files(files: dict[str, Any]) -> str:
-    """Return a deterministic SHA-256 digest of workspace file paths and hashes."""
-    return hashlib.sha256(
-        json.dumps(sorted((p, i.sha256) for p, i in files.items())).encode("utf-8")
-    ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -129,20 +123,60 @@ _TEST_RUNNER_EXECUTABLES = {
 _TEST_RUNNER_MODULES = {"pytest", "unittest", "nose", "nose2", "doctest"}
 
 
+_FILTER_VALUE_FLAGS = {
+    "-k",
+    "-t",
+    "-p",
+    "--pattern",
+    "-g",
+    "--grep",
+    "--testNamePattern",
+    "--test-name-pattern",
+    "--testPathPattern",
+    "-run",
+    "-skip",
+    "--skip",
+    "--ignore",
+    "--ignore-glob",
+    "--deselect",
+    "--test",
+    "--filter",
+}
+_FILTER_BOOLEAN_FLAGS = {"--exact"}
+_FILTER_PREFIXES = (
+    "-k",
+    "-t=",
+    "-p=",
+    "--pattern=",
+    "--grep=",
+    "--testNamePattern=",
+    "--test-name-pattern=",
+    "--testPathPattern=",
+    "-run=",
+    "--ignore=",
+    "--ignore-glob=",
+    "--deselect=",
+    "--filter=",
+)
+
+
 def _extract_command_targets(
     command: list[str],
     workspace_files: dict[str, Any],
-) -> tuple[set[str], set[str]]:
-    """Return (targeted_files, targeted_dirs) explicitly named in a test command."""
+) -> tuple[set[str], set[str], bool]:
+    """Return (targeted_files, targeted_dirs, is_filtered) for a test command."""
     targeted_files: set[str] = set()
     targeted_dirs: set[str] = set()
+    is_filtered = False
     if not command:
-        return targeted_files, targeted_dirs
+        return targeted_files, targeted_dirs, is_filtered
 
     idx = 1
     exe_name = Path(command[0]).name.lower()
+    runner_seen = exe_name not in {"python", "python3", "pypy", "pypy3", "uv", "poetry", "pipenv"}
     if exe_name in {"uv", "poetry", "pipenv"} and idx < len(command) and command[idx] == "run":
         idx += 2  # skip "run <runner>"
+        runner_seen = True
 
     skip_next = False
     while idx < len(command):
@@ -152,16 +186,22 @@ def _extract_command_targets(
             skip_next = False
             continue
         if arg == "-m" and idx < len(command):
-            mod = command[idx]
-            idx += 1
-            if mod in _TEST_RUNNER_MODULES:
-                if mod == "unittest" and idx < len(command) and command[idx] == "discover":
-                    idx += 1
+            if not runner_seen:
+                mod = command[idx]
+                idx += 1
+                runner_seen = True
+                if mod in _TEST_RUNNER_MODULES:
+                    if mod == "unittest" and idx < len(command) and command[idx] == "discover":
+                        idx += 1
+                    continue
+                # e.g. python -m tests.test_a
+                mod_path = mod.replace(".", "/") + ".py"
+                if mod_path in workspace_files:
+                    targeted_files.add(mod_path)
                 continue
-            # e.g. python -m tests.test_a
-            mod_path = mod.replace(".", "/") + ".py"
-            if mod_path in workspace_files:
-                targeted_files.add(mod_path)
+            # Marker filter after runner, e.g. pytest -m slow
+            is_filtered = True
+            skip_next = True
             continue
         if arg in {"-s", "--start-directory"} and idx < len(command):
             dir_arg = command[idx].replace("\\", "/").removeprefix("./").strip("/")
@@ -169,7 +209,16 @@ def _extract_command_targets(
             if dir_arg and dir_arg != ".":
                 targeted_dirs.add(dir_arg)
             continue
-        if arg in {"-k", "-t", "-p", "--pattern", "-c", "-o", "--rootdir"}:
+        if arg in _FILTER_VALUE_FLAGS:
+            is_filtered = True
+            skip_next = True
+            continue
+        if arg in _FILTER_BOOLEAN_FLAGS or (
+            arg.startswith("-") and arg.startswith(_FILTER_PREFIXES)
+        ):
+            is_filtered = True
+            continue
+        if arg in {"-c", "-o", "--rootdir"}:
             skip_next = True
             continue
         if arg.startswith("-"):
@@ -186,6 +235,9 @@ def _extract_command_targets(
         clean = arg.split("::", 1)[0].replace("\\", "/").removeprefix("./").strip("/")
         if not clean:
             continue
+        if "::" in arg:
+            # Node-id filter within a file, e.g. tests/test_a.py::test_one
+            is_filtered = True
         if clean in workspace_files:
             targeted_files.add(clean)
         elif any(p.startswith(f"{clean}/") for p in workspace_files):
@@ -196,8 +248,11 @@ def _extract_command_targets(
             mod_path = clean.replace(".", "/") + ".py"
             if mod_path in workspace_files:
                 targeted_files.add(mod_path)
+        elif exe_name in {"cargo", "go"}:
+            # Positional test name filter in cargo test / go test
+            is_filtered = True
 
-    return targeted_files, targeted_dirs
+    return targeted_files, targeted_dirs, is_filtered
 
 
 def _command_covers_test_file(
@@ -207,10 +262,12 @@ def _command_covers_test_file(
 ) -> bool:
     """Return True if the command covers the given workspace-relative test file."""
     norm = test_file.replace("\\", "/").removeprefix("./").strip("/")
-    targeted_files, targeted_dirs = _extract_command_targets(command, workspace_files)
-    if not targeted_files and not targeted_dirs:
-        return True
+    targeted_files, targeted_dirs, is_filtered = _extract_command_targets(command, workspace_files)
     if norm in targeted_files:
+        return True
+    if is_filtered:
+        return False
+    if not targeted_files and not targeted_dirs:
         return True
     return any(norm == d or norm.startswith(f"{d}/") for d in targeted_dirs)
 
@@ -687,7 +744,7 @@ class TesterAgent:
         tool_failures: dict[str, int] = {}
         per_tool_failures: dict[str, int] = {}
         install_denial_count = 0
-        verified_workspaces: dict[str, dict[str, str]] = {}
+        verified_workspaces: dict[str, str] = {}
         report_requested = False
         tool_call_history: dict[str, tuple[int, str, str]] = {}
 
@@ -779,10 +836,9 @@ class TesterAgent:
                     command_key = json.dumps(call.arguments.get("command"))
                     unchanged_success = False
                     if call.name == "run_test_command" and command_key in verified_workspaces:
-                        state = WorkspaceSnapshot.capture(self.workspace_root)
-                        unchanged_success = verified_workspaces[command_key] == {
-                            path: entry.sha256 for path, entry in state.files.items()
-                        }
+                        unchanged_success = verified_workspaces[
+                            command_key
+                        ] == hash_workspace_state(self.workspace_root)
                     with tool_call(call.name) as tool:
                         if unchanged_success:
                             output, tool_success, command_result = (
@@ -847,7 +903,7 @@ class TesterAgent:
                         commands.append(command_result)
                         cmd_key = " ".join(command_result.command)
                         state = WorkspaceSnapshot.capture(self.workspace_root)
-                        workspace_hash = _hash_workspace_files(state.files)
+                        workspace_hash = hash_workspace_state(self.workspace_root, state)
 
                         cmd_tests_run, cmd_tests_failed = self._extract_metrics([command_result])
 
@@ -883,9 +939,7 @@ class TesterAgent:
                             )
 
                         if command_result.exit_code == 0:
-                            verified_workspaces[command_key] = {
-                                path: entry.sha256 for path, entry in state.files.items()
-                            }
+                            verified_workspaces[command_key] = workspace_hash
                         else:
                             verified_workspaces.pop(command_key, None)
 
@@ -1042,7 +1096,7 @@ class TesterAgent:
 
         # Quantitative metrics parsed from the latest distinct command invocations
         # on the final workspace state (ignoring stale pre-edit exploratory runs).
-        final_workspace_hash = _hash_workspace_files(current)
+        final_workspace_hash = hash_workspace_state(self.workspace_root, WorkspaceSnapshot(current))
         latest_by_command: dict[str, ExecutionLedgerEntry] = {}
         for entry in execution_ledger:
             if entry.workspace_hash == final_workspace_hash:

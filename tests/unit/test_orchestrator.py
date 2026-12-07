@@ -1467,3 +1467,66 @@ async def test_successful_run_patch_recreates_reviewed_candidate_at_base(
     )
     assert (verify_dir / "app.py").read_text(encoding="utf-8") == "value = 2\n"
     assert (verify_dir / "test_app.py").read_text(encoding="utf-8") == "assert True\n"
+
+
+async def test_continue_with_different_resolved_package_version_reruns_tester(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Unpinned dependencies resolving to a different version on resume must rerun Tester."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="python", package="httpx")]
+    resolved_version = "0.26.0"
+
+    def sandbox_factory(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = FakeSandboxRuntime(config)
+        # Queue responses for venv creation, pip install, and pip list
+        rt.queue_response(exit_code=0, stdout="")
+        rt.queue_response(exit_code=0, stdout="Successfully installed httpx")
+        rt.queue_response(
+            exit_code=0,
+            stdout=json.dumps([{"name": "httpx", "version": resolved_version}]),
+        )
+        h.runtime = rt
+        return rt
+
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    h.crash = "reviewer"
+    first = await h.pipeline.run("Use httpx")
+    assert first.status == "FAILED"
+
+    h.crash = ""
+    h.events.clear()
+    resolved_version = "0.27.0"
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    continued = await h.pipeline.continue_task(first.task_id)
+    assert continued.status == "SUCCEEDED"
+    assert h.events == ["tester", "reviewer"]
+
+
+async def test_continue_with_unverifiable_package_versions_fails_closed(
+    repo: Path, tmp_path: Path
+) -> None:
+    """When installed package versions cannot be verified, continuation fails closed and reruns Tester."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="python", package="httpx")]
+
+    def sandbox_factory(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = FakeSandboxRuntime(config)
+        # venv + pip install succeed, pip list fails / returns empty
+        rt.queue_response(exit_code=0, stdout="")
+        rt.queue_response(exit_code=0, stdout="Successfully installed httpx")
+        rt.queue_response(exit_code=1, stderr="pip unavailable")
+        h.runtime = rt
+        return rt
+
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    h.crash = "reviewer"
+    first = await h.pipeline.run("Use httpx")
+    assert first.status == "FAILED"
+
+    h.crash = ""
+    h.events.clear()
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    continued = await h.pipeline.continue_task(first.task_id)
+    assert continued.status == "SUCCEEDED"
+    assert h.events == ["tester", "reviewer"]
