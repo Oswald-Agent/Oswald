@@ -115,17 +115,21 @@ execution. Coder changes production files; Tester authors and runs tests; Review
 assesses the cumulative diff and test evidence. No API server, PostgreSQL, Redis,
 Taskiq worker, or `make up` is required for this local flow.
 
-Use a checkout containing the orchestrator implementation and run the following
-commands from its root. The examples below use Bash/WSL/Linux.
+Run `uv run oswald` to open the TUI. Each task pauses at **Review plan** before
+Coder starts. Choose **Approve and run**, **Review later**, or **Cancel run**.
+Use `/resume` to reopen a deferred plan.
 
-Resume a saved task without repeating completed stages:
+To use the installed command outside the checkout, build the wheel with
+`uv build --wheel`, then install it in a Python 3.12+ environment with
+`python -m pip install /absolute/path/to/dist/oswald-0.1.0-py3-none-any.whl`.
+From your project directory, run `oswald` for the TUI or
+`oswald "Your request"` for the headless workflow. Headless tasks return the
+saved plan and an approval token with exit code `3`. Use
+`oswald continue <task-id> --approve <approval-token>` to start execution.
+Keep the same `--output` directory for all commands for that task.
+See [headless commands and exit codes](docs/orchestrator.md#headless-plan-review-and-exit-codes).
 
-```bash
-uv run python -m oswald.cli continue <task-id>
-```
-
-Keep the original `--output` option if customized. The repository and image are saved. See
-[continuation behavior and limits](docs/orchestrator.md#continue-a-task).
+The example below uses Bash and runs from an Oswald checkout.
 
 ### 1. Install and configure
 
@@ -181,13 +185,15 @@ modes, and changes are delivered as a reviewable patch.
 
 ### 3. Submit the task
 
-This command makes real model API calls. It writes the final JSON result to a file
-while progress logs remain visible on stderr:
+This example explicitly approves its plan automatically for a one-shot demo.
+It makes real model API calls and writes the JSON result to a file while progress
+logs remain visible on stderr.
 
 ```bash
 uv run python -m oswald.cli \
   'Change value() in app.py to return 2 instead of 1. Add a Python unittest verifying the result, run the tests, and review the changes.' \
   --repo "$demo_dir" \
+  --auto-approve \
   --image python:3.12-slim \
   --stage-timeout 1800 \
   --output "$demo_dir/.oswald/runs" \

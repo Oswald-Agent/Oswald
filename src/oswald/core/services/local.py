@@ -12,15 +12,19 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
+from pydantic import ValidationError
 from structlog.typing import EventDict
 
-from oswald.core.artifacts.models import PlanSpec
 from oswald.core.artifacts.storage import FileSystemArtifactStore
 from oswald.core.orchestrator.pipeline import (
+    CheckpointRecoveryError,
     Orchestrator,
+    PendingPlan,
     RunInUseError,
     RunResult,
     SavedRunChangedError,
+    editable_plan_fields,
+    pending_plan,
 )
 from oswald.core.services.interactive import (
     Answer,
@@ -28,6 +32,8 @@ from oswald.core.services.interactive import (
     ExecutionError,
     Outcome,
     PatchReview,
+    PlanReview,
+    PlanStep,
     ProgressSink,
     Project,
     ReviewFile,
@@ -120,34 +126,34 @@ class LocalExecution:
             )
         return directory
 
-    async def _questions(self, result: RunResult) -> Clarification | None:
-        if result.status != "STOPPED" or result.stage != "planner":
-            return None
-        ref = next((ref for ref in reversed(result.artifacts) if ref.name == "spec"), None)
-        if (
-            ref is None
-            or ref.task_id != result.task_id
-            or not re.fullmatch(r"[0-9a-f]{64}", ref.sha256)
-        ):
-            raise ExecutionError(
-                "Saved Planner specification is missing or invalid. Inspect the run report."
-            )
+    async def _pending(self, result: RunResult) -> PendingPlan | None:
         try:
-            spec = await self.store.load(ref, PlanSpec)
-        except (OSError, ValueError) as exc:
-            raise ExecutionError(
-                "Cannot read the saved Planner specification. Restore its artifact before resuming."
-            ) from exc
-        if spec.task_id != result.task_id:
-            raise ExecutionError("Saved Planner specification belongs to another run.")
-        questions = tuple(spec.open_questions)
-        if spec.has_open_questions or questions:
-            if not questions or any(not question.strip() for question in questions):
-                raise ExecutionError(
-                    "The saved Planner specification has empty questions. Inspect the saved spec."
-                )
-            return Clarification(result.task_id, questions)
-        return None
+            return await pending_plan(result, self.store)
+        except CheckpointRecoveryError as exc:
+            raise ExecutionError(str(exc)) from exc
+
+    def _plan_review(self, result: RunResult, plan: PendingPlan) -> PlanReview:
+        spec = plan.spec
+        return PlanReview(
+            run_id=result.task_id,
+            approval_token=plan.approval_token,
+            path=str(self.store.path_for(plan.ref)),
+            repository=result.repo_path,
+            baseline=result.base_commit,
+            summary=spec.summary,
+            steps=tuple(
+                PlanStep(task.step, task.action, task.description, task.target_file, task.details)
+                for task in spec.tasks
+            ),
+            files=tuple(spec.target_files),
+            dependencies=tuple(
+                f"{item.ecosystem} · {item.package}{f' {item.version}' if item.version else ''}"
+                for item in spec.dependencies
+            ),
+            acceptance_criteria=tuple(spec.acceptance_criteria),
+            specification=spec.content,
+            fields_json=json.dumps(editable_plan_fields(spec), ensure_ascii=False, indent=2),
+        )
 
     async def _summary(self, directory: Path, project: Path | None) -> SavedRun:
         run_id = directory.name
@@ -178,10 +184,17 @@ class LocalExecution:
                     or run_id in self._completed_reviews
                 ):
                     unavailable = "This run already completed."
+            elif result.stop_kind == "plan_cancelled":
+                unavailable = "This plan was cancelled."
             else:
                 self._validate_continuation(report, result)
-                if await self._questions(result):
-                    state = "Awaiting clarification"
+                plan = await self._pending(result)
+                if plan is not None:
+                    state = (
+                        "Awaiting clarification"
+                        if plan.spec.open_questions
+                        else "Awaiting plan approval"
+                    )
         except ExecutionError as exc:
             state, unavailable = "Recovery required", str(exc)
         except (OSError, ValueError):
@@ -251,18 +264,31 @@ class LocalExecution:
         options = replace(self.options, repo=snapshot.root)
         progress(Project(snapshot.root.name, snapshot.reference))
         return await self._execute(
-            options, progress, lambda pipeline: pipeline.run(request, snapshot=snapshot)
+            options,
+            progress,
+            lambda pipeline: pipeline.run(request, snapshot=snapshot, require_plan_approval=True),
         )
 
     async def resume(
-        self, run_id: str, progress: ProgressSink, *, answers: tuple[Answer, ...] = ()
+        self,
+        run_id: str,
+        progress: ProgressSink,
+        *,
+        answers: tuple[Answer, ...] = (),
+        approval_token: str | None = None,
     ) -> Outcome:
         report = await asyncio.to_thread(self._report_dir, run_id)
         try:
             previous = await Orchestrator.read_run(report)
-            if previous.status == "SUCCEEDED":
+            if previous.status == "SUCCEEDED" or previous.stop_kind == "plan_cancelled":
+                if approval_token is not None:
+                    raise SavedRunChangedError(
+                        "The plan is no longer pending. Reopen it with /resume."
+                    )
                 return await self._outcome(previous)
             await Orchestrator.read_request(report, previous)
+        except SavedRunChangedError as exc:
+            raise ExecutionError(str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise ExecutionError(
                 "Cannot read this run or its saved request. Inspect the run report."
@@ -286,11 +312,17 @@ class LocalExecution:
                 "Folder" if previous.workspace_kind == "folder" else previous.base_commit[:12],
             )
         )
-        questions = await self._questions(previous)
-        if questions is not None:
+        plan = await self._pending(previous)
+        if approval_token is not None and (
+            plan is None or plan.spec.open_questions or plan.approval_token != approval_token
+        ):
+            raise ExecutionError("The saved plan has changed. Reopen it with /resume.")
+        if plan is not None and not plan.spec.open_questions and approval_token is None:
+            return await self._outcome(previous, pending=plan)
+        if plan is not None and plan.spec.open_questions:
             if not any(answer.text and answer.text.strip() for answer in answers):
-                return await self._outcome(previous, questions=questions)
-            if tuple(answer.question for answer in answers) != questions.questions:
+                return await self._outcome(previous, pending=plan)
+            if tuple(answer.question for answer in answers) != tuple(plan.spec.open_questions):
                 raise ExecutionError(
                     "The saved questions have changed. Reopen the run before answering."
                 )
@@ -325,9 +357,54 @@ class LocalExecution:
             options,
             progress,
             lambda pipeline: pipeline.continue_task(
-                run_id, clarification=clarification, expected_report=previous
+                run_id,
+                clarification=clarification,
+                expected_report=previous,
+                require_plan_approval=True,
+                approval_token=approval_token,
             ),
         )
+
+    async def save_plan(
+        self, plan: PlanReview, *, specification: str, fields_json: str
+    ) -> PlanReview:
+        try:
+            result = await Orchestrator.save_pending_plan(
+                self.options.output,
+                plan.run_id,
+                self.store,
+                approval_token=plan.approval_token,
+                specification=specification,
+                fields_json=fields_json,
+            )
+        except ValidationError as exc:
+            problem = exc.errors(include_input=False, include_context=False)[0]
+            location = ".".join(map(str, problem["loc"])) or "Plan"
+            raise ExecutionError(f"{location}: {problem['msg']}") from exc
+        except (OSError, ValueError) as exc:
+            raise ExecutionError(str(exc)) from exc
+        pending = await self._pending(result)
+        if pending is None:
+            raise ExecutionError(
+                "The saved plan is no longer awaiting approval. Reopen it with /resume."
+            )
+        return self._plan_review(result, pending)
+
+    async def cancel_plan(self, run_id: str, approval_token: str) -> Outcome:
+        if self._running or self._applying_review:
+            raise ExecutionError("Wait for the active operation to finish.")
+        try:
+            result = await Orchestrator.cancel_pending_plan(
+                self.options.output,
+                run_id,
+                self.store,
+                approval_token=approval_token,
+            )
+        except (RunInUseError, SavedRunChangedError, CheckpointRecoveryError) as exc:
+            raise ExecutionError(str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise ExecutionError("Cannot save the cancellation. Inspect the run report.") from exc
+        return await self._outcome(result)
 
     async def _execute(
         self,
@@ -367,7 +444,7 @@ class LocalExecution:
                 result = await Orchestrator.read_run(options.output / completed_id)
             except (OSError, ValueError) as exc:
                 raise ExecutionError("Cancelled. The final report could not be read.") from exc
-        except (RunInUseError, SavedRunChangedError, WorktreeError) as exc:
+        except (RunInUseError, SavedRunChangedError, CheckpointRecoveryError, WorktreeError) as exc:
             raise ExecutionError(str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise ExecutionError(
@@ -507,22 +584,29 @@ class LocalExecution:
         except (PatchError, WorktreeError) as exc:
             raise ExecutionError(str(exc)) from exc
 
-    async def _outcome(
-        self, result: RunResult, *, questions: Clarification | None = None
-    ) -> Outcome:
+    async def _outcome(self, result: RunResult, *, pending: PendingPlan | None = None) -> Outcome:
         report = self.options.output / result.task_id / "run.json"
         state = _STATES[result.status]
         detail = ""
+        questions = None
+        plan = None
         if result.cleanup_errors:
             state = "Recovery required"
             detail = "Inspect cleanup errors in the saved run report."
         else:
             try:
-                questions = questions or await self._questions(result)
+                pending = pending or await self._pending(result)
             except ExecutionError as exc:
                 state, detail = "Recovery required", str(exc)
-            if questions:
-                state = "Awaiting clarification"
+            if pending is not None:
+                if pending.spec.open_questions:
+                    state = "Awaiting clarification"
+                    questions = Clarification(result.task_id, tuple(pending.spec.open_questions))
+                else:
+                    state = "Awaiting plan approval"
+                    plan = self._plan_review(result, pending)
+            elif result.stop_kind == "plan_cancelled":
+                detail = result.reason
         if state == "Failed":
             detail = f"Execution failed during {result.stage}. See the saved report for details."
         review = None
@@ -535,5 +619,12 @@ class LocalExecution:
             except OSError:
                 review_error = "Cannot read final.patch. Check the saved patch and its permissions."
         return Outcome(
-            state, str(report), result.patch_path, questions, detail, review, review_error
+            state,
+            str(report),
+            result.patch_path if plan is None else "",
+            questions,
+            detail,
+            review,
+            review_error,
+            plan,
         )

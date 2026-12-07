@@ -65,7 +65,17 @@ selected commit at startup. In a plain folder or a repository without commits,
 the status bar shows **Folder** and each task snapshots the current files.
 Type `@` to insert a workspace-relative path. Use the arrow keys to
 highlight a suggestion, Tab or Enter to select it, and Enter again to submit
-the task. The pipeline still uses the configured models and Docker runtime.
+the task. When Planner finishes, **Review plan** shows the saved tasks, files,
+checks, and full specification. Scroll with the arrow or Page Up and Page Down
+keys. Home and End jump to either end. Tab moves between the plan and actions.
+Use Left and Right to move between action buttons, and Enter to activate one.
+Press E or choose **Edit plan** to change the Markdown specification and the
+structured fields for tasks, file scope, dependencies, and acceptance criteria.
+Ctrl+E switches fields and Ctrl+S saves a new plan version. Review the saved
+version and choose **Approve and run** to start execution.
+**Review later** or Escape keeps the plan available in `/resume`. **Cancel run**
+asks for confirmation and saves a cancelled report. The pipeline uses the
+configured models and Docker runtime when executing an approved plan.
 
 `/resume` lists saved runs for the current project. Use the **All repositories**
 toggle to find other runs in the same report directory. A run awaiting Planner
@@ -80,8 +90,10 @@ shell. The final log shows patch and report paths.
 
 ## Run a task through the CLI with real models
 
-The CLI is `uv run python -m oswald.cli`. The real Planner runs by default;
-no saved plan or custom factory is needed.
+Use `uv run oswald` from the checkout, or build a wheel with `uv build --wheel`
+and install the resulting file with `python -m pip install /absolute/path/to/wheel.whl`
+in a Python 3.12+ environment. The installed `oswald` command works from your
+project directory. The real Planner runs by default.
 
 Create `.env` in this checkout (or export the corresponding environment variables)
 with `LLM_PROVIDER_KEY`, `PLANNER_MODEL`, `CODER_MODEL`, `TESTER_MODEL`, and
@@ -228,9 +240,53 @@ means the automated Reviewer approved; it does not substitute for human approval
 If patch/log saving or container teardown fails, the result records the failure
 and retains the worktree for recovery. Do not remove it until you recover the changes.
 
+## Headless plan review and exit codes
+
+A positional task request always uses the headless flow, even in a terminal. It
+writes one JSON object to stdout. Progress and diagnostics go to stderr. The
+default workflow saves the plan and returns `INPUT_REQUIRED` before sandbox
+setup or Coder. Use the original output directory in each command.
+
+```bash
+oswald "Add a health check" --output /tmp/oswald-runs > result.json
+# Exit 3. When input_required is "plan_approval", read the result with jq.
+task_id=$(jq -r '.task_id' result.json)
+plan_path=$(jq -r '.plan.path' result.json)
+approval=$(jq -r '.plan.approval_token' result.json)
+cat "$plan_path"
+oswald continue "$task_id" --approve "$approval" --output /tmp/oswald-runs
+```
+
+The approval token is `VERSION:SHA256` and comes from the JSON result. It
+identifies the exact saved plan. An approval for a changed or consumed checkpoint
+returns `stale_checkpoint`. A plain `continue <task-id>` prints the current input
+request again. Use `oswald cancel <task-id> --output /tmp/oswald-runs` to cancel a
+plan awaiting approval. The plan and report remain available for inspection.
+Submit a new task to run after cancelling a pending plan.
+
+When `input_required` is `clarification`, read the `questions` array and pass your
+answer with `oswald continue <task-id> --clarification "Use /healthz"`. Repeat the
+same `--output` option. The resulting plan still needs approval. Existing scripts
+that depend on immediate execution can add `--auto-approve` to a fresh request
+or to `continue --clarification`. Open questions still yield an input request.
+
+| Exit code | JSON `outcome` | When it occurs |
+| --- | --- | --- |
+| `0` | `SUCCESS` | The run succeeded. |
+| `1` | `FAILURE` | Startup, execution, checkpoint, or cleanup failed, the run is busy, or it stopped without actionable input. |
+| `2` | `FAILURE` | Command syntax or arguments were invalid. |
+| `3` | `INPUT_REQUIRED` | Read `input_required` for `clarification` or `plan_approval`. |
+| `130` | `CANCELLED` | The pending plan was cancelled or the active command was interrupted. |
+
+Report fields such as `status`, `stage`, `task_id`, and `patch_path` are present
+when available. `report_path` identifies the saved report, and `error.code` and
+`error.message` describe failures. A startup failure or early Ctrl+C can leave
+the task ID, stage, and report path null. Use `outcome` and `input_required` to
+interpret a stopped run. `--help` prints command help.
+
 ## Continue a task
 
-Resume a failed, cancelled (Ctrl-C), or stopped run with its printed task ID:
+Retry an execution checkpoint with its printed task ID. This includes active runs interrupted by Ctrl+C.
 
 ```bash
 uv run python -m oswald.cli continue <task-id>
@@ -250,9 +306,9 @@ agent call; its internal conversation/tool loop is not resumed.
 
 After the correction limit or a Reviewer rejection, continuing sends the saved
 findings to Coder for another bounded invocation (at most two Coder attempts).
-Attempt numbers continue increasing. A Coder escalation retries Coder; planning
-questions retry Planner. Successful runs return the saved result without agent
-calls. Earlier outcomes are preserved as `run-<id>.json`, and artifact versions
+Attempt numbers continue increasing. A Coder escalation retries Coder.
+A pending clarification requires an explicit answer before Planner retries.
+Successful runs return the saved result without agent calls. Earlier outcomes are preserved as `run-<id>.json`, and artifact versions
 remain in the store.
 
 This uses the saved `run.json`, `request.json`, artifacts, and `final.patch`, so it
@@ -315,7 +371,8 @@ and persists the returned specification regardless of which Planner is used.
 
 | Result | Action |
 | --- | --- |
-| Planning questions in either control field | Stop at Planner before Coder |
+| Planning questions in either control field | Return the saved clarification checkpoint |
+| Local plan awaiting approval | Return the saved plan checkpoint before sandbox setup |
 | Coder escalation | Stop at Coder |
 | Agent exception, timeout, invalid output, foreign task ID, persistence or sandbox error | Fail with stage and reason |
 | Tester infrastructure/agent failure | Fail at Tester; no correction |

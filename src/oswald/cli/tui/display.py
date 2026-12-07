@@ -24,6 +24,7 @@ _STATE_COLORS = {
     "Failed": "red",
     "Recovery required": "red",
     "Awaiting clarification": "yellow",
+    "Awaiting plan approval": "yellow",
     "Cancelling": "yellow",
     "Stopped": "yellow",
     "Cancelled": "yellow",

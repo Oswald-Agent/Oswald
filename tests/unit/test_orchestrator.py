@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -28,6 +29,13 @@ from oswald.core.artifacts.models import (
 from oswald.core.artifacts.storage import FileSystemArtifactStore
 from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.orchestrator import Agents, Orchestrator, PlannerInput, RunResult
+from oswald.core.orchestrator.pipeline import (
+    CheckpointRecoveryError,
+    RunInUseError,
+    SavedRunChangedError,
+    editable_plan_fields,
+    pending_plan,
+)
 from oswald.core.sandbox import DockerSandboxRuntime
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig, SandboxStatus
@@ -159,6 +167,180 @@ class Harness:
         )
 
 
+@pytest.mark.parametrize("folder", [False, True])
+async def test_review_checkpoint_resumes_exact_plan(
+    repo: Path, tmp_path: Path, folder: bool
+) -> None:
+    if folder:
+        shutil.rmtree(repo / ".git")
+    h = Harness(repo, tmp_path / "reports")
+    h.pipeline.network_disabled = True
+    h.dependencies = [DependencySpec(ecosystem="python", package="urllib3")]
+    pending = await h.pipeline.run("Change value", require_plan_approval=True)
+    assert pending.stop_kind == "plan_approval"
+    assert pending.status == "STOPPED"
+    assert h.events == ["planner"]
+    assert h.runtime is None
+    assert not Path(pending.workspace_root).exists()
+    plan = await pending_plan(pending, h.store)
+    assert plan is not None
+    output = h.output / pending.task_id
+    report_before = (output / "run.json").read_bytes()
+    assert await h.pipeline.continue_task(pending.task_id) == pending
+    assert (output / "run.json").read_bytes() == report_before
+    assert not list(output.glob("run-*.json"))
+
+    with pytest.raises(SavedRunChangedError, match="no longer awaiting"):
+        await h.pipeline.continue_task(pending.task_id, approval_token=f"99:{plan.ref.sha256}")
+
+    # Both workspace kinds must execute with the reviewed baseline.
+    (repo / "app.py").write_text("new caller changes")
+    h.pipeline.network_disabled = False
+    approved = await h.pipeline.continue_task(
+        pending.task_id,
+        approval_token=plan.approval_token,
+        require_plan_approval=True,
+    )
+    assert approved.status == "SUCCEEDED"
+    assert approved.task_id == pending.task_id and approved.base_commit == pending.base_commit
+    assert h.events == ["planner", "coder", "tester", "reviewer"]
+    assert isinstance(h.inputs[1], CoderInput)
+    assert h.inputs[1].spec == plan.spec and h.inputs[1].attempt == 1
+    assert h.runtime and h.runtime.config.network_disabled
+    assert (repo / "app.py").read_text() == "new caller changes"
+    with pytest.raises(SavedRunChangedError, match="no longer awaiting"):
+        await h.pipeline.continue_task(pending.task_id, approval_token=plan.approval_token)
+
+
+async def test_saved_plan_edit_changes_checkpoint_and_coder_input(
+    repo: Path, tmp_path: Path
+) -> None:
+    h = Harness(repo, tmp_path / "reports")
+    pending = await h.pipeline.run("Change value", require_plan_approval=True)
+    original = await pending_plan(pending, h.store)
+    assert original is not None
+    fields = editable_plan_fields(original.spec)
+    fields["tasks"] = [
+        {"step": 1, "action": "modify", "target_file": "app.py", "description": "Edit the value"}
+    ]
+
+    async def save(fields_json: str) -> RunResult:
+        return await Orchestrator.save_pending_plan(
+            h.output,
+            pending.task_id,
+            h.store,
+            approval_token=original_token,
+            specification="Revised plan",
+            fields_json=fields_json,
+        )
+
+    original_token = original.approval_token
+    with pytest.raises(ValueError, match="valid JSON"):
+        await save("{")
+    with pytest.raises(ValueError, match="not permitted"):
+        await save(json.dumps(fields | {"target_files": ["other.py"]}))
+    assert await h.pipeline.continue_task(pending.task_id) == pending
+    updated = await save(json.dumps(fields))
+    plan = await pending_plan(updated, h.store)
+    assert plan is not None and plan.ref.version > original.ref.version
+    assert h.events == ["planner"] and h.runtime is None
+    assert await h.pipeline.continue_task(pending.task_id) == updated
+    with pytest.raises(SavedRunChangedError):
+        await save(json.dumps(fields))
+    with pytest.raises(SavedRunChangedError):
+        await h.pipeline.continue_task(pending.task_id, approval_token=original_token)
+    finished = await h.pipeline.continue_task(pending.task_id, approval_token=plan.approval_token)
+    assert finished.status == "SUCCEEDED"
+    coder = h.inputs[1]
+    assert isinstance(coder, CoderInput)
+    assert coder.spec.content == "Revised plan" and coder.spec.tasks[0].target_file == "app.py"
+
+
+async def test_clarification_returns_before_plan_approval(repo: Path, tmp_path: Path) -> None:
+    h = Harness(repo, tmp_path / "reports")
+    h.questions = True
+    waiting = await h.pipeline.run("Change value", require_plan_approval=True)
+    assert waiting.stop_kind == "clarification"
+    assert h.runtime is None
+    plan = await pending_plan(waiting, h.store)
+    assert plan is not None and plan.spec.open_questions == ["Which value?"]
+    assert await h.pipeline.continue_task(waiting.task_id, require_plan_approval=True) == waiting
+    h.questions = False
+    review = await h.pipeline.continue_task(
+        waiting.task_id,
+        clarification="Value 2",
+        require_plan_approval=True,
+    )
+    assert review.task_id == waiting.task_id and review.stop_kind == "plan_approval"
+    assert h.runtime is None and h.events == ["planner", "planner"]
+    updated = await pending_plan(review, h.store)
+    assert updated is not None and updated.ref.version > plan.ref.version
+
+
+@pytest.mark.parametrize("first_decision", ["approve", "cancel"])
+async def test_pending_plan_decisions_are_serialized(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_decision: str,
+) -> None:
+    h = Harness(repo, tmp_path / "reports")
+    pending = await h.pipeline.run("Change value", require_plan_approval=True)
+    plan = await pending_plan(pending, h.store)
+    assert plan is not None
+    token = plan.approval_token
+    archive = h.pipeline._archive_report
+    archiving = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pause_archive(path: Path, raw: str) -> None:
+        archiving.set()
+        await release.wait()
+        await archive(path, raw)
+
+    monkeypatch.setattr(Orchestrator, "_archive_report", staticmethod(pause_archive))
+
+    def approve() -> Coroutine[Any, Any, RunResult]:
+        return h.pipeline.continue_task(pending.task_id, approval_token=token)
+
+    def cancel() -> Coroutine[Any, Any, RunResult]:
+        return Orchestrator.cancel_pending_plan(h.output, pending.task_id, h.store)
+
+    decision = asyncio.create_task(approve() if first_decision == "approve" else cancel())
+    try:
+        await asyncio.wait_for(archiving.wait(), 5)
+        with pytest.raises(RunInUseError):
+            await approve()
+        with pytest.raises(RunInUseError):
+            await cancel()
+    finally:
+        release.set()
+        result = await decision
+    if first_decision == "approve":
+        assert result.status == "SUCCEEDED" and h.events.count("coder") == 1
+        with pytest.raises(SavedRunChangedError):
+            await cancel()
+    else:
+        assert result.status == "CANCELLED" and h.events == ["planner"]
+        assert await cancel() == result
+        with pytest.raises(SavedRunChangedError):
+            await approve()
+        assert await h.pipeline.continue_task(pending.task_id) == result
+
+
+async def test_corrupt_plan_cannot_be_approved_or_reported_as_pending(
+    repo: Path, tmp_path: Path
+) -> None:
+    h = Harness(repo, tmp_path / "reports")
+    paused = await h.pipeline.run("Change value", require_plan_approval=True)
+    plan = await pending_plan(paused, h.store)
+    assert plan is not None
+    h.store.path_for(plan.ref).write_text("{}")
+    with pytest.raises(CheckpointRecoveryError):
+        await h.pipeline.continue_task(paused.task_id, approval_token=plan.approval_token)
+    assert h.events == ["planner"] and h.runtime is None
+
+
 async def test_success_persists_cumulative_patch_and_lineage(repo: Path, tmp_path: Path) -> None:
     h = Harness(repo, tmp_path / "reports")
     # Dirty checkout must not contaminate the snapshot Planner sees.
@@ -251,7 +433,9 @@ async def test_cli_continuation_is_busy_until_worktree_removal(
                 contender.kill()
                 await contender.wait()
         assert contender.returncode == 1
-        assert stdout == b""
+        response = json.loads(stdout)
+        assert response["outcome"] == "FAILURE" and response["error"]["code"] == "busy"
+        assert response["task_id"] == published.task_id
         assert f"Task {published.task_id} is busy" in stderr.decode()
     finally:
         release.set()
