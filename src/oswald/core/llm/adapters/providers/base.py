@@ -21,11 +21,24 @@ class ProviderProfile:
     thinking_disable_extra_body: dict[str, Any] | None = None
     force_disable_thinking: bool = False
     api_key_env: str | None = None
+    fixed_temperature: float | None = None
+    fixed_temperature_prefixes: tuple[str, ...] = ()
 
     def matches(self, model: str) -> bool:
         """Return True if this profile applies to the given LiteLLM model identifier."""
         lowered = model.strip().lower()
         return any(lowered.startswith(prefix.lower()) for prefix in self.prefixes)
+
+    def resolve_temperature(self, model: str, requested: float) -> float:
+        """Return the temperature to send for this model, clamping fixed-temperature models."""
+        if self.fixed_temperature is None:
+            return requested
+        if not self.fixed_temperature_prefixes:
+            return self.fixed_temperature
+        lowered = model.strip().lower()
+        if any(lowered.startswith(prefix.lower()) for prefix in self.fixed_temperature_prefixes):
+            return self.fixed_temperature
+        return requested
 
     def extra_body(self, model: str, *, enable_thinking: bool = False) -> dict[str, Any] | None:
         """Return provider-specific extra_body kwargs (e.g., to disable thinking in tool loops)."""
