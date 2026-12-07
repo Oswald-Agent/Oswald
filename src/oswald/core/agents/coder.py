@@ -171,9 +171,11 @@ class CoderAgent:
 
         if input_data.spec.tasks:
             tasks_md = "\n".join(
-                f"{t.step}. [{t.action.upper()}] `{t.target_file}`: {t.description} ({t.details})"
+                f"{t.step}. [{t.action.upper()}] "
+                + (f"`{t.target_file}`: " if t.target_file is not None else "")
+                + f"{t.description} ({t.details})"
                 for t in input_data.spec.tasks
-                if not is_test_path(t.target_file)
+                if t.target_file is None or not is_test_path(t.target_file)
             )
             user_parts.append(f"## Planned Tasks\n{tasks_md}")
 

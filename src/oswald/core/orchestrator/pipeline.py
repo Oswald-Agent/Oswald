@@ -216,7 +216,10 @@ async def _resolve_execution_image_with_plan(
         if eco_key in by_name:
             matched_by_name[eco_key] = by_name[eco_key]
 
-    planned_paths = [*spec.target_files, *(task.target_file for task in spec.tasks)]
+    planned_paths = [
+        *spec.target_files,
+        *(task.target_file for task in spec.tasks if task.target_file is not None),
+    ]
     for raw_path in planned_paths:
         filename = Path(raw_path).name
         for eco in ecosystems:
