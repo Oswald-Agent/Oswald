@@ -157,9 +157,7 @@ def test_exact_exhaustion_rejects_dispatch_but_allows_recording_at_limit() -> No
 
 
 def test_missing_pricing_rejected_when_disallowed() -> None:
-    guard = TokenAndCostBudgetGuard(
-        BudgetConfig(max_cost_usd=1.0, allow_missing_pricing=False)
-    )
+    guard = TokenAndCostBudgetGuard(BudgetConfig(max_cost_usd=1.0, allow_missing_pricing=False))
     with pytest.raises(BudgetExceededError, match="missing pricing"):
         guard.record("task-noprice", prompt_tokens=10, completion_tokens=5, model="unknown")
 
