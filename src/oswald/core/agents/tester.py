@@ -73,6 +73,13 @@ class TesterInput(BaseModel):
     baseline_context: str = ""
 
 
+def _hash_workspace_files(files: dict[str, Any]) -> str:
+    """Return a deterministic SHA-256 digest of workspace file paths and hashes."""
+    return hashlib.sha256(
+        json.dumps(sorted((p, i.sha256) for p, i in files.items())).encode("utf-8")
+    ).hexdigest()
+
+
 @dataclass(frozen=True)
 class ExecutionLedgerEntry:
     """Immutable record of a test command execution within the workspace."""
@@ -699,11 +706,7 @@ class TesterAgent:
                         commands.append(command_result)
                         cmd_key = " ".join(command_result.command)
                         state = WorkspaceSnapshot.capture(self.workspace_root)
-                        workspace_hash = hashlib.sha256(
-                            json.dumps(
-                                sorted((p, i.sha256) for p, i in state.files.items())
-                            ).encode("utf-8")
-                        ).hexdigest()
+                        workspace_hash = _hash_workspace_files(state.files)
 
                         entry = ExecutionLedgerEntry(
                             command=command_result.command,
@@ -892,15 +895,13 @@ class TesterAgent:
 
         # Quantitative metrics parsed from the latest distinct command invocations
         # on the final workspace state (ignoring stale pre-edit exploratory runs).
-        latest_workspace_hash = execution_ledger[-1].workspace_hash if execution_ledger else None
+        final_workspace_hash = _hash_workspace_files(current)
         latest_by_command: dict[str, ExecutionLedgerEntry] = {}
         for entry in execution_ledger:
-            if entry.workspace_hash == latest_workspace_hash:
+            if entry.workspace_hash == final_workspace_hash:
                 latest_by_command[entry.command_str] = entry
 
-        latest_cmd_list = (
-            [e.result for e in latest_by_command.values()] if latest_by_command else commands
-        )
+        latest_cmd_list = [e.result for e in latest_by_command.values()]
         tests_run, tests_failed = self._extract_metrics(latest_cmd_list)
 
         # Detect flakiness: any command with conflicting exit codes on the same workspace hash
@@ -922,7 +923,7 @@ class TesterAgent:
         # 4. Final completion status must be COMPLETED.
         # 5. Tests were executed (tests_run > 0) with zero failures (tests_failed == 0).
         # 6. No flaky test commands with conflicting exit codes on identical workspace state.
-        has_commands = bool(commands)
+        has_commands = bool(latest_by_command)
         all_latest_clean = (
             has_commands
             and not is_flaky
