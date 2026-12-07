@@ -38,6 +38,13 @@ def create_llm_client(
         api_base=settings.llm_base_url,
         run_id=run_id,
         timeout_seconds=settings.llm_timeout_seconds,
+        min_request_interval_seconds=settings.llm_min_request_interval_seconds,
+        default_stream=settings.effective_stream(),
+        enable_thinking=settings.llm_enable_thinking,
+        default_max_tokens=settings.llm_max_tokens,
+        provider_api_keys=settings.provider_api_keys(),
+        use_profile_timeout="llm_timeout_seconds" not in settings.model_fields_set,
+        use_profile_interval="llm_min_request_interval_seconds" not in settings.model_fields_set,
         retry_config=RetryConfig(max_retries=settings.llm_max_retries),
     )
 

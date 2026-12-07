@@ -1392,3 +1392,43 @@ async def test_per_tool_circuit_breaker_trips_with_varying_arguments(workspace: 
     result = await TesterAgent(llm, sandbox, workspace).run(_input())
     assert not result.passed
     assert "Circuit breaker tripped" in result.content
+
+
+async def test_write_after_passing_test_run_invalidates_metrics(workspace: Path) -> None:
+    """Writing a test file after the last passing run invalidates stale pre-write metrics."""
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-1", workspace_path=workspace))
+    await sandbox.start()
+
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="run-1",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-m", "unittest"]},
+                )
+            ],
+        )
+    )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="write-1",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_extra.py",
+                        "content": "def test_unrun():\n    assert False\n",
+                    },
+                )
+            ],
+        )
+    )
+    llm.enqueue_text('{"status": "COMPLETED", "content": "Done"}')
+
+    result = await TesterAgent(llm, sandbox, workspace).run(_input())
+    assert not result.passed
+    assert result.tests_run == 0

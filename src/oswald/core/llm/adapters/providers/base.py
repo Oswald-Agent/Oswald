@@ -19,6 +19,7 @@ class ProviderProfile:
     default_stream: bool = False
     supports_prompt_caching: bool = False
     thinking_disable_extra_body: dict[str, Any] | None = None
+    force_disable_thinking: bool = False
     api_key_env: str | None = None
 
     def matches(self, model: str) -> bool:
@@ -29,6 +30,8 @@ class ProviderProfile:
     def extra_body(self, model: str, *, enable_thinking: bool = False) -> dict[str, Any] | None:
         """Return provider-specific extra_body kwargs (e.g., to disable thinking in tool loops)."""
         _ = model
-        if not enable_thinking and self.thinking_disable_extra_body is not None:
+        if (
+            self.force_disable_thinking or not enable_thinking
+        ) and self.thinking_disable_extra_body is not None:
             return dict(self.thinking_disable_extra_body)
         return None
