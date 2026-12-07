@@ -379,6 +379,7 @@ class ReviewerAgent:
                 candidate_paths,
                 target_files=spec.target_files,
                 permitted_test_files=test_results.test_files,
+                permitted_test_roots=test_results.test_roots,
             )
             if out_of_scope:
                 raise ValueError(

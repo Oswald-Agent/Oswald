@@ -86,15 +86,23 @@ def find_out_of_scope_paths(
     *,
     target_files: Iterable[str],
     permitted_test_files: Iterable[str] = (),
+    permitted_test_roots: Iterable[str] = (),
 ) -> list[str]:
     """Return sorted candidate paths that violate the spec and role scope policy.
 
     A path is permitted if it is in `target_files`, or if it is a non-protected
-    test file explicitly reported by Tester in `permitted_test_files`.
+    test file explicitly reported by Tester in `permitted_test_files` (either
+    recognized as a standard test path or located under a validated custom
+    test root in `permitted_test_roots`).
     """
     targets = {normalized for path in target_files if (normalized := normalize_repo_path(path))}
     reported_tests = {
         normalized for path in permitted_test_files if (normalized := normalize_repo_path(path))
+    }
+    reported_roots = {
+        normalized
+        for root in permitted_test_roots
+        if (normalized := normalize_repo_path(root)) and normalized != "."
     }
 
     violations: set[str] = set()
@@ -104,7 +112,14 @@ def find_out_of_scope_paths(
             continue
         if path in targets:
             continue
-        if path in reported_tests and is_test_related_path(path) and not is_protected_path(path):
+        under_custom_root = any(
+            path == root or path.startswith(f"{root}/") for root in reported_roots
+        )
+        if (
+            path in reported_tests
+            and not is_protected_path(path)
+            and (is_test_related_path(path) or under_custom_root)
+        ):
             continue
         violations.add(path)
 
