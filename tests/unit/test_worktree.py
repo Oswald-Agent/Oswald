@@ -409,7 +409,9 @@ async def test_export_patch_binary_and_text_roundtrip(
 
     patch_file = tmp_path / "final.patch"
     diff_result = await manager.export_patch("task-binary-roundtrip", patch_file)
-    assert "GIT binary patch" in diff_result.diff
+    assert "GIT binary patch" not in diff_result.diff
+    assert "Binary files" in diff_result.diff
+    assert b"GIT binary patch" in diff_result.patch_bytes
     assert patch_file.read_bytes() == diff_result.patch_bytes
 
     # Replay onto a fresh worktree at the pinned base commit
@@ -494,3 +496,31 @@ async def test_export_patch_rejects_unreplayable_patch(
             task_id="task-unreplayable",
         )
     await manager.remove_worktree("task-unreplayable")
+
+
+async def test_get_diff_rejects_unmerged_index_conflict(
+    manager: WorktreeManager, git_repo: Path
+) -> None:
+    """get_diff raises UnsupportedChangeError when the worktree has unmerged index stages."""
+    # Create a branch with a conflicting change on README.md
+    await manager._run_git(["checkout", "-b", "other"], cwd=git_repo)
+    (git_repo / "README.md").write_text("# Other Branch\nConflict line\n", encoding="utf-8")
+    await manager._run_git(["add", "README.md"], cwd=git_repo)
+    await manager._run_git(["commit", "-m", "Other change"], cwd=git_repo)
+    await manager._run_git(["checkout", "main"], cwd=git_repo)
+
+    ctx = await manager.create_worktree("task-unmerged")
+    (ctx.worktree_path / "README.md").write_text(
+        "# Task Branch\nDifferent line\n", encoding="utf-8"
+    )
+    await manager._run_git(["add", "README.md"], cwd=ctx.worktree_path)
+    await manager._run_git(["commit", "-m", "Task change"], cwd=ctx.worktree_path)
+
+    # Trigger an unresolved merge conflict in the task worktree
+    code, _, _ = await manager._run_git(["merge", "other"], cwd=ctx.worktree_path, check=False)
+    assert code != 0
+
+    with pytest.raises(UnsupportedChangeError, match="Unmerged conflict"):
+        await manager.get_diff("task-unmerged")
+
+    await manager.remove_worktree("task-unmerged")

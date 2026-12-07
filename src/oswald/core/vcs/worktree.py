@@ -270,6 +270,21 @@ class WorktreeManager:
                         target_base = base_meta_path.read_text(encoding="utf-8").strip()
         return target_base or "HEAD"
 
+    async def _check_unmerged_entries(self, task_id: str, worktree_path: Path) -> None:
+        """Fail before mutating the index if the worktree has unresolved merge conflicts."""
+        _, unmerged_bytes, _ = await self._run_git_bytes(
+            ["ls-files", "-u", "-z", "--", ".", *_DIFF_EXCLUDES],
+            cwd=worktree_path,
+        )
+        if unmerged_bytes:
+            first_entry = unmerged_bytes.split(b"\x00", 1)[0]
+            _, _, path_bytes = first_entry.partition(b"\t")
+            conflict_path = (path_bytes or first_entry).decode("utf-8", errors="replace")
+            raise UnsupportedChangeError(
+                f"Unmerged conflict at '{conflict_path}' for task '{task_id}'",
+                task_id=task_id,
+            )
+
     async def _validate_diff_inventory(
         self,
         task_id: str,
@@ -312,8 +327,14 @@ class WorktreeManager:
                     task_id=task_id,
                 )
 
-    async def get_diff(self, task_id: str, base_ref: str | None = None) -> DiffResult:
-        """Capture the binary-safe git diff and modified files list for a task.
+    async def get_diff(
+        self,
+        task_id: str,
+        base_ref: str | None = None,
+        *,
+        include_binary: bool = False,
+    ) -> DiffResult:
+        """Capture the git diff and modified files list for a task.
 
         Runs inside the task worktree. Uses `git add -N .` to ensure newly
         created untracked files are included in the diff. Compares against the
@@ -324,9 +345,13 @@ class WorktreeManager:
             task_id: Unique task identifier.
             base_ref: Optional explicit base commit/ref to diff against. If omitted,
                 uses the base commit the worktree was created with.
+            include_binary: When True, also capture raw `--binary` patch bytes in
+                `DiffResult.patch_bytes` for export, while keeping `DiffResult.diff`
+                free of large encoded binary payloads.
 
         Returns:
-            DiffResult containing unified diff text, raw patch bytes, and touched files.
+            DiffResult containing prompt-safe diff text, optional raw patch bytes,
+            and touched files.
         """
         self._validate_task_id(task_id)
         worktree_path = self.get_worktree_path(task_id)
@@ -338,6 +363,9 @@ class WorktreeManager:
 
         target_base = self._resolve_base_ref(task_id, base_ref)
 
+        # Check for unmerged index entries before git add -N can clear conflict stages
+        await self._check_unmerged_entries(task_id, worktree_path)
+
         # Intent-to-add so git diff includes newly added files, excluding internal/dependency dirs
         await self._run_git(
             ["add", "-N", "--", ".", *_DIFF_EXCLUDES],
@@ -347,11 +375,10 @@ class WorktreeManager:
 
         await self._validate_diff_inventory(task_id, worktree_path, target_base)
 
-        # Capture raw binary-safe diff against the base commit
-        _, patch_bytes, _ = await self._run_git_bytes(
+        # Capture prompt-safe text diff (omits encoded binary payloads)
+        _, text_diff_bytes, _ = await self._run_git_bytes(
             [
                 "diff",
-                "--binary",
                 "--no-ext-diff",
                 "--no-textconv",
                 target_base,
@@ -361,6 +388,22 @@ class WorktreeManager:
             ],
             cwd=worktree_path,
         )
+
+        patch_bytes = b""
+        if include_binary:
+            _, patch_bytes, _ = await self._run_git_bytes(
+                [
+                    "diff",
+                    "--binary",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    target_base,
+                    "--",
+                    ".",
+                    *_DIFF_EXCLUDES,
+                ],
+                cwd=worktree_path,
+            )
 
         # Capture file names with NUL delimiters to avoid path-quoting corruption
         _, name_bytes, _ = await self._run_git_bytes(
@@ -374,7 +417,7 @@ class WorktreeManager:
             and f.replace("\\", "/").split("/", 1)[0] not in _IGNORED_DIFF_PREFIXES
         ]
 
-        if files_changed and not patch_bytes:
+        if files_changed and not (patch_bytes if include_binary else text_diff_bytes):
             raise UnsupportedChangeError(
                 f"Changed files were detected without exportable patch content for task '{task_id}'",
                 task_id=task_id,
@@ -382,7 +425,7 @@ class WorktreeManager:
 
         return DiffResult(
             task_id=task_id,
-            diff=patch_bytes.decode("utf-8", errors="replace"),
+            diff=text_diff_bytes.decode("utf-8", errors="replace"),
             patch_bytes=patch_bytes,
             files_changed=files_changed,
         )
@@ -427,7 +470,7 @@ class WorktreeManager:
         base_ref: str | None = None,
     ) -> DiffResult:
         """Capture, verify against base, and write a binary-safe patch file."""
-        diff_result = await self.get_diff(task_id, base_ref=base_ref)
+        diff_result = await self.get_diff(task_id, base_ref=base_ref, include_binary=True)
         target_base = self._resolve_base_ref(task_id, base_ref)
         await self.verify_patch(target_base, diff_result.patch_bytes, task_id=task_id)
         await asyncio.to_thread(output_path.write_bytes, diff_result.patch_bytes)

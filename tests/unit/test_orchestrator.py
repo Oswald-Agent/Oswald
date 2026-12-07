@@ -1341,6 +1341,8 @@ async def test_orchestrator_binary_patch_roundtrip_on_base(repo: Path, tmp_path:
     assert result.status == "SUCCEEDED"
     assert Path(result.patch_path).exists()
     assert not Path(result.workspace_root).exists()
+    review_input = next(x for x in reversed(h.inputs) if isinstance(x, ReviewerInput))
+    assert "GIT binary patch" not in review_input.changes.diff
 
     replay_dir = tmp_path / "replay"
     await asyncio.to_thread(
