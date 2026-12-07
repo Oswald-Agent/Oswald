@@ -47,6 +47,9 @@ class DiffView(TextArea):
 
 class ReviewScreen(ModalScreen[tuple[int, int] | None]):
     BINDINGS: ClassVar[list[BindingType]] = [
+        # Textual decodes the terminal's Ctrl+H byte as Backspace.
+        Binding("ctrl+h,backspace", "focus_files", show=False, priority=True),
+        Binding("ctrl+l", "focus_diff", show=False, priority=True),
         Binding("a", "decide('accept')", show=False),
         Binding("r", "decide('reject')", show=False),
         Binding("u", "decide('reset')", show=False),
@@ -74,7 +77,7 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
     def compose(self) -> ComposeResult:
         yield Label("Oswald · Patch review", id="heading")
         repository = plain(self.session.review.repository)
-        target = Label(f"Repository  {repository}", id="review-repository", markup=False)
+        target = Label(f"Workspace  {repository}", id="review-repository", markup=False)
         target.tooltip = Text(repository)
         yield target
         with Horizontal(id="review-panes"):
@@ -94,7 +97,10 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
         with Horizontal(classes="review-actions"):
             yield self.back_button
             yield self.apply_button
-        yield Label("↑↓ Files · Tab Focus · PgUp/PgDn Diff · A/R/U Decide · Esc Back", id="hints")
+        yield Label(
+            "Ctrl+H Files · Ctrl+L Diff · ↑↓ Navigate · PgUp/PgDn Diff · A/R/U Decide · Esc Back",
+            id="hints",
+        )
 
     def on_mount(self) -> None:
         self.error_scroll.display = False
@@ -135,8 +141,11 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
             self.diff.scroll_home(animate=False)
 
     @on(OptionList.OptionSelected, "#review-files")
-    def _focus_diff(self) -> None:
+    def action_focus_diff(self) -> None:
         self.diff.focus()
+
+    def action_focus_files(self) -> None:
+        self.files.focus()
 
     def _refresh_controls(self) -> None:
         accepted = self.session.decisions.count(True)

@@ -339,10 +339,8 @@ async def test_real_agents_complete_and_correct(
             )
             assert final.state == "Succeeded" and final.report == initial.report
             assert final.patch and runtimes[0].config.image == "python:3.12-slim"
-            if folder:
-                assert final.review is None and "committed Git workspace" in final.review_error
-            else:
-                assert final.review is not None, final.review_error
+            assert final.review is not None, final.review_error
+            assert {file.destination for file in final.review.files} == {"app.py", "test_app.py"}
             assert not runtimes[0].config.network_disabled
             assert any(isinstance(e, AttemptProgress) and e.stage == "coder" for e in events)
             assert structlog.get_config() == previous_logging

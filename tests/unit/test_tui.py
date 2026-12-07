@@ -495,7 +495,6 @@ async def test_patch_review_keyboard_revisits_decisions_and_survives_reopening()
     app = OswaldApp(fake)
     async with app.run_test(size=(48, 17)) as pilot:
         await _type_request(app, pilot, "Generate changes")
-        await pilot.press("shift+tab", "enter")
         assert isinstance(app.screen, ReviewScreen)
         screen = app.screen
         assert screen.apply_button.disabled
@@ -507,9 +506,16 @@ async def test_patch_review_keyboard_revisits_decisions_and_survives_reopening()
         assert screen.diff.text.endswith("+last line\n")
         assert "[bold]new d" in screen.diff.text
         assert "\x1b" not in screen.diff.text
-        await pilot.press("enter", "pagedown")
+        await pilot.press("ctrl+l", "pagedown")
+        assert screen.diff.has_focus
         assert screen.diff.scroll_y > 0
-        await pilot.press("shift+tab", "home", "a", "down", "r", "down")
+        await pilot.press("ctrl+h", "up")
+        assert screen.files.has_focus
+        assert "c.py" in str(screen.title_line.content)
+        await pilot.press("ctrl+l", "backspace", "down")
+        assert screen.files.has_focus
+        assert "d.py" in str(screen.title_line.content)
+        await pilot.press("home", "a", "down", "r", "down")
         assert "c.py" in str(screen.title_line.content)
         assert "1 Accepted · 2 Rejected · 1 Pending" in str(screen.counts.content)
         assert screen.apply_button.disabled
@@ -537,7 +543,7 @@ async def test_patch_review_keyboard_revisits_decisions_and_survives_reopening()
         assert fake.review_calls == [("run", (True, False, True, False))]
         fake.review_release.set()
         await pilot.pause()
-        assert "Applied unstaged changes · 2 accepted · 2 rejected" in " ".join(_log(app).split())
+        assert "Applied changes · 2 accepted · 2 rejected" in " ".join(_log(app).split())
         await pilot.click(".patch-action")
         assert len(fake.review_calls) == 1
         assert not isinstance(app.screen, ReviewScreen)
@@ -549,7 +555,6 @@ async def test_patch_review_can_finish_with_every_file_rejected() -> None:
     app = OswaldApp(fake)
     async with app.run_test() as pilot:
         await _type_request(app, pilot, "Generate changes")
-        await pilot.click(".patch-action")
         await pilot.press("r", "down", "r", "down", "r", "down", "r")
         assert isinstance(app.screen, ReviewScreen)
         assert str(app.screen.apply_button.label) == "Finish review"

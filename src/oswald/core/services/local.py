@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from structlog.typing import EventDict
@@ -61,6 +62,7 @@ def _run_id(value: str) -> bool:
 class _PreparedReview:
     review: PatchReview
     base_commit: str
+    workspace_kind: Literal["git", "folder"]
     files: tuple[FilePatch, ...]
     digest: bytes
 
@@ -169,7 +171,13 @@ class LocalExecution:
                 request = await Orchestrator.read_request(report, result)
                 title = " ".join(request.request.splitlines()[0].split())[:120] or title
             if result.status == "SUCCEEDED":
-                unavailable = "This run already completed."
+                if (
+                    not result.patch_path
+                    or not (report / "final.patch").is_file()
+                    or result.cleanup_errors
+                    or run_id in self._completed_reviews
+                ):
+                    unavailable = "This run already completed."
             else:
                 self._validate_continuation(report, result)
                 if await self._questions(result):
@@ -386,10 +394,6 @@ class LocalExecution:
             files = parse_patch(data)
             if not files:
                 return None
-            if result.workspace_kind == "folder":
-                raise ExecutionError(
-                    "TUI patch application requires a committed Git workspace. See the saved final.patch."
-                )
             if not Path(result.repo_path).is_absolute() or not re.fullmatch(
                 r"(?:[0-9a-f]{40}|[0-9a-f]{64})", result.base_commit
             ):
@@ -407,7 +411,13 @@ class LocalExecution:
                     for file in files
                 ),
             )
-            return _PreparedReview(review, result.base_commit, files, hashlib.sha256(data).digest())
+            return _PreparedReview(
+                review,
+                result.base_commit,
+                result.workspace_kind,
+                files,
+                hashlib.sha256(data).digest(),
+            )
 
         data = await asyncio.to_thread(self._review_patch, result)
         prepared = await asyncio.to_thread(prepare, data)
@@ -457,7 +467,7 @@ class LocalExecution:
             result = await Orchestrator.read_run(report)
             if (
                 result.status != "SUCCEEDED"
-                or result.workspace_kind != "git"
+                or result.workspace_kind != prepared.workspace_kind
                 or result.cleanup_errors
                 or result.repo_path != prepared.review.repository
                 or result.base_commit != prepared.base_commit
@@ -483,16 +493,18 @@ class LocalExecution:
         output = self.options.output
         protected = output if output != repository and output.is_relative_to(repository) else report
         try:
+            baseline = folder_baseline(report) if prepared.workspace_kind == "folder" else None
             await apply_selected(
                 repository,
                 prepared.base_commit,
                 prepared.files,
                 decisions,
+                baseline=baseline,
                 protected=protected.relative_to(repository).as_posix()
                 if protected.is_relative_to(repository)
                 else None,
             )
-        except PatchError as exc:
+        except (PatchError, WorktreeError) as exc:
             raise ExecutionError(str(exc)) from exc
 
     async def _outcome(

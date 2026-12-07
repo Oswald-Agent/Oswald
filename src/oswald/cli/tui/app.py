@@ -58,7 +58,7 @@ class OswaldApp(App[None]):
         self._confirm_discard = False
         self._drafts: dict[str, Draft] = {}
         self._panel: QuestionPanel | None = None
-        self._reviews: dict[str, ReviewSession] = {}
+        self._reviews: dict[str, tuple[ReviewSession, Button]] = {}
         self._review_actions = VerticalScroll(id="review-results", can_focus=False)
         self._review_actions.display = False
 
@@ -191,7 +191,11 @@ class OswaldApp(App[None]):
             self.composer.prompt.disabled = False
             if self._exit_when_done:
                 self.exit()
-            elif self._panel is None and not self.log_view.has_focus:
+            elif (
+                self._panel is None
+                and not isinstance(self.screen, ReviewScreen)
+                and not self.log_view.has_focus
+            ):
                 self.composer.prompt.focus()
             self._refresh_status()
 
@@ -210,16 +214,17 @@ class OswaldApp(App[None]):
                 LogEvent(f"Patch review unavailable: {outcome.review_error}", "warning")
             )
         review = outcome.review
-        if outcome.state == "Succeeded" and review and review.run_id not in self._reviews:
-            self._reviews[review.run_id] = ReviewSession(review)
-            self.log_view.append(LogEvent("Pipeline succeeded. Generated changes await review."))
-            path_text = Text(f"Patch  {plain(outcome.patch)}\nReport  {plain(outcome.report)}")
-            paths = Label(path_text, classes="review-paths")
-            paths.tooltip = path_text
-            action = Button("Review patch", name=review.run_id, classes="patch-action")
-            self._review_actions.display = True
-            await self._review_actions.mount(Horizontal(action, paths, classes="review-result"))
-            self._review_actions.scroll_end(animate=False)
+        if outcome.state == "Succeeded" and review and not self._exit_when_done:
+            if review.run_id not in self._reviews:
+                path_text = Text(f"Patch  {plain(outcome.patch)}\nReport  {plain(outcome.report)}")
+                paths = Label(path_text, classes="review-paths")
+                paths.tooltip = path_text
+                action = Button("Review patch", name=review.run_id, classes="patch-action")
+                self._reviews[review.run_id] = ReviewSession(review), action
+                self._review_actions.display = True
+                await self._review_actions.mount(Horizontal(action, paths, classes="review-result"))
+                self._review_actions.scroll_end(animate=False)
+            self._open_review(review.run_id)
         if outcome.clarification and not self._exit_when_done:
             clarification = outcome.clarification
             draft = self._drafts.get(clarification.run_id)
@@ -232,13 +237,19 @@ class OswaldApp(App[None]):
 
     @on(Button.Pressed, ".patch-action")
     def _review_patch(self, event: Button.Pressed) -> None:
-        action = event.button
-        run_id = action.name
-        if self._execution_task is not None or self._panel is not None or run_id is None:
+        run_id = event.button.name
+        if (
+            run_id is not None
+            and run_id in self._reviews
+            and self._execution_task is None
+            and self._panel is None
+        ):
+            self._open_review(run_id)
+
+    def _open_review(self, run_id: str) -> None:
+        if isinstance(self.screen, ReviewScreen):
             return
-        session = self._reviews.get(run_id)
-        if session is None:
-            return
+        session, action = self._reviews[run_id]
 
         def reviewed(result: tuple[int, int] | None) -> None:
             if result is None:
@@ -248,7 +259,7 @@ class OswaldApp(App[None]):
             action.disabled = True
             action.label = "Review complete"
             message = (
-                f"Applied unstaged changes · {accepted} accepted · {rejected} rejected."
+                f"Applied changes · {accepted} accepted · {rejected} rejected."
                 if accepted
                 else f"Review complete · 0 accepted · {rejected} rejected."
             )
@@ -289,10 +300,12 @@ class OswaldApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "cancel_run":
             return self._execution_task is not None
+        if action == "focus_log" and isinstance(self.screen, ReviewScreen):
+            return False
         return super().check_action(action, parameters)
 
     def action_focus_log(self) -> None:
-        if isinstance(self.screen, (RunPicker, ReviewScreen)):
+        if isinstance(self.screen, RunPicker):
             return
         self.log_view.focus()
 
