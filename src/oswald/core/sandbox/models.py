@@ -48,8 +48,8 @@ class SandboxConfig(BaseModel):
         description="Whether container root filesystem is read-only",
     )
     network_disabled: bool = Field(
-        default=True,
-        description="Whether network access is completely disabled (--network none)",
+        default=False,
+        description="Whether network access is completely disabled from container start (--network none)",
     )
     user: str = Field(
         default_factory=_default_sandbox_user,

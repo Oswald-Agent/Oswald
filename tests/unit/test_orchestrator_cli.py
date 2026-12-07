@@ -193,9 +193,12 @@ async def test_cli_continue_forwards_clarification(tmp_path: Path) -> None:
         )
 
 
-@pytest.mark.parametrize("allow_network, expected_network_disabled", [(False, True), (True, False)])
+@pytest.mark.parametrize(
+    "allow_network, disable_network, expected_network_disabled",
+    [(False, False, False), (True, False, False), (False, True, True)],
+)
 async def test_cli_forwards_allow_network_to_orchestrator(
-    tmp_path: Path, allow_network: bool, expected_network_disabled: bool
+    tmp_path: Path, allow_network: bool, disable_network: bool, expected_network_disabled: bool
 ) -> None:
     args = argparse.Namespace(
         repo=str(tmp_path),
@@ -207,6 +210,7 @@ async def test_cli_forwards_allow_network_to_orchestrator(
         request="Test task",
         base_ref="HEAD",
         allow_network=allow_network,
+        disable_network=disable_network,
     )
     result = RunResult(task_id="abc", status="SUCCEEDED", stage="reviewer", reason="ok", attempts=1)
     with patch("oswald.core.services.runtime.Orchestrator") as pipeline:

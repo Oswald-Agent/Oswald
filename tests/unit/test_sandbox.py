@@ -48,7 +48,7 @@ def test_sandbox_config_defaults(tmp_path: Path) -> None:
     assert cfg.cpus == 2.0
     assert cfg.pids_limit == 512
     assert cfg.read_only_root is True
-    assert cfg.network_disabled is True
+    assert cfg.network_disabled is False
     assert cfg.user == expected_user
     assert cfg.tmpfs_mounts.get("/tmp") == "rw,nosuid,nodev,size=512m"  # noqa: S108
     assert cfg.max_head_bytes == 2 * 1024 * 1024

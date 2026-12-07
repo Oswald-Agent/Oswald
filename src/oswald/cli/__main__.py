@@ -17,7 +17,8 @@ def _options(args: argparse.Namespace) -> RuntimeOptions:
         output=Path(args.output),
         base_ref=getattr(args, "base_ref", None),
         image=args.image,
-        network_disabled=not getattr(args, "allow_network", False),
+        network_disabled=bool(getattr(args, "disable_network", False))
+        and not getattr(args, "allow_network", False),
         stage_timeout=args.stage_timeout,
         progress_interval=getattr(args, "progress_interval", 10),
         plan=args.plan,
@@ -78,7 +79,12 @@ def main() -> int:
     parser.add_argument(
         "--allow-network",
         action="store_true",
-        help="Allow outbound network access from sandbox container (default: offline / --network none)",
+        help="Allow outbound network access during dependency setup (default; container is isolated before coder/tester)",
+    )
+    parser.add_argument(
+        "--disable-network",
+        action="store_true",
+        help="Disable outbound network access from container start (--network none)",
     )
     parser.add_argument("--stage-timeout", type=float, default=1800)
     parser.add_argument(

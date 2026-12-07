@@ -59,16 +59,20 @@ async def test_real_docker_sandbox_lifecycle(tmp_path: Path) -> None:
         assert result.exit_code == 0
         assert "OSWALD SANDBOX ACTIVE" in result.stdout
 
-        # Verify network isolation (--network none blocks outbound connections)
-        net_result = await sb.exec_command(
-            [
-                "python",
-                "-c",
-                "import urllib.request; urllib.request.urlopen('http://example.com', timeout=2)",
-            ],
-            timeout_seconds=5.0,
-        )
-        assert net_result.exit_code != 0
+        # Dependency setup starts online by default, then agents run without networking.
+        interfaces = [
+            "python",
+            "-c",
+            "import socket; print(*[name for _, name in socket.if_nameindex()])",
+        ]
+        before = await sb.exec_command(interfaces)
+        assert before.exit_code == 0
+        assert set(before.stdout.split()) - {"lo"}
+
+        await sb.isolate_network()
+        after = await sb.exec_command(interfaces)
+        assert after.exit_code == 0
+        assert after.stdout.split() == ["lo"]
 
     # Ensure container is purged after context exit
     assert not await runtime.is_running()
