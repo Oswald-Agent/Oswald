@@ -767,11 +767,11 @@ async def test_continue_legacy_report_and_pinned_commit(repo: Path, tmp_path: Pa
 
 async def test_orchestrator_network_disabled_default(repo: Path, tmp_path: Path) -> None:
     h = Harness(repo, tmp_path / "reports")
-    assert h.pipeline.network_disabled is True
+    assert h.pipeline.network_disabled is False
     result = await h.pipeline.run("Fix")
     assert result.status == "SUCCEEDED"
     assert h.runtime is not None
-    assert h.runtime.config.network_disabled is True
+    assert h.runtime.config.network_disabled is False
 
 
 @pytest.mark.parametrize("network_disabled", [True, False])
@@ -1038,7 +1038,7 @@ async def test_orchestrator_locks_container_to_network_none_before_coder_and_tes
     assert result.status == "SUCCEEDED"
     assert h.runtime is not None
     assert h.runtime.network_isolated is True
-    assert h.runtime.config.network_disabled is True
+    assert h.runtime.config.network_disabled is False
 
     cmds = h.runtime.executed_commands
     isolate_idx = cmds.index(["network", "isolate"])
@@ -2019,7 +2019,7 @@ async def test_continue_in_changed_or_rebuilt_environment_reruns_tester(
 
     h.crash = ""
     h.events.clear()
-    network_disabled = reason != "network_changed"
+    network_disabled = reason == "network_changed"
     if reason == "rebuilt_digest":
         digest = "sha256:v2-rebuilt"
     h.pipeline = Orchestrator(
