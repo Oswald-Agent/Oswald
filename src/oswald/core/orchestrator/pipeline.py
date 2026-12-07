@@ -36,6 +36,7 @@ from oswald.core.artifacts.models import (
 )
 from oswald.core.artifacts.storage import ArtifactStore, compute_artifact_sha256
 from oswald.core.sandbox import (
+    SandboxError,
     default_manifest_registry,
     resolve_execution_image,
 )
@@ -226,6 +227,68 @@ def _format_python_requirement(package: str, version: str | None) -> str:
     if ver.startswith("^"):
         return _format_caret_requirement(package, ver[1:].strip())
     return f"{package}=={ver}"
+
+
+@dataclass(frozen=True)
+class _SetupAttempt:
+    """One command invocation within a dependency provisioning step."""
+
+    command: list[str]
+    env: dict[str, str] | None = None
+    timeout_seconds: float = 120.0
+
+
+async def _run_setup_attempts(
+    runtime: SandboxRuntime,
+    *,
+    ecosystem: str,
+    step: str,
+    attempts: Sequence[_SetupAttempt],
+    target: str | None = None,
+) -> None:
+    """Execute provisioning command attempts in order, raising SandboxError if all fail."""
+    logger = structlog.get_logger()
+    last_result: ExecResult | None = None
+    for index, attempt in enumerate(attempts):
+        result = await runtime.exec_command(
+            attempt.command,
+            timeout_seconds=attempt.timeout_seconds,
+            env=attempt.env,
+        )
+        if result.exit_code == 0:
+            return
+        last_result = result
+        detail = result.stderr.strip() or result.stdout.strip() or "no output captured"
+        if index < len(attempts) - 1:
+            logger.info(
+                "pipeline.dependency_setup.fallback",
+                ecosystem=ecosystem,
+                step=step,
+                attempt=index + 1,
+                exit_code=result.exit_code,
+                target=target,
+                error=detail[:200],
+            )
+
+    if last_result is None:
+        raise ValueError(f"No setup attempts provided for {ecosystem} {step}")
+
+    detail = last_result.stderr.strip() or last_result.stdout.strip() or "no output captured"
+    target_ctx = f" for '{target}'" if target else ""
+    attempts_ctx = f" after {len(attempts)} attempts" if len(attempts) > 1 else ""
+    logger.warning(
+        "pipeline.dependency_setup.failed",
+        ecosystem=ecosystem,
+        step=step,
+        exit_code=last_result.exit_code,
+        target=target,
+        error=detail[:200],
+    )
+    raise SandboxError(
+        f"Dependency setup failed during {step}{target_ctx} "
+        f"({ecosystem}){attempts_ctx} (exit {last_result.exit_code}): {detail[:500]}",
+        details=detail,
+    )
 
 
 async def _inspect_python_versions(
@@ -513,10 +576,11 @@ class Orchestrator:
         workspace_root: Path | None = None,
     ) -> None:
         """Execute dedicated setup turn installing dependencies strictly into workspace root."""
-        logger = structlog.get_logger()
         by_eco: dict[str, list[DependencySpec]] = {}
         for dep in dependencies:
-            by_eco.setdefault(dep.ecosystem.lower(), []).append(dep)
+            raw_eco = dep.ecosystem.lower().strip()
+            eco_key = _ECOSYSTEM_ALIASES.get(raw_eco, raw_eco)
+            by_eco.setdefault(eco_key, []).append(dep)
 
         manifest_reqs = Orchestrator._read_python_manifest_requirements(workspace_root)
         if manifest_reqs and "python" not in by_eco:
@@ -524,7 +588,12 @@ class Orchestrator:
 
         for eco_name, deps in by_eco.items():
             if eco_name == "python":
-                await runtime.exec_command(["python3", "-m", "venv", "/workspace/.venv"])
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="python",
+                    step="virtual environment creation",
+                    attempts=(_SetupAttempt(["python3", "-m", "venv", "/workspace/.venv"]),),
+                )
                 pkg_args = [_format_python_requirement(d.package, d.version) for d in deps]
                 seen_names = {d.package.split("[", 1)[0].strip().lower() for d in deps}
                 for req in manifest_reqs:
@@ -543,156 +612,183 @@ class Orchestrator:
                         seen_names.add(req_name)
                 if not pkg_args:
                     continue
-                install_cmd = [
-                    "/workspace/.venv/bin/pip",
-                    "install",
-                    "--only-binary",
-                    ":all:",
-                    "--cache-dir",
-                    "/tmp/pip-cache",  # noqa: S108
-                    "--find-links",
-                    "/host-cache/python",
-                    *pkg_args,
-                ]
-                res = await runtime.exec_command(install_cmd, timeout_seconds=300.0)
-                if res.exit_code != 0:
-                    logger.info(
-                        "pipeline.dependency_setup.fallback",
-                        ecosystem="python",
-                        error=res.stderr.strip()[:200],
-                    )
-                    fallback_cmd = [
-                        "/workspace/.venv/bin/pip",
-                        "install",
-                        "--no-index",
-                        "--find-links",
-                        "/host-cache/python",
-                        "--only-binary",
-                        ":all:",
-                        "--cache-dir",
-                        "/tmp/pip-cache",  # noqa: S108
-                        *pkg_args,
-                    ]
-                    fallback_res = await runtime.exec_command(fallback_cmd, timeout_seconds=300.0)
-                    if fallback_res.exit_code != 0:
-                        online_cmd = [
-                            "/workspace/.venv/bin/pip",
-                            "install",
-                            "--only-binary",
-                            ":all:",
-                            "--cache-dir",
-                            "/tmp/pip-cache",  # noqa: S108
-                            *pkg_args,
-                        ]
-                        online_res = await runtime.exec_command(online_cmd, timeout_seconds=300.0)
-                        if online_res.exit_code != 0:
-                            logger.warning(
-                                "pipeline.dependency_setup.failed",
-                                ecosystem="python",
-                                error=online_res.stderr.strip()[:200],
-                            )
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="python",
+                    step="package installation",
+                    target=", ".join(pkg_args),
+                    attempts=(
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                "--find-links",
+                                "/host-cache/python",
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--no-index",
+                                "--find-links",
+                                "/host-cache/python",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                    ),
+                )
 
-            elif eco_name in {"node", "javascript", "typescript", "npm"}:
+            elif eco_name == "node":
+                if not deps:
+                    continue
                 pkg_args = [
                     f"{d.package}@{d.version.strip()}"
                     if d.version and d.version.strip() not in {"*", "latest"}
                     else d.package
                     for d in deps
                 ]
-                install_cmd = [
-                    "npm",
-                    "install",
-                    "--ignore-scripts",
-                    "--no-audit",
-                    "--no-fund",
-                    "--cache",
-                    "/tmp/npm-cache",  # noqa: S108
-                    "--prefer-offline",
-                    *pkg_args,
-                ]
-                res = await runtime.exec_command(install_cmd)
-                if res.exit_code != 0:
-                    logger.info(
-                        "pipeline.dependency_setup.fallback",
-                        ecosystem="node",
-                        error=res.stderr.strip()[:200],
-                    )
-                    fallback_cmd = [
-                        "npm",
-                        "install",
-                        "--ignore-scripts",
-                        "--no-audit",
-                        "--no-fund",
-                        "--cache",
-                        "/host-cache/node",
-                        "--offline",
-                        *pkg_args,
-                    ]
-                    await runtime.exec_command(fallback_cmd)
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="node",
+                    step="package installation",
+                    target=", ".join(pkg_args),
+                    attempts=(
+                        _SetupAttempt(
+                            [
+                                "npm",
+                                "install",
+                                "--ignore-scripts",
+                                "--no-audit",
+                                "--no-fund",
+                                "--cache",
+                                "/tmp/npm-cache",  # noqa: S108
+                                "--prefer-offline",
+                                *pkg_args,
+                            ]
+                        ),
+                        _SetupAttempt(
+                            [
+                                "npm",
+                                "install",
+                                "--ignore-scripts",
+                                "--no-audit",
+                                "--no-fund",
+                                "--cache",
+                                "/host-cache/node",
+                                "--offline",
+                                *pkg_args,
+                            ]
+                        ),
+                    ),
+                )
 
             elif eco_name == "go":
                 go_env = {
                     "GOPATH": "/tmp/go",  # noqa: S108
                     "GOCACHE": "/tmp/go-cache",  # noqa: S108
                 }
+                if workspace_root is not None and not (workspace_root / "go.mod").is_file():
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="go",
+                        step="manifest initialization",
+                        target="go.mod",
+                        attempts=(_SetupAttempt(["go", "mod", "init", "app"], env=go_env),),
+                    )
+                offline_env = {
+                    **go_env,
+                    "GOPROXY": "file:///host-cache/go,direct",
+                    "GONOSUMDB": "*",
+                }
                 for d in deps:
                     target = f"{d.package}@{d.version}" if d.version else d.package
-                    res = await runtime.exec_command(["go", "get", target], env=go_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="go",
-                            target=target,
-                            error=res.stderr.strip()[:200],
-                        )
-                        offline_env = {
-                            **go_env,
-                            "GOPROXY": "file:///host-cache/go,direct",
-                            "GONOSUMDB": "*",
-                        }
-                        await runtime.exec_command(["go", "get", target], env=offline_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="go",
+                        step="package installation",
+                        target=target,
+                        attempts=(
+                            _SetupAttempt(["go", "get", target], env=go_env),
+                            _SetupAttempt(["go", "get", target], env=offline_env),
+                        ),
+                    )
 
             elif eco_name == "rust":
                 cargo_env = {
                     "CARGO_HOME": "/tmp/cargo",  # noqa: S108
                     "CARGO_TARGET_DIR": "/workspace/target",
                 }
+                if workspace_root is not None and not (workspace_root / "Cargo.toml").is_file():
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="rust",
+                        step="manifest initialization",
+                        target="Cargo.toml",
+                        attempts=(
+                            _SetupAttempt(["cargo", "init", "--name", "app"], env=cargo_env),
+                        ),
+                    )
                 for d in deps:
                     cmd = ["cargo", "add", d.package]
                     if d.version:
                         cmd.extend(["--version", d.version])
-                    res = await runtime.exec_command(cmd, env=cargo_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="rust",
-                            package=d.package,
-                            error=res.stderr.strip()[:200],
-                        )
-                        offline_cmd = [*cmd, "--offline"]
-                        await runtime.exec_command(offline_cmd, env=cargo_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="rust",
+                        step="package installation",
+                        target=d.package,
+                        attempts=(
+                            _SetupAttempt(cmd, env=cargo_env),
+                            _SetupAttempt([*cmd, "--offline"], env=cargo_env),
+                        ),
+                    )
 
             elif eco_name == "zig":
                 zig_env = {
                     "ZIG_GLOBAL_CACHE_DIR": "/tmp/zig-cache",  # noqa: S108
                     "ZIG_LOCAL_CACHE_DIR": "/workspace/.zig-cache",
                 }
+                fallback_env = {
+                    **zig_env,
+                    "ZIG_GLOBAL_CACHE_DIR": "/host-cache/zig",
+                }
                 for d in deps:
                     target = f"{d.package}@{d.version}" if d.version else d.package
                     cmd = ["zig", "fetch", "--save", target]
-                    res = await runtime.exec_command(cmd, env=zig_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="zig",
-                            target=target,
-                            error=res.stderr.strip()[:200],
-                        )
-                        fallback_env = {
-                            **zig_env,
-                            "ZIG_GLOBAL_CACHE_DIR": "/host-cache/zig",
-                        }
-                        await runtime.exec_command(cmd, env=fallback_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="zig",
+                        step="package installation",
+                        target=target,
+                        attempts=(
+                            _SetupAttempt(cmd, env=zig_env),
+                            _SetupAttempt(cmd, env=fallback_env),
+                        ),
+                    )
 
     async def _run(
         self, request: str, *, base_ref: str, previous: RunResult | None = None
