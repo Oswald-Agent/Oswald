@@ -15,7 +15,7 @@ import pytest
 
 from oswald.cli.__main__ import SavedPlanPlanner
 from oswald.core.agents.coder import CoderInput
-from oswald.core.agents.reviewer import ReviewerInput
+from oswald.core.agents.reviewer import ReviewerAgent, ReviewerInput
 from oswald.core.agents.tester import TesterInput
 from oswald.core.artifacts.models import (
     CodeChanges,
@@ -26,10 +26,12 @@ from oswald.core.artifacts.models import (
     TestResults,
 )
 from oswald.core.artifacts.storage import FileSystemArtifactStore
+from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.orchestrator import Agents, Orchestrator, PlannerInput
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.tools.coder.edit import edit_file
 from oswald.core.vcs.workspace import WorkspaceDiff
 
 
@@ -1290,3 +1292,179 @@ async def test_orchestrator_dependency_setup_preserves_version_operators(
     assert "fastapi>=0.109.0" in pip_cmd
     assert "pytest==7.4.0" in pip_cmd
     assert "fastapi==>=0.109.0" not in pip_cmd
+
+
+async def test_orchestrator_refreshes_review_changes_and_validates_tester_file_scope(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Tester-created tests appear in review_changes and pass without Coder edit authority."""
+    store = FileSystemArtifactStore(tmp_path / "reports")
+    reviewer_llm = FakeLLMClient()
+    reviewer_llm.enqueue_text(
+        json.dumps(
+            {
+                "verdict": "APPROVED",
+                "summary": "Approved with generated test",
+                "blocking_issues": [],
+                "content": "# Review\nLooks good.",
+            }
+        )
+    )
+    coder_denied_test_edit: list[bool] = []
+
+    def factory(root: Path, sandbox: object, diff: WorkspaceDiff) -> Agents:
+        async def plan(data: PlannerInput) -> PlanSpec:
+            return PlanSpec(
+                task_id=data.task_id,
+                summary="Update app",
+                target_files=["app.py"],
+                content="Update value in app.py",
+            )
+
+        async def code(data: CoderInput) -> CodeChanges:
+            # Verify Coder cannot edit the generated test path via target_files whitelist.
+            denied = edit_file(
+                root,
+                "tests/test_app.py",
+                old_str="",
+                new_str="assert True\n",
+                target_files_whitelist=data.spec.target_files,
+            )
+            coder_denied_test_edit.append(not denied.success)
+            (root / "app.py").write_text("value = 2\n")
+            return CodeChanges(
+                task_id=data.task_id,
+                summary="Updated app.py",
+                modified_files=["app.py"],
+                diff=await diff.diff_since_base(data.task_id),
+                content="Updated app.py",
+            )
+
+        async def test(data: TesterInput) -> TestResults:
+            (root / "tests").mkdir(exist_ok=True)
+            (root / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n")
+            return TestResults(
+                task_id=data.task_id,
+                passed=True,
+                exit_code=0,
+                tests_run=1,
+                tests_failed=0,
+                test_files=["tests/test_app.py"],
+                content="Test passed",
+                output="1 passed",
+            )
+
+        reviewer = ReviewerAgent(reviewer_llm, model="fake/reviewer")
+        return Agents(AsyncMock(run=plan), AsyncMock(run=code), AsyncMock(run=test), reviewer)
+
+    orchestrator = Orchestrator(
+        repo,
+        tmp_path / "reports",
+        store,
+        factory,
+        lambda cfg: FakeSandboxRuntime(cfg),
+    )
+    result = await orchestrator.run("Update app")
+
+    assert result.status == "SUCCEEDED"
+    assert coder_denied_test_edit == [True]
+    review_changes = await store.load_latest(result.task_id, "review_changes", CodeChanges)
+    assert review_changes is not None
+    assert "tests/test_app.py" in review_changes.diff
+    assert set(review_changes.modified_files) == {"app.py", "tests/test_app.py"}
+
+
+@pytest.fixture
+def repo_with_other(tmp_path: Path) -> Path:
+    root = tmp_path / "repo-with-other"
+    root.mkdir()
+    (root / "app.py").write_text("value = 1\n")
+    (root / "other.py").write_text("other = 1\n")
+    git = shutil.which("git") or "git"
+    for args in (
+        ["init", "-b", "main"],
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "test@example.com"],
+        ["add", "."],
+        ["commit", "-m", "fixture"],
+    ):
+        subprocess.run([git, *args], cwd=root, check=True, capture_output=True)  # noqa: S603
+    return root
+
+
+@pytest.mark.parametrize("mutation", ["add", "modify", "delete"])
+async def test_orchestrator_prevents_approval_on_out_of_scope_tester_mutation(
+    repo_with_other: Path, tmp_path: Path, mutation: str
+) -> None:
+    """Out-of-scope addition, modification, or deletion after Coder prevents approval."""
+    repo = repo_with_other
+
+    store = FileSystemArtifactStore(tmp_path / f"reports-{mutation}")
+    reviewer_llm = FakeLLMClient()
+    reviewer_llm.enqueue_text(
+        json.dumps(
+            {
+                "verdict": "APPROVED",
+                "summary": "Rubber-stamp attempt",
+                "blocking_issues": [],
+                "content": "# Review\nAttempted approval.",
+            }
+        )
+    )
+
+    def factory(root: Path, sandbox: object, diff: WorkspaceDiff) -> Agents:
+        async def plan(data: PlannerInput) -> PlanSpec:
+            return PlanSpec(
+                task_id=data.task_id,
+                summary="Update app",
+                target_files=["app.py"],
+                content="Update value in app.py",
+            )
+
+        async def code(data: CoderInput) -> CodeChanges:
+            (root / "app.py").write_text("value = 2\n")
+            return CodeChanges(
+                task_id=data.task_id,
+                summary="Updated app.py",
+                modified_files=["app.py"],
+                diff=await diff.diff_since_base(data.task_id),
+                content="Updated app.py",
+            )
+
+        async def test(data: TesterInput) -> TestResults:
+            if mutation == "add":
+                (root / "extra.py").write_text("sneaky = 1\n")
+            elif mutation == "modify":
+                (root / "other.py").write_text("other = 999\n")
+            elif mutation == "delete":
+                (root / "other.py").unlink()
+            (root / "test_app.py").write_text("assert True\n")
+            return TestResults(
+                task_id=data.task_id,
+                passed=True,
+                exit_code=0,
+                tests_run=1,
+                tests_failed=0,
+                test_files=["test_app.py"],
+                content="Test passed",
+                output="1 passed",
+            )
+
+        reviewer = ReviewerAgent(reviewer_llm, model="fake/reviewer")
+        return Agents(AsyncMock(run=plan), AsyncMock(run=code), AsyncMock(run=test), reviewer)
+
+    orchestrator = Orchestrator(
+        repo,
+        tmp_path / f"reports-{mutation}",
+        store,
+        factory,
+        lambda cfg: FakeSandboxRuntime(cfg),
+    )
+    result = await orchestrator.run(f"Update app ({mutation})")
+
+    assert result.status == "FAILED"
+    assert "outside the specification" in result.reason
+    review_changes = await store.load_latest(result.task_id, "review_changes", CodeChanges)
+    assert review_changes is not None
+    expected_extra = "extra.py" if mutation == "add" else "other.py"
+    assert expected_extra in review_changes.modified_files
