@@ -7,16 +7,17 @@ from textual import on
 from textual.app import ComposeResult
 from textual.containers import Grid, Vertical, VerticalScroll
 from textual.message import Message
-from textual.widgets import Button, Label, Static, TextArea
+from textual.widgets import Button, Label, Static
 
 from oswald.cli.tui.display import plain
+from oswald.cli.tui.editor import EditorDraft, WrappedEditor
 from oswald.core.services.interactive import Answer, Clarification
 
 
 @dataclass(slots=True)
 class Draft:
     clarification: Clarification
-    answers: dict[int, str] = field(default_factory=dict)
+    answers: dict[int, EditorDraft] = field(default_factory=dict)
 
 
 class QuestionPanel(Vertical):
@@ -36,7 +37,7 @@ class QuestionPanel(Vertical):
         self.review = False
         self.heading = Label(id="question-heading", markup=False)
         self.question = Static(id="question-text", markup=False)
-        self.answer = TextArea(id="answer", placeholder="Type your answer")
+        self.answer = WrappedEditor(id="answer", placeholder="Type your answer")
         self.back = Button("Back", id="question-back")
         self.next = Button("Next", id="question-next")
         self.skip = Button("Skip", id="question-skip")
@@ -60,7 +61,11 @@ class QuestionPanel(Vertical):
 
     def save_draft(self) -> None:
         if not self.review:
-            self.draft.answers[self.index] = self.answer.text.strip()
+            answer = self.answer.snapshot()
+            if answer.text.strip():
+                self.draft.answers[self.index] = answer
+            else:
+                self.draft.answers.pop(self.index, None)
 
     def _show_question(self) -> None:
         self.review = False
@@ -69,7 +74,7 @@ class QuestionPanel(Vertical):
             f"Clarification required · Question {self.index + 1} of {len(questions)}"
         )
         self.question.update(plain(questions[self.index], multiline=True))
-        self.answer.load_text(self.draft.answers.get(self.index, ""))
+        self.answer.restore(self.draft.answers.get(self.index, EditorDraft()))
         self.answer.display = True
         self.skip.display = True
         self.next.label = "Review answers" if self.index == len(questions) - 1 else "Next"
@@ -79,7 +84,7 @@ class QuestionPanel(Vertical):
 
     def _answers(self) -> tuple[Answer, ...]:
         return tuple(
-            Answer(question, self.draft.answers.get(index) or None)
+            Answer(question, answer.text if (answer := self.draft.answers.get(index)) else None)
             for index, question in enumerate(self.draft.clarification.questions)
         )
 
@@ -95,7 +100,7 @@ class QuestionPanel(Vertical):
         self.answer.display = False
         self.skip.display = False
         self.back.disabled = False
-        self.next.label = "Submit answers" if any(self.draft.answers.values()) else "Keep stopped"
+        self.next.label = "Submit answers" if self.draft.answers else "Keep stopped"
         self.next.focus()
         self.query_one(VerticalScroll).scroll_home(animate=False)
 
@@ -119,7 +124,7 @@ class QuestionPanel(Vertical):
         else:
             self.save_draft()
             if event.button is self.skip:
-                self.draft.answers[self.index] = ""
+                self.draft.answers.pop(self.index, None)
             if self.index == len(self.draft.clarification.questions) - 1:
                 self._show_review()
             else:

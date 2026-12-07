@@ -27,7 +27,8 @@ from oswald.core.services.interactive import (
 )
 
 _HELP = (
-    "Enter submits a task. In suggestions, ↑/↓ navigate, Tab or Enter selects, and Esc dismisses.",
+    "Enter submits a task. Shift+Enter adds a line.",
+    "In suggestions, ↑/↓ navigate, Tab or Enter selects, and Esc dismisses.",
     "Tab moves between controls. Focus the log to scroll with Page Up and Page Down.",
     "Ctrl+C cancels a run. Ctrl+Q exits after cleanup. Ctrl+L focuses the log.",
     "Clarification answers support multiple lines. Tab moves to Next, Back, Skip and Answer later.",
@@ -123,10 +124,12 @@ class OswaldApp(App[None]):
     async def _submit(self, event: Composer.Submitted) -> None:
         if self._execution_task is not None or self._panel is not None:
             return
-        self.composer.prompt.value = ""
+        self.composer.prompt.load_text("")
         if event.request != "/exit":
             self._confirm_discard = False
-        if event.request == "/exit":
+        if not event.is_command:
+            self._start(self.execution.submit(event.request, self._progress))
+        elif event.request == "/exit":
             await self.action_quit()
         elif event.request == "/resume":
             self._open_picker()
@@ -136,12 +139,10 @@ class OswaldApp(App[None]):
             for line in _HELP:
                 self.log_view.append(LogEvent(line))
             self.log_view.scroll_end(animate=False)
-        elif event.request.startswith("/"):
+        else:
             self.log_view.append(
                 LogEvent("Unknown command. Use /help for available commands.", "warning")
             )
-        else:
-            self._start(self.execution.submit(event.request, self._progress))
 
     @work(exclusive=True, exit_on_error=False)
     async def _open_picker(self) -> None:
@@ -268,7 +269,7 @@ class OswaldApp(App[None]):
     async def _answer_later(self) -> None:
         if self._panel is None:
             return
-        has_draft = any(self._panel.draft.answers.values())
+        has_draft = bool(self._panel.draft.answers)
         await self._close_questions()
         message = "Run saved. Reopen it with /resume."
         if has_draft:
@@ -311,9 +312,7 @@ class OswaldApp(App[None]):
             return
         if self._panel is not None:
             self._panel.save_draft()
-        if not self._confirm_discard and any(
-            any(draft.answers.values()) for draft in self._drafts.values()
-        ):
+        if not self._confirm_discard and any(draft.answers for draft in self._drafts.values()):
             self._confirm_discard = True
             self._refresh_status()
             return

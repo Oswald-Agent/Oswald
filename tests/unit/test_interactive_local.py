@@ -131,7 +131,7 @@ async def test_folder_launch_and_path_completion(tmp_path: Path, unborn: bool) -
         assert ("new.py", False) in app.composer.paths
         assert app.composer.suggestions.option_count == 1
         await pilot.press("tab")
-        assert app.composer.prompt.value == "@new.py "
+        assert app.composer.prompt.text == "@new.py "
     explicit = LocalExecution(RuntimeOptions(root, output, base_ref="missing"))
     with pytest.raises(ExecutionError, match=r"requires a Git repository|Cannot resolve Git base"):
         await explicit.submit("Check the folder", lambda event: None)
@@ -411,7 +411,7 @@ async def test_review_conflict_leaves_every_file_unchanged_and_can_retry(checkou
     with patch.object(execution, "submit", return_value=outcome):
         app = OswaldApp(execution)
         async with app.run_test() as pilot:
-            app.composer.prompt.value = "Generate changes"
+            app.composer.prompt.load_text("Generate changes")
             await pilot.press("enter")
             await pilot.click(".patch-action")
             assert isinstance(app.screen, ReviewScreen)

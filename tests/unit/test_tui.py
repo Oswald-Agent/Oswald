@@ -4,8 +4,9 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
+from textual import events
 from textual.pilot import Pilot
-from textual.widgets import Input, Static, TextArea
+from textual.widgets import Input, Static
 
 from oswald.cli.tui.app import OswaldApp
 from oswald.cli.tui.clarification import QuestionPanel
@@ -99,8 +100,8 @@ class FakeExecution:
 
 
 async def _type_request(app: OswaldApp, pilot: Pilot[None], request: str) -> None:
-    app.composer.prompt.value = request
-    app.composer.prompt.cursor_position = len(request)
+    app.composer.prompt.load_text(request)
+    app.composer.prompt.move_cursor(app.composer.prompt.document.end)
     await pilot.press("enter")
     await pilot.pause()
 
@@ -146,23 +147,138 @@ async def test_composer_suggestions_do_not_submit_and_replace_one_mention() -> N
     async with app.run_test() as pilot:
         await pilot.pause()
         composer = app.composer
-        composer.prompt.value = 'Check @src/m and @"docs/é no" for gaps'
-        composer.prompt.cursor_position = len("Check @src/m")
+        composer.prompt.load_text('Check @src/m and @"docs/é no" for gaps')
+        composer.prompt.move_cursor(composer.prompt.location_at(len("Check @src/m")))
         await pilot.pause()
         assert composer.suggestions.option_count == 1
         await pilot.press("tab")
-        assert composer.prompt.value == 'Check @src/main.py and @"docs/é no" for gaps'
-        composer.prompt.cursor_position = len('Check @src/main.py and @"docs/é no')
+        assert composer.prompt.text == 'Check @src/main.py and @"docs/é no" for gaps'
+        composer.prompt.move_cursor(
+            composer.prompt.location_at(len('Check @src/main.py and @"docs/é no'))
+        )
         await pilot.pause()
         await pilot.press("enter")
-        assert composer.prompt.value == 'Check @src/main.py and @"docs/é notes.md" for gaps'
+        assert composer.prompt.text == 'Check @src/main.py and @"docs/é notes.md" for gaps'
         assert fake.requests == []
-        composer.prompt.cursor_position = len(composer.prompt.value)
+        composer.prompt.move_cursor(composer.prompt.document.end)
         await pilot.press("enter")
         await pilot.pause()
         assert fake.requests == ['Check @src/main.py and @"docs/é notes.md" for gaps']
         assert "Patch  final.patch" in _log(app)
         assert "Report  report.json" in _log(app)
+
+
+async def test_prompt_wraps_and_submits_original_pasted_blocks() -> None:
+    fake = FakeExecution()
+    app = OswaldApp(fake)
+    async with app.run_test(size=(42, 20)) as pilot:
+        prompt = app.composer.prompt
+        assert prompt.size.height == 1
+        prefix = "Describe the changes to the service in enough detail."
+        prompt.load_text(prefix)
+        prompt.move_cursor(prompt.document.end)
+        await pilot.pause()
+        assert prompt.size.height == 2
+        assert prompt.max_scroll_x == 0
+
+        prompt.load_text(prefix * 20)
+        await pilot.pause()
+        assert prompt.size.height == 5
+        assert prompt.max_scroll_y > 0
+        prompt.load_text(prefix)
+        prompt.move_cursor(prompt.document.end)
+        await pilot.pause()
+
+        await pilot.press("shift+enter")
+        first = "a" * 401 + "\n"
+        second = "é" * 401 + "\n"
+        marker = f"[pasted text {len(first)} chars]"
+        for paste in (first, second):
+            app.post_message(events.Paste(paste))
+            await pilot.pause()
+        assert prompt.text == f"{prefix}\n{marker}{marker}"
+        assert prompt.size.height <= 5
+        assert app.log_view.size.height > prompt.size.height
+
+        await pilot.press("shift+left", "ctrl+x")
+        assert prompt.text == f"{prefix}\n{marker}"
+        assert app.clipboard == second
+        await pilot.press("ctrl+z", "ctrl+y", "ctrl+z")
+        assert prompt.text == f"{prefix}\n{marker}{marker}"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert fake.requests == [f"{prefix}\n{first}{second}"]
+        assert prompt.size.height == 1
+
+
+async def test_answer_wraps_and_restores_compact_paste_when_revisited() -> None:
+    fake = FakeExecution()
+    fake.outcome = Outcome("Awaiting clarification", clarification=QUESTIONS)
+    app = OswaldApp(fake)
+    async with app.run_test(size=(44, 20)) as pilot:
+        await _type_request(app, pilot, "Fix errors")
+        answer = app.query_one(QuestionPanel).answer
+        assert answer.size.height == 1
+        short = "Keep the original error, even when retries are enabled.\n"
+        app.post_message(events.Paste(short))
+        await pilot.pause()
+        assert answer.text == short
+        assert answer.size.height >= 2
+        assert answer.max_scroll_x == 0
+        large = "failure details\r\n" * 20
+        app.copy_to_clipboard(large)
+        await pilot.press("ctrl+v")
+        expected = f"{short}[pasted text {len(large)} chars]"
+        assert answer.text == expected
+        await pilot.click("#question-next")
+        await pilot.click("#question-back")
+        assert answer.text == expected
+        await pilot.click("#question-next")
+        await pilot.click("#question-skip")
+        await pilot.click("#question-next")
+        assert fake.continuations == [
+            (
+                "internal",
+                (
+                    Answer(QUESTIONS.questions[0], short + large),
+                    Answer(QUESTIONS.questions[1], None),
+                ),
+            )
+        ]
+
+
+async def test_multiline_input_keeps_cursor_visible_through_overflow_and_resize() -> None:
+    app = OswaldApp(FakeExecution())
+    async with app.run_test(size=(100, 54)) as pilot:
+        prompt = app.composer.prompt
+        for letter in "abcdefghijklmnop":
+            await pilot.press(letter, "shift+enter")
+            assert prompt.scrollable_content_region.contains(*prompt.cursor_screen_offset)
+        assert prompt.show_vertical_scrollbar
+        assert prompt.scrollable_content_region.height <= 6
+        assert not app.log_view.show_vertical_scrollbar
+
+        await pilot.resize_terminal(36, 12)
+        assert prompt.scrollable_content_region.contains(*prompt.cursor_screen_offset)
+        assert not app.log_view.show_vertical_scrollbar
+
+        for index in range(30):
+            app.log_view.append(LogEvent(f"Log line {index}"))
+        await pilot.pause()
+        assert app.log_view.show_vertical_scrollbar
+        log_scrollbar = app.log_view.vertical_scrollbar
+        editor_scrollbar = prompt.vertical_scrollbar
+        assert log_scrollbar.region.bottom <= prompt.region.y
+        assert editor_scrollbar.region.bottom < prompt.region.bottom
+        assert app.log_view.styles.scrollbar_color != prompt.styles.scrollbar_color
+
+        prompt.load_text("")
+        await pilot.pause()
+        assert not prompt.show_vertical_scrollbar
+        assert app.log_view.show_vertical_scrollbar
+        app.log_view.clear()
+        await pilot.pause()
+        assert not app.log_view.show_vertical_scrollbar
 
 
 async def test_slash_picker_keyboard_and_search() -> None:
@@ -172,7 +288,7 @@ async def test_slash_picker_keyboard_and_search() -> None:
         await pilot.press("slash")
         assert app.composer.suggestions.option_count == 3
         await pilot.press("down", "enter")
-        assert app.composer.prompt.value == "/help"
+        assert app.composer.prompt.text == "/help"
         await pilot.press("enter")
         assert "/resume" in _log(app)
         assert fake.requests == []
@@ -201,11 +317,13 @@ async def test_questions_review_partial_answers_and_repeated_questions() -> None
         assert "Awaiting clarification" in str(app.status_line.content)
         panel = app.query_one(QuestionPanel)
         assert "Question 1 of 2" in str(panel.heading.content)
-        app.query_one(TextArea).load_text("Report failures.\nKeep the original error.")
+        app.query_one(QuestionPanel).answer.load_text("Report failures.\nKeep the original error.")
         await pilot.click("#question-next")
         assert "Question 2 of 2" in str(panel.heading.content)
         await pilot.click("#question-back")
-        assert app.query_one(TextArea).text == "Report failures.\nKeep the original error."
+        assert (
+            app.query_one(QuestionPanel).answer.text == "Report failures.\nKeep the original error."
+        )
         await pilot.click("#question-next")
         await pilot.click("#question-skip")
         assert "Unanswered" in str(panel.query_one("#question-text", Static).content)
@@ -239,14 +357,14 @@ async def test_all_skipped_and_answer_later_reopens_draft() -> None:
         await _type_request(app, pilot, "/resume")
         await pilot.press("enter")
         await pilot.pause()
-        app.query_one(TextArea).load_text("Keep for later")
+        app.query_one(QuestionPanel).answer.load_text("Keep for later")
         await pilot.click("#question-later")
         await pilot.pause()
         assert "discarded when you exit" in _log(app)
         await _type_request(app, pilot, "/resume")
         await pilot.press("enter")
         await pilot.pause()
-        assert app.query_one(TextArea).text == "Keep for later"
+        assert app.query_one(QuestionPanel).answer.text == "Keep for later"
         assert fake.continuations == [("internal", ()), ("internal", ())]
         await pilot.press("ctrl+q")
         assert "discard draft answers" in str(app.hints.content)

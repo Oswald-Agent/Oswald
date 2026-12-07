@@ -12,10 +12,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Vertical
 from textual.message import Message
-from textual.widgets import Input, OptionList
+from textual.widgets import OptionList, TextArea
 from textual.widgets.option_list import Option
 
 from oswald.cli.tui.display import plain
+from oswald.cli.tui.editor import WrappedEditor
 
 COMMANDS = {
     "/resume": "Browse saved runs",
@@ -60,6 +61,8 @@ def _rank(path: str, query: str) -> tuple[int, int, int, str] | None:
 
 class Composer(Vertical):
     BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("enter", "submit", show=False, priority=True),
+        Binding("shift+enter", "new_line", show=False, priority=True),
         Binding("up", "suggestion_up", show=False, priority=True),
         Binding("down", "suggestion_down", show=False, priority=True),
         Binding("tab", "complete", show=False, priority=True),
@@ -67,9 +70,10 @@ class Composer(Vertical):
     ]
 
     class Submitted(Message):
-        def __init__(self, request: str) -> None:
+        def __init__(self, request: str, *, is_command: bool) -> None:
             super().__init__()
             self.request = request
+            self.is_command = is_command
 
     class PathSearchStarted(Message):
         pass
@@ -80,7 +84,7 @@ class Composer(Vertical):
         self._matches: list[str] = []
         self._mention: Mention | None = None
         self._dismissed: tuple[str, int] | None = None
-        self.prompt = Input(placeholder="Describe a task", id="task-input", select_on_focus=False)
+        self.prompt = WrappedEditor(placeholder="Describe a task", id="task-input")
         self.suggestions = OptionList(id="suggestions")
         self.suggestions.can_focus = False
 
@@ -93,7 +97,8 @@ class Composer(Vertical):
         self.watch(self.prompt, "selection", self.refresh_suggestions, init=False)
 
     def refresh_suggestions(self) -> None:
-        value, cursor = self.prompt.value, self.prompt.cursor_position
+        value = self.prompt.text
+        cursor = self.prompt.document_index(self.prompt.cursor_location)
         previous_mention = self._mention
         self._mention = active_mention(value, cursor)
         options = []
@@ -124,21 +129,28 @@ class Composer(Vertical):
         self.suggestions.display = bool(options)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in {"submit", "new_line"}:
+            return self.prompt.has_focus and not self.prompt.disabled
         if action in {"suggestion_up", "suggestion_down", "complete", "dismiss_suggestions"}:
             return bool(self._matches) and self.prompt.has_focus
         return super().check_action(action, parameters)
 
-    @on(Input.Changed)
+    @on(TextArea.Changed)
     def _changed(self) -> None:
         self.refresh_suggestions()
 
-    @on(Input.Submitted)
-    def _submitted(self, event: Input.Submitted) -> None:
-        event.stop()
-        if self._matches and event.value not in COMMANDS:
+    def action_submit(self) -> None:
+        if self._matches and self.prompt.text not in COMMANDS:
             self.action_complete()
-        elif value := event.value.strip():
-            self.post_message(self.Submitted(value))
+        else:
+            draft = self.prompt.snapshot()
+            if (value := draft.text).strip():
+                self.post_message(
+                    self.Submitted(value, is_command=draft.preview.lstrip().startswith("/"))
+                )
+
+    def action_new_line(self) -> None:
+        self.prompt.replace("\n", *self.prompt.selection, maintain_selection_offset=False)
 
     @on(OptionList.OptionSelected)
     def _selected(self, event: OptionList.OptionSelected) -> None:
@@ -152,7 +164,10 @@ class Composer(Vertical):
         self.suggestions.action_cursor_down()
 
     def action_dismiss_suggestions(self) -> None:
-        self._dismissed = (self.prompt.value, self.prompt.cursor_position)
+        self._dismissed = (
+            self.prompt.text,
+            self.prompt.document_index(self.prompt.cursor_location),
+        )
         self.refresh_suggestions()
 
     def action_complete(self) -> None:
@@ -161,7 +176,9 @@ class Composer(Vertical):
             return
         match = self._matches[index]
         if self._mention is None:
-            self.prompt.replace(match, 0, len(self.prompt.value))
+            self.prompt.replace(
+                match, (0, 0), self.prompt.document.end, maintain_selection_offset=False
+            )
         else:
             mention = self._mention
             path = (
@@ -169,11 +186,14 @@ class Composer(Vertical):
                 if any(char.isspace() or char == '"' for char in match)
                 else match
             )
-            suffix = self.prompt.value[mention.end :]
+            suffix = self.prompt.text[mention.end :]
             self.prompt.replace(
-                f"@{path}" + ("" if suffix.startswith(" ") else " "), mention.start, mention.end
+                f"@{path}" + ("" if suffix.startswith(" ") else " "),
+                self.prompt.location_at(mention.start),
+                self.prompt.location_at(mention.end),
+                maintain_selection_offset=False,
             )
             if suffix.startswith(" "):
-                self.prompt.cursor_position += 1
+                self.prompt.move_cursor_relative(columns=1)
         self.action_dismiss_suggestions()
         self.prompt.focus()
