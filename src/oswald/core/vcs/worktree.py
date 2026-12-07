@@ -22,7 +22,7 @@ from typing import Any
 
 import structlog
 
-from oswald.core.vcs.exceptions import UnsupportedChangeError, WorktreeError
+from oswald.core.vcs.exceptions import GitUnavailableError, UnsupportedChangeError, WorktreeError
 from oswald.core.vcs.models import DiffResult, WorktreeContext
 
 _TASK_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_\-\.]+$")
@@ -40,6 +40,63 @@ _IGNORED_DIFF_PREFIXES = (
     "__pycache__",
     ".pytest_cache",
 )
+
+
+async def run_git(
+    cwd: Path,
+    args: list[str],
+    *,
+    timeout_seconds: float | None = 30,
+    check: bool = True,
+    input_bytes: bytes | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    cmd = ["git", *args]
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=asyncio.subprocess.PIPE if input_bytes is not None else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        if await asyncio.to_thread(cwd.is_dir):
+            raise GitUnavailableError(
+                "Git is required to run tasks. Install git and retry."
+            ) from exc
+        raise WorktreeError(f"Workspace folder is unavailable: {cwd}") from exc
+    except OSError as exc:
+        raise WorktreeError(f"Failed to execute git process: {exc}") from exc
+
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            proc.communicate(input_bytes),
+            timeout=timeout_seconds,
+        )
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise WorktreeError(
+            f"Git command timed out after {timeout_seconds}s: {' '.join(cmd)}"
+        ) from exc
+
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    exit_code = proc.returncode if proc.returncode is not None else 1
+
+    if check and exit_code != 0:
+        raise WorktreeError(
+            f"Git command failed ({exit_code}): {' '.join(cmd)}\nStderr: {stderr.strip()}",
+            details=stderr.strip(),
+        )
+
+    return exit_code, stdout, stderr
 
 
 def _handle_rmtree_exc(func: Callable[[str], object], path: str, exc: BaseException) -> None:
@@ -80,6 +137,8 @@ class WorktreeManager:
         repo_path: Path,
         worktree_base_dir: Path | None = None,
         command_timeout_seconds: float = 30.0,
+        *,
+        git_env: dict[str, str] | None = None,
     ) -> None:
         self.repo_path = repo_path.resolve()
         if not (self.repo_path / ".git").exists():
@@ -92,6 +151,7 @@ class WorktreeManager:
 
         self.worktree_base_dir.mkdir(parents=True, exist_ok=True)
         self._timeout = command_timeout_seconds
+        self._git_env = git_env
         self._log = structlog.get_logger(component="vcs.worktree")
         self._active_contexts: dict[str, WorktreeContext] = {}
         self._active_procs: dict[Path, set[asyncio.subprocess.Process]] = {}
@@ -204,7 +264,7 @@ class WorktreeManager:
                 stdin=asyncio.subprocess.PIPE if input_bytes is not None else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=env,
+                env=self._git_env if env is None else env,
                 **spawn_kwargs,
             )
             self._track_proc(working_dir, proc)
@@ -228,6 +288,12 @@ class WorktreeManager:
             if proc is not None:
                 await self._terminate_git_process(proc, working_dir)
             raise
+        except FileNotFoundError as exc:
+            if await asyncio.to_thread(working_dir.is_dir):
+                raise GitUnavailableError(
+                    "Git is required to run tasks. Install git and retry."
+                ) from exc
+            raise WorktreeError(f"Workspace folder is unavailable: {working_dir}") from exc
         except OSError as exc:
             raise WorktreeError(f"Failed to execute git process: {exc}") from exc
         finally:
@@ -533,7 +599,8 @@ class WorktreeManager:
             return
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_index = Path(tmp_dir) / "verify.index"
-            env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
+            git_env = os.environ if self._git_env is None else self._git_env
+            env = {**git_env, "GIT_INDEX_FILE": str(tmp_index)}
             await self._run_git_bytes(
                 ["read-tree", base_ref],
                 cwd=self.repo_path,

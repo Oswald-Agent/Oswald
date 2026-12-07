@@ -12,6 +12,8 @@ from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 import structlog
+from filelock import FileLock
+from filelock import Timeout as LockTimeout
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from oswald.core.agents.coder import CoderInput
@@ -50,6 +52,13 @@ from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
 from oswald.core.tools.tester import hash_workspace_state
+from oswald.core.vcs.folder import (
+    create_folder_baseline,
+    folder_baseline,
+    private_git_env,
+    verify_folder_baseline,
+)
+from oswald.core.vcs.snapshot import Snapshot, resolve_snapshot
 from oswald.core.vcs.workspace import WorkspaceDiff, WorktreeWorkspaceDiff
 from oswald.core.vcs.worktree import WorktreeManager
 
@@ -106,7 +115,9 @@ class RunResult(BaseArtifact):
     cleanup_errors: list[str] = Field(default_factory=list)
     metrics: RunStats = Field(default_factory=RunStats)
     repo_path: str = ""
+    workspace_kind: Literal["git", "folder"] = "git"
     image: str = ""
+    network_disabled: bool = True
     resume_stage: str = ""
     findings: list[Finding] = Field(default_factory=list)
 
@@ -245,6 +256,14 @@ def _format_python_requirement(package: str, version: str | None) -> str:
     if ver.startswith("^"):
         return _format_caret_requirement(package, ver[1:].strip())
     return f"{package}=={ver}"
+
+
+class RunInUseError(ValueError):
+    """Another local invocation holds the continuation lock."""
+
+
+class SavedRunChangedError(ValueError):
+    """A saved report was replaced after a client inspected it."""
 
 
 @dataclass(frozen=True)
@@ -481,7 +500,7 @@ class Orchestrator:
     """Run one task with at most one correction, persisting before deleting resources.
 
     A private worktree parent avoids collisions with other WorktreeManager users.
-    No commits, pushes, or merges are performed. Reports live outside the worktree.
+    Source workspaces are left untouched. Reports live outside the worktree.
     """
 
     def __init__(
@@ -511,17 +530,13 @@ class Orchestrator:
         RunProgress("", interval=progress_interval)
         self.progress_interval = progress_interval
 
-    async def continue_task(
-        self,
-        task_id: str,
-        *,
-        image: str | None = None,
-        clarification: str | None = None,
-    ) -> RunResult:
-        """Restore a finished invocation and retry its unfinished stage, without replanning."""
-        if UUID(task_id).hex != task_id:
-            raise ValueError("Expected the task ID printed by the orchestrator")
-        report_dir = self.output_dir / task_id
+    @staticmethod
+    async def read_run(report_dir: Path) -> RunResult:
+        previous, _ = await Orchestrator._read_run(report_dir)
+        return previous
+
+    @staticmethod
+    async def _read_run(report_dir: Path) -> tuple[RunResult, str]:
         run_path = report_dir / "run.json"
         try:
             run_raw = await asyncio.to_thread(run_path.read_text, encoding="utf-8")
@@ -535,8 +550,72 @@ class Orchestrator:
             previous = RunResult.model_validate_json(run_raw)
         except (json.JSONDecodeError, ValidationError) as exc:
             raise CheckpointRecoveryError(f"Corrupted run report at {run_path}: {exc}") from exc
-        if previous.task_id != task_id:
+        if previous.task_id != report_dir.name:
             raise ValueError("Saved run belongs to another task")
+        return previous, run_raw
+
+    @staticmethod
+    async def read_request(report_dir: Path, previous: RunResult) -> PlannerInput:
+        request_path = report_dir / "request.json"
+        try:
+            request_raw = await asyncio.to_thread(request_path.read_text, encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise CheckpointRecoveryError(f"Missing saved request at {request_path}") from exc
+        except OSError as exc:
+            raise CheckpointRecoveryError(
+                f"Failed to read saved request at {request_path}: {exc}"
+            ) from exc
+        try:
+            data = PlannerInput.model_validate_json(request_raw)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise CheckpointRecoveryError(
+                f"Corrupted saved request at {request_path}: {exc}"
+            ) from exc
+        if data.task_id != previous.task_id or data.base_commit != previous.base_commit:
+            raise ValueError("Saved request does not match the run")
+        return data
+
+    async def continue_task(
+        self,
+        task_id: str,
+        *,
+        image: str | None = None,
+        clarification: str | None = None,
+        expected_report: RunResult | None = None,
+    ) -> RunResult:
+        """Restore a finished invocation and retry its unfinished stage, without replanning."""
+        if UUID(task_id).hex != task_id:
+            raise ValueError("Expected the task ID printed by the orchestrator")
+        report_dir = self.output_dir / task_id
+        if not report_dir.is_dir():
+            raise FileNotFoundError(f"Saved run directory missing: {report_dir}")
+        lock = FileLock(report_dir / ".continue.lock")
+        try:
+            lock.acquire(timeout=0)
+        except LockTimeout as exc:
+            raise RunInUseError("This saved run is already being continued") from exc
+        try:
+            return await self._continue(
+                report_dir,
+                image=image,
+                clarification=clarification,
+                expected_report=expected_report,
+            )
+        finally:
+            lock.release()
+
+    async def _continue(
+        self,
+        report_dir: Path,
+        *,
+        image: str | None,
+        clarification: str | None,
+        expected_report: RunResult | None,
+    ) -> RunResult:
+        task_id = report_dir.name
+        previous, run_raw = await self._read_run(report_dir)
+        if expected_report is not None and previous != expected_report:
+            raise SavedRunChangedError("The saved run has changed. Reopen it before continuing.")
         candidate_reports = await asyncio.to_thread(
             lambda: [
                 *sorted(report_dir.glob("run-candidate-*.json")),
@@ -556,23 +635,9 @@ class Orchestrator:
             return previous
         if previous.cleanup_errors:
             raise ValueError("Recover the retained workspace/cleanup errors before continuing")
-        request_path = report_dir / "request.json"
-        try:
-            request_raw = await asyncio.to_thread(request_path.read_text, encoding="utf-8")
-        except FileNotFoundError as exc:
-            raise CheckpointRecoveryError(f"Missing saved request at {request_path}") from exc
-        except OSError as exc:
-            raise CheckpointRecoveryError(
-                f"Failed to read saved request at {request_path}: {exc}"
-            ) from exc
-        try:
-            data = PlannerInput.model_validate_json(request_raw)
-        except (json.JSONDecodeError, ValidationError) as exc:
-            raise CheckpointRecoveryError(
-                f"Corrupted saved request at {request_path}: {exc}"
-            ) from exc
-        if data.task_id != task_id or data.base_commit != previous.base_commit:
-            raise ValueError("Saved request does not match the run")
+        data = await self.read_request(report_dir, previous)
+        if previous.workspace_kind == "folder":
+            await verify_folder_baseline(report_dir, data.base_commit)
         latest_refs_by_name: dict[str, ArtifactRef] = {}
         for ref in previous.artifacts:
             latest_refs_by_name[ref.name] = ref
@@ -604,8 +669,10 @@ class Orchestrator:
 
         return await self._run(request, base_ref=data.base_commit, previous=previous)
 
-    async def run(self, request: str, *, base_ref: str = "HEAD") -> RunResult:
-        return await self._run(request, base_ref=base_ref)
+    async def run(
+        self, request: str, *, base_ref: str | None = None, snapshot: Snapshot | None = None
+    ) -> RunResult:
+        return await self._run(request, base_ref=base_ref, snapshot=snapshot)
 
     @staticmethod
     def _read_python_manifest_requirements(workspace_root: Path | None) -> list[str]:
@@ -861,7 +928,12 @@ class Orchestrator:
                     )
 
     async def _run(
-        self, request: str, *, base_ref: str, previous: RunResult | None = None
+        self,
+        request: str,
+        *,
+        base_ref: str | None,
+        snapshot: Snapshot | None = None,
+        previous: RunResult | None = None,
     ) -> RunResult:
         if not request.strip():
             raise ValueError("Task request must not be blank")
@@ -882,6 +954,7 @@ class Orchestrator:
         workspace_restored = previous is None or not previous.patch_path
         start_attempt = max(previous.attempts, 1) if previous else 1
         repo_path = Path(previous.repo_path) if previous and previous.repo_path else self.repo_path
+        workspace_kind = previous.workspace_kind if previous else "git"
         # Explicit image override takes absolute precedence across all pipeline stages
         image = (
             self.image
@@ -991,7 +1064,32 @@ class Orchestrator:
                 if test_results_art or review_art:
                     findings = corrections(test_results_art, review_art)
             attempt = start_attempt if previous else 0
-            manager = WorktreeManager(repo_path, report_dir / "workspace")
+            if previous is None:
+                selected = (
+                    snapshot
+                    if snapshot is not None
+                    else await call(resolve_snapshot(repo_path, base_ref))
+                )
+                repo_path = selected.root
+                base_ref = selected.commit
+                worktree_repo = repo_path
+                if base_ref is None:
+                    workspace_kind = "folder"
+                    worktree_repo, folder_commit = await call(
+                        create_folder_baseline(repo_path, self.output_dir, report_dir)
+                    )
+                    base_ref = base_commit = folder_commit
+            else:
+                worktree_repo = (
+                    folder_baseline(report_dir) if workspace_kind == "folder" else repo_path
+                )
+            manager = WorktreeManager(
+                worktree_repo,
+                report_dir / "workspace",
+                git_env=private_git_env() if workspace_kind == "folder" else None,
+            )
+            if not base_ref:
+                raise ValueError("The run has no saved workspace baseline.")
             context = await call(manager.create_worktree(task_id, base_ref=base_ref))
             root = context.worktree_path
             base_commit = context.base_ref
@@ -1357,7 +1455,9 @@ class Orchestrator:
                 cleanup_errors=cleanup_errors,
                 metrics=progress.snapshot(),
                 repo_path=str(repo_path),
+                workspace_kind=workspace_kind,
                 image=image,
+                network_disabled=self.network_disabled,
                 resume_stage=resume_stage if stage in {"workspace", "sandbox"} else stage,
                 findings=findings,
             )
