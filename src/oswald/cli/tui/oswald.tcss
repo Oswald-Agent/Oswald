@@ -12,7 +12,17 @@ Screen {
     height: 1fr;
     min-height: 1;
     padding: 0 1;
+}
+
+#log, #question-scroll, #answer {
+    overflow-y: auto;
+    scrollbar-gutter: stable;
     scrollbar-size: 1 1;
+    scrollbar-background: $surface;
+}
+
+#log, #question-scroll {
+    scrollbar-color: $primary;
 }
 
 #input-area, #composer, #questions {
@@ -25,9 +35,22 @@ Screen {
     border: none;
 }
 
-#task-input, #answer, #run-search {
+#run-search {
     border: none;
     padding: 0 1;
+}
+
+#task-input, #answer {
+    padding: 0 1;
+    border: round $border-blurred;
+}
+
+#task-input {
+    margin: 0 1;
+}
+
+#task-input:focus, #answer:focus {
+    border: round $accent;
 }
 
 #hints, #status {
@@ -58,11 +81,14 @@ Screen {
 #question-scroll {
     height: auto;
     max-height: 5;
-    scrollbar-size: 1 1;
+    scrollbar-size-horizontal: 0;
 }
 
 #answer {
     height: 3;
+    overflow-x: hidden;
+    scrollbar-size-horizontal: 0;
+    scrollbar-color: $accent;
 }
 
 #question-actions {

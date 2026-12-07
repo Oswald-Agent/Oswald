@@ -49,14 +49,21 @@ class ExecutionLog(RichLog):
 
 def status(project: Project, state: str, attempt: AttemptProgress | None) -> Text:
     result = Text()
-    result.append(plain(f"{project.name} | {project.reference}"), style="dim")
-    result.append(" | ")
+    result.append(plain(project.name), style="bold bright_cyan")
+    result.append(" | ", style="dim")
+    result.append(plain(project.reference), style="bright_magenta")
+    result.append(" | ", style="dim")
     active = attempt is not None and state == attempt.stage.title()
     result.append(
         state,
-        style=_AGENT_COLORS[attempt.stage] if attempt and active else _STATE_COLORS.get(state),
+        style=_AGENT_COLORS[attempt.stage]
+        if attempt and active
+        else _STATE_COLORS.get(state, "cyan"),
     )
     incoming = f"{attempt.tokens_in:,}" if attempt and attempt.tokens_in is not None else "—"
     outgoing = f"{attempt.tokens_out:,}" if attempt and attempt.tokens_out is not None else "—"
-    result.append(f" | ↑ {incoming} | ↓ {outgoing}", style="dim")
+    result.append(" | ", style="dim")
+    result.append(f"↑ {incoming}", style="bright_blue")
+    result.append(" | ", style="dim")
+    result.append(f"↓ {outgoing}", style="bright_green")
     return result
