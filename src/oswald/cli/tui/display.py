@@ -1,6 +1,10 @@
-"""Plain-text rendering and bounded, scrollable execution logs."""
+"""Plain-text rendering and the session transcript."""
+
+from bisect import bisect_right
+from typing import Self
 
 from rich.text import Text
+from textual.events import Resize
 from textual.widgets import RichLog
 
 from oswald.core.services.interactive import AttemptProgress, LogEvent, Project, Stage
@@ -30,10 +34,77 @@ def plain(value: str, *, multiline: bool = False, tabs: bool = False) -> str:
 
 class ExecutionLog(RichLog):
     def __init__(self) -> None:
-        super().__init__(id="log", max_lines=500, min_width=1, wrap=True, auto_scroll=False)
+        super().__init__(id="log", min_width=1, wrap=True, auto_scroll=False)
+        self._entries: list[Text] = []
+        self._entry_rows: list[int] = []
+        self._wrap_width = 0
 
     def on_mount(self) -> None:
         self.anchor()
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        # ScrollView's watcher redraws the lines but skips Widget's anchor check.
+        self._check_anchor()
+
+    def on_resize(self, event: Resize) -> None:
+        if event.size.width:
+            self.call_after_refresh(self._rewrap)
+
+    def _at_bottom(self) -> bool:
+        bottom = self.max_scroll_y
+        # An upward scroll animation may have been requested before the viewport moves.
+        return self.scroll_y >= bottom and self.scroll_target_y >= bottom
+
+    def _rewrap(self) -> None:
+        width = self.scrollable_content_region.width
+        if not width or width == self._wrap_width:
+            return
+
+        at_bottom = self._at_bottom()
+        top = self.scroll_offset.y
+        entry = bisect_right(self._entry_rows, top) - 1
+        row_in_entry = top - self._entry_rows[entry] if entry >= 0 else 0
+
+        self._wrap_width = width
+        super().clear()
+        self._entry_rows.clear()
+        for text in self._entries:
+            self._write_entry(text)
+
+        if at_bottom:
+            self.scroll_end(animate=False, immediate=True, x_axis=False)
+        elif entry >= 0:
+            next_row = (
+                self._entry_rows[entry + 1]
+                if entry + 1 < len(self._entry_rows)
+                else len(self.lines)
+            )
+            row = min(self._entry_rows[entry] + row_in_entry, next_row - 1)
+            self.scroll_to(x=0, y=row, animate=False)
+
+    def clear(self) -> Self:
+        self._entries.clear()
+        self._entry_rows.clear()
+        return super().clear()
+
+    def _write_entry(self, text: Text) -> None:
+        self._entry_rows.append(len(self.lines))
+        self.write(text, width=self._wrap_width)
+
+    def _append(self, text: Text) -> None:
+        self._entries.append(text)
+        if self._wrap_width:
+            if self._at_bottom():
+                # A no-op scroll at the bottom can release Textual's anchor without moving it.
+                self.scroll_end(animate=False, immediate=True, x_axis=False)
+            self._write_entry(text)
+
+    def append_task(self, request: str) -> None:
+        task = Text()
+        task.append("You", style="bold bright_cyan")
+        task.append("\n" + plain(request, multiline=True, tabs=True))
+        self._append(task)
 
     def append(self, event: LogEvent) -> None:
         line = Text()
@@ -44,7 +115,7 @@ class ExecutionLog(RichLog):
                 event.level.upper() + "  ", style="red" if event.level == "error" else "yellow"
             )
         line.append(plain(event.text[:4096]))
-        self.write(line)
+        self._append(line)
 
 
 def status(project: Project, state: str, attempt: AttemptProgress | None) -> Text:

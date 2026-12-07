@@ -128,6 +128,7 @@ class OswaldApp(App[None]):
         if event.request != "/exit":
             self._confirm_discard = False
         if not event.is_command:
+            self.log_view.append_task(event.request)
             self._start(self.execution.submit(event.request, self._progress))
         elif event.request == "/exit":
             await self.action_quit()
@@ -138,7 +139,6 @@ class OswaldApp(App[None]):
                 self.log_view.append(LogEvent(f"{command}  {description}"))
             for line in _HELP:
                 self.log_view.append(LogEvent(line))
-            self.log_view.scroll_end(animate=False)
         else:
             self.log_view.append(
                 LogEvent("Unknown command. Use /help for available commands.", "warning")
@@ -191,7 +191,7 @@ class OswaldApp(App[None]):
             self.composer.prompt.disabled = False
             if self._exit_when_done:
                 self.exit()
-            elif self._panel is None:
+            elif self._panel is None and not self.log_view.has_focus:
                 self.composer.prompt.focus()
             self._refresh_status()
 
@@ -253,7 +253,6 @@ class OswaldApp(App[None]):
                 else f"Review complete · 0 accepted · {rejected} rejected."
             )
             self.log_view.append(LogEvent(message))
-            self.log_view.scroll_end(animate=False)
             self.composer.prompt.focus()
 
         self.push_screen(ReviewScreen(session, self.execution), reviewed)

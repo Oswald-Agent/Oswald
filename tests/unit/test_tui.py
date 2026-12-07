@@ -43,6 +43,7 @@ class FakeExecution:
         self.review_release = asyncio.Event()
         self.review_release.set()
         self.sink: ProgressSink | None = None
+        self.run_logs: tuple[LogEvent, ...] = ()
         self.outcome = Outcome("Succeeded", "report.json", "final.patch")
         self.resume_outcome = Outcome("Awaiting clarification", clarification=QUESTIONS)
         self.saved_runs = (
@@ -79,6 +80,8 @@ class FakeExecution:
         self.requests.append(request)
         self.sink = progress
         self.started.set()
+        for log in self.run_logs:
+            progress(log)
         if self.block:
             try:
                 await asyncio.Future[None]()
@@ -370,25 +373,94 @@ async def test_all_skipped_and_answer_later_reopens_draft() -> None:
         assert "discard draft answers" in str(app.hints.content)
 
 
-async def test_log_retention_and_reading_history() -> None:
+async def test_transcript_keeps_tasks_and_logs_in_submission_order() -> None:
     fake = FakeExecution()
     app = OswaldApp(fake)
-    async with app.run_test(size=(45, 15)) as pilot:
+    long_line = "A long task line with enough words to wrap in a narrow terminal."
+    first = f"First task\n  Keep [markup] literal.\n{long_line}"
+    async with app.run_test(size=(48, 18)) as pilot:
+        fake.run_logs = (LogEvent("first progress", stage="planner"),)
+        await _type_request(app, pilot, first)
+        assert app.composer.prompt.text == ""
+        await app.workers.wait_for_complete()
+
+        fake.run_logs = (LogEvent("second progress", stage="coder"),)
+        fake.outcome = Outcome("Failed", detail="Could not complete the second task.")
+        await _type_request(app, pilot, "Second task")
+        assert app.composer.prompt.text == ""
+        await app.workers.wait_for_complete()
+
+        transcript = _log(app)
+        assert fake.requests == [first, "Second task"]
+        assert "You\nFirst task\n  Keep [markup] literal." in transcript
+        assert long_line not in transcript
+        assert long_line in " ".join(transcript.split())
+        assert (
+            transcript.index("First task")
+            < transcript.index("first progress")
+            < transcript.index("Succeeded")
+            < transcript.index("You\nSecond task")
+            < transcript.index("second progress")
+            < transcript.index("Could not complete the second task.")
+        )
+
+
+async def test_transcript_follows_only_at_bottom_and_keeps_cancelled_tasks() -> None:
+    fake = FakeExecution()
+    fake.block = True
+    fake.release_cleanup.set()
+    app = OswaldApp(fake)
+    async with app.run_test(size=(56, 20)) as pilot:
+        await _type_request(
+            app, pilot, "Watch the live transcript.\n" + "Wrap this text after resize. " * 5
+        )
+        assert fake.sink is not None
+        log = app.log_view
         for index in range(60):
-            app.log_view.append(LogEvent(f"message {index:03d}"))
+            fake.sink(LogEvent(f"message {index:03d}"))
         await pilot.pause()
-        assert app.log_view.is_vertical_scroll_end
+        assert log.is_vertical_scroll_end
+
         await pilot.press("ctrl+l", "pageup")
         await pilot.pause()
-        assert not app.log_view.is_vertical_scroll_end
-        before = app.log_view.scroll_y
-        app.log_view.append(LogEvent("still reading"))
+        assert not log.is_vertical_scroll_end
+        before = log.scroll_y
+        top_line = log.lines[log.scroll_offset.y].text
+        for index in range(5):
+            fake.sink(LogEvent(f"while reading {index}"))
         await pilot.pause()
-        assert app.log_view.scroll_y == before
+        assert log.scroll_y == before
+
+        first_message_row = next(
+            i for i, line in enumerate(log.lines) if line.text == "message 000"
+        )
+        await pilot.resize_terminal(36, 19)
+        assert log.lines[first_message_row].text != "message 000"
+        assert log.lines[log.scroll_offset.y].text == top_line
+        assert not log.is_vertical_scroll_end
+        await pilot.press("pagedown", "pagedown")
+        await pilot.pause()
+        assert log.is_vertical_scroll_end
+
+        await pilot.press("down")  # Scrolling down at the bottom keeps following enabled.
         for index in range(501):
-            app.log_view.append(LogEvent(f"new {index:03d}"))
-        assert len(app.log_view.lines) == 500
-        assert "message 000" not in _log(app)
+            fake.sink(LogEvent(f"new {index:03d}"))
+        await pilot.pause()
+        assert log.is_vertical_scroll_end
+        assert "message 000" in _log(app)
+        await pilot.resize_terminal(56, 20)
+        assert log.is_vertical_scroll_end
+
+        log.post_message(events.MouseScrollUp(log, 1, 1, 0, 0, 0, False, False, False))
+        await pilot.pause()
+        assert not log.is_vertical_scroll_end
+        before = log.scroll_y
+        await pilot.press("ctrl+c")
+        await app.workers.wait_for_complete()
+        assert log.scroll_y == before
+        assert log.has_focus
+        assert "You\nWatch the live transcript." in _log(app)
+        assert _log(app).endswith("Cancelled")
 
 
 def _review_outcome() -> Outcome:
