@@ -7,13 +7,16 @@ Architecture Rules:
 """
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import os
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from oswald.core.artifacts.models import ArtifactRef, Provenance
 
@@ -24,6 +27,80 @@ class ArtifactNotFoundError(FileNotFoundError):
 
 class ArtifactConcurrencyError(ValueError):
     """Raised when expected_parent does not match latest artifact version."""
+
+
+class ArtifactCorruptionError(ValueError):
+    """Raised when a saved artifact payload or lineage fails integrity verification."""
+
+
+def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write text to ``path`` via a same-directory temp file, fsync, and replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content.encode(encoding))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _compute_canonical_dict_sha256(data: dict[str, object]) -> str:
+    """Compute SHA-256 of a JSON object excluding ``created_at``."""
+    normalized = dict(data)
+    normalized.pop("created_at", None)
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _verify_payload_integrity[T: BaseModel](
+    raw_text: str,
+    ref: ArtifactRef,
+    model_cls: type[T],
+    *,
+    location: str,
+) -> T:
+    """Validate JSON shape and verify the payload hash against ``ref.sha256``."""
+    try:
+        raw_data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ArtifactCorruptionError(
+            f"Corrupted artifact JSON for ({ref.task_id}, {ref.name}) v{ref.version} at {location}: {exc}"
+        ) from exc
+    if not isinstance(raw_data, dict):
+        raise ArtifactCorruptionError(
+            f"Corrupted artifact payload for ({ref.task_id}, {ref.name}) v{ref.version} at {location}: expected JSON object"
+        )
+    try:
+        artifact = model_cls.model_validate(raw_data)
+    except ValidationError as exc:
+        raise ArtifactCorruptionError(
+            f"Artifact schema validation failed for ({ref.task_id}, {ref.name}) v{ref.version} at {location}: {exc}"
+        ) from exc
+
+    raw_sha = _compute_canonical_dict_sha256(raw_data)
+    model_sha = compute_artifact_sha256(artifact)
+    if raw_sha != ref.sha256 and model_sha != ref.sha256:
+        raise ArtifactCorruptionError(
+            f"Artifact payload hash mismatch for ({ref.task_id}, {ref.name}) v{ref.version} at {location}: "
+            f"expected {ref.sha256[:12]}, got {raw_sha[:12]}"
+        )
+    artifact_task_id = getattr(artifact, "task_id", ref.task_id)
+    if artifact_task_id != ref.task_id:
+        raise ArtifactCorruptionError(
+            f"Artifact task_id mismatch for ({ref.task_id}, {ref.name}) v{ref.version} at {location}: "
+            f"found '{artifact_task_id}'"
+        )
+    return artifact
 
 
 def compute_artifact_sha256(artifact: BaseModel) -> str:
@@ -147,7 +224,12 @@ class InMemoryArtifactStore:
             raise ArtifactNotFoundError(
                 f"Artifact version {ref.version} ({ref.sha256[:8]}) not found for ({ref.task_id}, {ref.name})"
             )
-        return model_cls.model_validate_json(self._by_ref[ref_key])
+        return _verify_payload_integrity(
+            self._by_ref[ref_key],
+            ref,
+            model_cls,
+            location=f"in-memory ({ref.task_id}, {ref.name}, v{ref.version})",
+        )
 
     async def load_latest[T: BaseModel](self, task_id: str, name: str, model_cls: type[T]) -> T:
         lat = await self.latest(task_id, name)
@@ -186,16 +268,42 @@ class FileSystemArtifactStore:
         if not lineage_file.is_file():
             return []
         try:
-            return json.loads(lineage_file.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
-        except (json.JSONDecodeError, OSError):
-            return []
+            raw = lineage_file.read_text(encoding="utf-8")
+            entries = json.loads(raw)
+        except (json.JSONDecodeError, OSError) as exc:
+            raise ArtifactCorruptionError(
+                f"Corrupted lineage metadata for ({task_id}, {name}) at {lineage_file}: {exc}"
+            ) from exc
+        if not isinstance(entries, list):
+            raise ArtifactCorruptionError(
+                f"Corrupted lineage metadata for ({task_id}, {name}) at {lineage_file}: expected a JSON list"
+            )
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or "ref" not in entry:
+                raise ArtifactCorruptionError(
+                    f"Corrupted lineage entry #{index + 1} for ({task_id}, {name}) at {lineage_file}"
+                )
+            try:
+                ref = ArtifactRef.model_validate(entry["ref"])
+            except ValidationError as exc:
+                raise ArtifactCorruptionError(
+                    f"Invalid lineage reference #{index + 1} for ({task_id}, {name}) at {lineage_file}: {exc}"
+                ) from exc
+            if ref.task_id != task_id or ref.name != name:
+                raise ArtifactCorruptionError(
+                    f"Mismatched lineage reference #{index + 1} at {lineage_file}: "
+                    f"expected ({task_id}, {name}), found ({ref.task_id}, {ref.name})"
+                )
+        return entries
 
     def _write_lineage_sync(
         self, task_id: str, name: str, entries: list[dict[str, object]]
     ) -> None:
-        lineage_file = self._lineage_path(task_id, name)
-        lineage_file.parent.mkdir(parents=True, exist_ok=True)
-        lineage_file.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+        atomic_write_text(
+            self._lineage_path(task_id, name),
+            json.dumps(entries, indent=2),
+            encoding="utf-8",
+        )
 
     async def save(
         self,
@@ -242,8 +350,7 @@ class FileSystemArtifactStore:
             )
 
             target_file = self._file_path(ref)
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            target_file.write_text(payload, encoding="utf-8")
+            atomic_write_text(target_file, payload, encoding="utf-8")
 
             entries.append(
                 {
@@ -265,7 +372,13 @@ class FileSystemArtifactStore:
                 raise ArtifactNotFoundError(
                     f"Artifact file not found for version {ref.version} ({ref.sha256[:8]}) at {target_file}"
                 )
-            return model_cls.model_validate_json(target_file.read_text(encoding="utf-8"))
+            try:
+                raw_text = target_file.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ArtifactCorruptionError(
+                    f"Unreadable artifact file for ({ref.task_id}, {ref.name}) v{ref.version} at {target_file}: {exc}"
+                ) from exc
+            return _verify_payload_integrity(raw_text, ref, model_cls, location=str(target_file))
 
         return await asyncio.to_thread(_load_sync)
 

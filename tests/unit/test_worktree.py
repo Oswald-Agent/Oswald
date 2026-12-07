@@ -9,6 +9,7 @@ import pytest
 
 from oswald.core.vcs import (
     DiffResult,
+    UnsupportedChangeError,
     WorktreeContext,
     WorktreeError,
     WorktreeManager,
@@ -495,3 +496,151 @@ async def test_terminate_git_process_signals_group_even_when_parent_exited(
     assert confirmed is True
     assert any(pgid == 424242 and sig != 0 for pgid, sig in killpg_calls)
     assert (424242, 0) in killpg_calls
+
+
+async def test_export_patch_binary_and_text_roundtrip(
+    manager: WorktreeManager, git_repo: Path, tmp_path: Path
+) -> None:
+    """export_patch preserves binary additions, modifications, deletions, and text changes."""
+    # Seed a tracked binary file and a file to delete in base commit
+    tracked_bin = git_repo / "assets" / "logo.bin"
+    tracked_bin.parent.mkdir(parents=True, exist_ok=True)
+    tracked_bin.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02\x03")
+    doomed_bin = git_repo / "assets" / "old.bin"
+    doomed_bin.write_bytes(b"\xde\xad\xbe\xef" * 4)
+    doomed_txt = git_repo / "obsolete.txt"
+    doomed_txt.write_text("remove me\n", encoding="utf-8")
+    await manager._run_git(["add", "."], cwd=git_repo)
+    await manager._run_git(["commit", "-m", "Add binary and text fixtures"], cwd=git_repo)
+
+    ctx = await manager.create_worktree("task-binary-roundtrip")
+
+    # Binary addition, modification, deletion
+    added_bin_bytes = bytes(range(256)) + b"\x00\xff\xfe\r\n"
+    modified_bin_bytes = b"\x89PNG\r\n\x1a\n" + bytes(reversed(range(64)))
+    (ctx.worktree_path / "assets" / "new.bin").write_bytes(added_bin_bytes)
+    (ctx.worktree_path / "assets" / "logo.bin").write_bytes(modified_bin_bytes)
+    (ctx.worktree_path / "assets" / "old.bin").unlink()
+
+    # Text addition, modification, deletion
+    (ctx.worktree_path / "README.md").write_text("# Updated\n", encoding="utf-8")
+    (ctx.worktree_path / "src" / "added.py").write_text("VAL = 1\n", encoding="utf-8")
+    (ctx.worktree_path / "obsolete.txt").unlink()
+
+    patch_file = tmp_path / "final.patch"
+    diff_result = await manager.export_patch("task-binary-roundtrip", patch_file)
+    assert "GIT binary patch" not in diff_result.diff
+    assert "Binary files" in diff_result.diff
+    assert b"GIT binary patch" in diff_result.patch_bytes
+    assert patch_file.read_bytes() == diff_result.patch_bytes
+
+    # Replay onto a fresh worktree at the pinned base commit
+    replay_dir = tmp_path / "replay"
+    await manager._run_git(
+        ["worktree", "add", "--detach", str(replay_dir), ctx.base_ref],
+        cwd=git_repo,
+    )
+    await manager._run_git(
+        ["apply", "--whitespace=nowarn", "--", str(patch_file)],
+        cwd=replay_dir,
+    )
+
+    assert (replay_dir / "assets" / "new.bin").read_bytes() == added_bin_bytes
+    assert (replay_dir / "assets" / "logo.bin").read_bytes() == modified_bin_bytes
+    assert not (replay_dir / "assets" / "old.bin").exists()
+    assert (replay_dir / "README.md").read_text(encoding="utf-8") == "# Updated\n"
+    assert (replay_dir / "src" / "added.py").read_text(encoding="utf-8") == "VAL = 1\n"
+    assert not (replay_dir / "obsolete.txt").exists()
+
+    await manager._run_git(["worktree", "remove", "--force", str(replay_dir)], cwd=git_repo)
+    await manager.remove_worktree("task-binary-roundtrip")
+
+
+async def test_get_diff_intent_to_add_failure_raises(manager: WorktreeManager) -> None:
+    """get_diff raises WorktreeError instead of ignoring git add -N failures."""
+    await manager.create_worktree("task-add-n-fail")
+    original_run_git_bytes = manager._run_git_bytes
+
+    async def failing_add_n(
+        args: list[str],
+        cwd: Path | None = None,
+        check: bool = True,
+        env: dict[str, str] | None = None,
+        input_bytes: bytes | None = None,
+    ) -> tuple[int, bytes, str]:
+        if args[:2] == ["add", "-N"]:
+            if check:
+                raise WorktreeError("fatal: index.lock exists", details="index.lock exists")
+            return 128, b"", "fatal: index.lock exists"
+        return await original_run_git_bytes(
+            args, cwd=cwd, check=check, env=env, input_bytes=input_bytes
+        )
+
+    manager._run_git_bytes = failing_add_n  # type: ignore[method-assign]
+    with pytest.raises(WorktreeError, match=r"index\.lock"):
+        await manager.get_diff("task-add-n-fail")
+
+    await manager.remove_worktree("task-add-n-fail")
+
+
+async def test_get_diff_rejects_unsupported_gitlink_change(manager: WorktreeManager) -> None:
+    """get_diff raises UnsupportedChangeError when a nested gitlink/submodule is present."""
+    ctx = await manager.create_worktree("task-gitlink")
+    nested = ctx.worktree_path / "subrepo"
+    nested.mkdir()
+    await manager._run_git(["init", "-b", "main"], cwd=nested)
+    await manager._run_git(["config", "user.name", "T"], cwd=nested)
+    await manager._run_git(["config", "user.email", "t@t"], cwd=nested)
+    (nested / "inner.txt").write_text("inner\n", encoding="utf-8")
+    await manager._run_git(["add", "."], cwd=nested)
+    await manager._run_git(["commit", "-m", "nested commit"], cwd=nested)
+    await manager._run_git(["add", "subrepo"], cwd=ctx.worktree_path)
+
+    with pytest.raises(UnsupportedChangeError, match="submodule/gitlink"):
+        await manager.get_diff("task-gitlink")
+
+    await manager.remove_worktree("task-gitlink")
+
+
+async def test_export_patch_rejects_unreplayable_patch(
+    manager: WorktreeManager, tmp_path: Path
+) -> None:
+    """verify_patch raises UnsupportedChangeError when patch cannot replay on base."""
+    await manager.create_worktree("task-unreplayable")
+    with pytest.raises(UnsupportedChangeError, match="cannot be replayed cleanly"):
+        await manager.verify_patch(
+            "HEAD",
+            b"diff --git a/missing.txt b/missing.txt\n"
+            b"--- a/missing.txt\n+++ b/missing.txt\n"
+            b"@@ -1 +1 @@\n-old\n+new\n",
+            task_id="task-unreplayable",
+        )
+    await manager.remove_worktree("task-unreplayable")
+
+
+async def test_get_diff_rejects_unmerged_index_conflict(
+    manager: WorktreeManager, git_repo: Path
+) -> None:
+    """get_diff raises UnsupportedChangeError when the worktree has unmerged index stages."""
+    # Create a branch with a conflicting change on README.md
+    await manager._run_git(["checkout", "-b", "other"], cwd=git_repo)
+    (git_repo / "README.md").write_text("# Other Branch\nConflict line\n", encoding="utf-8")
+    await manager._run_git(["add", "README.md"], cwd=git_repo)
+    await manager._run_git(["commit", "-m", "Other change"], cwd=git_repo)
+    await manager._run_git(["checkout", "main"], cwd=git_repo)
+
+    ctx = await manager.create_worktree("task-unmerged")
+    (ctx.worktree_path / "README.md").write_text(
+        "# Task Branch\nDifferent line\n", encoding="utf-8"
+    )
+    await manager._run_git(["add", "README.md"], cwd=ctx.worktree_path)
+    await manager._run_git(["commit", "-m", "Task change"], cwd=ctx.worktree_path)
+
+    # Trigger an unresolved merge conflict in the task worktree
+    code, _, _ = await manager._run_git(["merge", "other"], cwd=ctx.worktree_path, check=False)
+    assert code != 0
+
+    with pytest.raises(UnsupportedChangeError, match="Unmerged conflict"):
+        await manager.get_diff("task-unmerged")
+
+    await manager.remove_worktree("task-unmerged")

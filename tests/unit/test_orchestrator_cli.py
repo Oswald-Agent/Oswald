@@ -212,3 +212,40 @@ async def test_cli_forwards_allow_network_to_orchestrator(
         pipeline.return_value.run = AsyncMock(return_value=result)
         assert await run(args) == 0
         assert pipeline.call_args.kwargs["network_disabled"] is expected_network_disabled
+
+
+async def test_cli_surfaces_report_persistence_failure_with_recoverable_candidate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = argparse.Namespace(
+        repo=str(tmp_path),
+        output=str(tmp_path / "reports"),
+        plan=None,
+        planner=None,
+        image=None,
+        stage_timeout=60,
+        request="Test task",
+        base_ref="HEAD",
+    )
+    result = RunResult(
+        task_id="abc",
+        status="FAILED",
+        stage="reviewer",
+        reason="Report write failed: disk full",
+        attempts=1,
+        workspace_root=str(tmp_path / "wt"),
+        patch_path=str(tmp_path / "final.patch"),
+        cleanup_errors=[
+            "report: disk full",
+            f"worktree retained at {tmp_path / 'wt'}",
+            f"recoverable candidate: {tmp_path / 'run-candidate.json'}",
+        ],
+    )
+    with patch("oswald.cli.__main__.Orchestrator") as pipeline:
+        pipeline.return_value.run = AsyncMock(return_value=result)
+        assert await run(args) == 1
+
+    captured = capsys.readouterr()
+    assert "report: disk full" in captured.err
+    assert str(tmp_path / "final.patch") in captured.err
+    assert str(tmp_path / "wt") in captured.err
