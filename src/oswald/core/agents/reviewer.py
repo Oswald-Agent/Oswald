@@ -17,6 +17,7 @@ from oswald.core.agents.coder import (
     RunEvent,
 )
 from oswald.core.agents.compaction import compact_tool_history
+from oswald.core.agents.scope import collect_candidate_paths, find_out_of_scope_paths
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
 from oswald.core.agents.tool_runner import (
     SHARED_READ_TOOL_NAMES,
@@ -371,16 +372,19 @@ class ReviewerAgent:
                 raise ValueError("Reviewer cannot approve escalated code changes")
             if spec.has_open_questions or spec.open_questions:
                 raise ValueError("Reviewer cannot approve a specification with open questions")
-            # Match the relative path normalization used by the Coder's scope check.
-            targets = {
-                path.strip().removeprefix("./").removeprefix("/") for path in spec.target_files
-            }
-            modified = {
-                path.strip().removeprefix("./").removeprefix("/") for path in changes.modified_files
-            }
-            if modified - targets:
+            candidate_paths = collect_candidate_paths(changes.diff, changes.modified_files)
+            if not candidate_paths or not changes.diff.strip():
+                raise ValueError("Reviewer cannot approve empty code changes")
+            out_of_scope = find_out_of_scope_paths(
+                candidate_paths,
+                target_files=spec.target_files,
+                permitted_test_files=test_results.test_files,
+                permitted_test_roots=test_results.test_roots,
+            )
+            if out_of_scope:
                 raise ValueError(
-                    "Reviewer cannot approve changes outside the specification targets"
+                    "Reviewer cannot approve changes outside the specification targets: "
+                    + ", ".join(out_of_scope)
                 )
         elif not review.blocking_issues:
             raise ValueError("Reviewer must explain blocking issues when changes are not approved")
