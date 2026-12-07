@@ -1290,3 +1290,164 @@ async def test_orchestrator_dependency_setup_preserves_version_operators(
     assert "fastapi>=0.109.0" in pip_cmd
     assert "pytest==7.4.0" in pip_cmd
     assert "fastapi==>=0.109.0" not in pip_cmd
+
+
+async def test_orchestrator_stops_before_coder_when_venv_creation_fails(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Failed Python venv creation stops in setup stage with zero downstream agent calls."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="python", package="requests", version="2.31.0")]
+
+    real_sandbox = h.sandbox
+
+    def failing_venv_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=1, stderr="No module named venv")
+        return rt
+
+    h.pipeline.sandbox = failing_venv_sandbox
+    result = await h.pipeline.run("Install python dependency")
+
+    assert result.status == "FAILED"
+    assert result.stage == "setup"
+    assert "virtual environment creation" in result.reason
+    assert "No module named venv" in result.reason
+    assert h.events == ["planner"]
+    assert h.runtime is not None
+    assert ["python3", "-m", "venv", "/workspace/.venv"] in h.runtime.executed_commands
+    assert not any(
+        cmd and cmd[0] == "/workspace/.venv/bin/pip" for cmd in h.runtime.executed_commands
+    )
+    assert ["network", "isolate"] not in h.runtime.executed_commands
+
+
+async def test_orchestrator_stops_before_coder_when_python_install_fallbacks_exhausted(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Exhausted Python install fallbacks stop in setup stage before Coder."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="pip", package="requests", version="2.31.0")]
+
+    real_sandbox = h.sandbox
+
+    def failing_pip_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=0)  # venv succeeds
+        rt.queue_response(exit_code=1, stderr="host cache miss")
+        rt.queue_response(exit_code=1, stderr="no matching distribution offline")
+        rt.queue_response(exit_code=2, stdout="ERROR: Could not find a version")
+        return rt
+
+    h.pipeline.sandbox = failing_pip_sandbox
+    result = await h.pipeline.run("Install python dependency")
+
+    assert result.status == "FAILED"
+    assert result.stage == "setup"
+    assert "package installation" in result.reason
+    assert "python" in result.reason
+    assert "ERROR: Could not find a version" in result.reason
+    assert h.events == ["planner"]
+    assert h.runtime is not None
+    pip_cmds = [
+        cmd for cmd in h.runtime.executed_commands if cmd and cmd[0] == "/workspace/.venv/bin/pip"
+    ]
+    assert len(pip_cmds) == 3
+
+
+async def test_orchestrator_proceeds_when_python_final_fallback_succeeds(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A successful final Python install fallback allows the pipeline to proceed."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="python", package="requests", version="2.31.0")]
+
+    real_sandbox = h.sandbox
+
+    def fallback_succeeds_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=0)  # venv succeeds
+        rt.queue_response(exit_code=1, stderr="primary failed")
+        rt.queue_response(exit_code=1, stderr="offline cache failed")
+        rt.queue_response(exit_code=0)  # online fallback succeeds
+        return rt
+
+    h.pipeline.sandbox = fallback_succeeds_sandbox
+    result = await h.pipeline.run("Install python dependency")
+
+    assert result.status == "SUCCEEDED"
+    assert h.events == ["planner", "coder", "tester", "reviewer"]
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "package", "version"),
+    [
+        ("node", "express", "4.19.2"),
+        ("go", "golang.org/x/sync", "v0.7.0"),
+        ("rust", "serde", "1.0"),
+        ("zig", "https://github.com/example/zig-pkg.tar.gz", None),
+    ],
+)
+async def test_orchestrator_stops_before_coder_on_non_python_installer_failure(
+    repo: Path,
+    tmp_path: Path,
+    ecosystem: str,
+    package: str,
+    version: str | None,
+) -> None:
+    """Supported non-Python plans stop in setup stage on their final installer failure."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package, version=version)]
+
+    real_sandbox = h.sandbox
+
+    def failing_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=1, stderr="primary network failure")
+        rt.queue_response(exit_code=1, stderr=f"{ecosystem} offline fallback failed")
+        return rt
+
+    h.pipeline.sandbox = failing_sandbox
+    result = await h.pipeline.run(f"Install {ecosystem} dependency")
+
+    assert result.status == "FAILED"
+    assert result.stage == "setup"
+    assert ecosystem in result.reason
+    assert "package installation" in result.reason
+    assert f"{ecosystem} offline fallback failed" in result.reason
+    assert h.events == ["planner"]
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "package", "version"),
+    [
+        ("node", "lodash", "4.17.21"),
+        ("go", "golang.org/x/sync", "v0.7.0"),
+        ("rust", "serde", "1.0"),
+        ("zig", "https://github.com/example/zig-pkg.tar.gz", None),
+    ],
+)
+async def test_orchestrator_proceeds_when_non_python_fallback_succeeds(
+    repo: Path,
+    tmp_path: Path,
+    ecosystem: str,
+    package: str,
+    version: str | None,
+) -> None:
+    """A successful offline fallback for non-Python ecosystems allows the pipeline to proceed."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package, version=version)]
+
+    real_sandbox = h.sandbox
+
+    def fallback_succeeds_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=1, stderr="primary failed")
+        rt.queue_response(exit_code=0)  # offline fallback succeeds
+        return rt
+
+    h.pipeline.sandbox = fallback_succeeds_sandbox
+    result = await h.pipeline.run(f"Install {ecosystem} dependency")
+
+    assert result.status == "SUCCEEDED"
+    assert h.events == ["planner", "coder", "tester", "reviewer"]
