@@ -530,6 +530,14 @@ class Orchestrator:
                     "GOPATH": "/tmp/go",  # noqa: S108
                     "GOCACHE": "/tmp/go-cache",  # noqa: S108
                 }
+                if workspace_root is not None and not (workspace_root / "go.mod").is_file():
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="go",
+                        step="manifest initialization",
+                        target="go.mod",
+                        attempts=(_SetupAttempt(["go", "mod", "init", "app"], env=go_env),),
+                    )
                 offline_env = {
                     **go_env,
                     "GOPROXY": "file:///host-cache/go,direct",
@@ -553,6 +561,16 @@ class Orchestrator:
                     "CARGO_HOME": "/tmp/cargo",  # noqa: S108
                     "CARGO_TARGET_DIR": "/workspace/target",
                 }
+                if workspace_root is not None and not (workspace_root / "Cargo.toml").is_file():
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="rust",
+                        step="manifest initialization",
+                        target="Cargo.toml",
+                        attempts=(
+                            _SetupAttempt(["cargo", "init", "--name", "app"], env=cargo_env),
+                        ),
+                    )
                 for d in deps:
                     cmd = ["cargo", "add", d.package]
                     if d.version:

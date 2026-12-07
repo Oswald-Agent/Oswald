@@ -1006,11 +1006,11 @@ async def test_orchestrator_dedicated_setup_turn_executes_dependencies(
     assert "--ignore-scripts" in npm_cmd
     assert "lodash@4.17.21" in npm_cmd
 
-    go_cmd = next(c for c in cmds if len(c) > 0 and c[0] == "go")
-    assert go_cmd == ["go", "get", "golang.org/x/sync@v0.7.0"]
+    assert ["go", "mod", "init", "app"] in cmds
+    assert ["go", "get", "golang.org/x/sync@v0.7.0"] in cmds
 
-    cargo_cmd = next(c for c in cmds if len(c) > 0 and c[0] == "cargo")
-    assert cargo_cmd == ["cargo", "add", "serde", "--version", "1.0"]
+    assert ["cargo", "init", "--name", "app"] in cmds
+    assert ["cargo", "add", "serde", "--version", "1.0"] in cmds
 
     zig_cmd = next(c for c in cmds if len(c) > 0 and c[0] == "zig")
     assert zig_cmd == ["zig", "fetch", "--save", "https://github.com/example/zig-pkg.tar.gz"]
@@ -1403,6 +1403,8 @@ async def test_orchestrator_stops_before_coder_on_non_python_installer_failure(
 
     def failing_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
         rt = real_sandbox(config)
+        if ecosystem in {"go", "rust"}:
+            rt.queue_response(exit_code=0)  # manifest bootstrap succeeds
         rt.queue_response(exit_code=1, stderr="primary network failure")
         rt.queue_response(exit_code=1, stderr=f"{ecosystem} offline fallback failed")
         return rt
@@ -1442,6 +1444,8 @@ async def test_orchestrator_proceeds_when_non_python_fallback_succeeds(
 
     def fallback_succeeds_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
         rt = real_sandbox(config)
+        if ecosystem in {"go", "rust"}:
+            rt.queue_response(exit_code=0)  # manifest bootstrap succeeds
         rt.queue_response(exit_code=1, stderr="primary failed")
         rt.queue_response(exit_code=0)  # offline fallback succeeds
         return rt
@@ -1451,3 +1455,77 @@ async def test_orchestrator_proceeds_when_non_python_fallback_succeeds(
 
     assert result.status == "SUCCEEDED"
     assert h.events == ["planner", "coder", "tester", "reviewer"]
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "manifest_name", "manifest_body", "package", "init_cmd"),
+    [
+        (
+            "go",
+            "go.mod",
+            "module example.com/existing\n\ngo 1.23\n",
+            "golang.org/x/sync",
+            ["go", "mod", "init", "app"],
+        ),
+        (
+            "rust",
+            "Cargo.toml",
+            '[package]\nname = "existing"\nversion = "0.1.0"\n',
+            "serde",
+            ["cargo", "init", "--name", "app"],
+        ),
+    ],
+)
+async def test_orchestrator_skips_manifest_bootstrap_when_manifest_exists(
+    repo: Path,
+    tmp_path: Path,
+    ecosystem: str,
+    manifest_name: str,
+    manifest_body: str,
+    package: str,
+    init_cmd: list[str],
+) -> None:
+    """Existing Go/Rust manifests are preserved without running go mod init or cargo init."""
+    (repo / manifest_name).write_text(manifest_body, encoding="utf-8")
+    git = shutil.which("git") or "git"
+    for args in (["add", manifest_name], ["commit", "-m", f"add {manifest_name}"]):
+        subprocess.run([git, *args], cwd=repo, check=True, capture_output=True)  # noqa: S603, ASYNC221
+
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package)]
+    result = await h.pipeline.run(f"Install {ecosystem} dependency")
+
+    assert result.status == "SUCCEEDED"
+    assert h.runtime is not None
+    assert init_cmd not in h.runtime.executed_commands
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "package"),
+    [
+        ("go", "golang.org/x/sync"),
+        ("rust", "serde"),
+    ],
+)
+async def test_orchestrator_stops_before_coder_when_manifest_bootstrap_fails(
+    repo: Path, tmp_path: Path, ecosystem: str, package: str
+) -> None:
+    """Failed Go/Rust manifest initialization stops in setup stage before Coder."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package)]
+
+    real_sandbox = h.sandbox
+
+    def failing_init_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=1, stderr=f"{ecosystem} init failed")
+        return rt
+
+    h.pipeline.sandbox = failing_init_sandbox
+    result = await h.pipeline.run(f"Install {ecosystem} dependency")
+
+    assert result.status == "FAILED"
+    assert result.stage == "setup"
+    assert "manifest initialization" in result.reason
+    assert f"{ecosystem} init failed" in result.reason
+    assert h.events == ["planner"]
