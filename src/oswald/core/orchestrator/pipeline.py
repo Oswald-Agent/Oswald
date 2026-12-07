@@ -293,6 +293,21 @@ class Orchestrator:
             raise CheckpointRecoveryError(f"Corrupted run report at {run_path}: {exc}") from exc
         if previous.task_id != task_id:
             raise ValueError("Saved run belongs to another task")
+        candidate_reports = await asyncio.to_thread(
+            lambda: [
+                *sorted(report_dir.glob("run-candidate-*.json")),
+                *(
+                    [self.output_dir / f"{task_id}.run-candidate.json"]
+                    if (self.output_dir / f"{task_id}.run-candidate.json").is_file()
+                    else []
+                ),
+            ]
+        )
+        if candidate_reports:
+            raise CheckpointRecoveryError(
+                f"Task {task_id} has unresolved recovery candidate(s) ({candidate_reports[0]}); "
+                "recover or remove them before continuing"
+            )
         if previous.status == "SUCCEEDED":
             return previous
         if previous.cleanup_errors:
@@ -995,15 +1010,14 @@ class Orchestrator:
                     return candidate
                 return None
 
-            report_persisted = False
-            try:
-                await _persist_report(result)
-                report_persisted = True
-            except BaseException as exc:
+            async def _handle_report_write_failure(exc: BaseException) -> None:
+                nonlocal status, reason, result
                 logger.error("run.report_write_failed", error=str(exc))
                 cleanup_errors.append(f"report: {exc}")
                 if root is not None:
-                    cleanup_errors.append(f"worktree retained at {root}")
+                    retained_msg = f"worktree retained at {root}"
+                    if retained_msg not in cleanup_errors:
+                        cleanup_errors.append(retained_msg)
                 if status != "CANCELLED":
                     status = "FAILED"
                     reason = (
@@ -1022,6 +1036,13 @@ class Orchestrator:
                 if candidate_path is not None:
                     cleanup_errors.append(f"recoverable candidate: {candidate_path}")
                     result = result.model_copy(update={"cleanup_errors": list(cleanup_errors)})
+
+            report_persisted = False
+            try:
+                await _persist_report(result)
+                report_persisted = True
+            except BaseException as exc:
+                await _handle_report_write_failure(exc)
 
             if (
                 report_persisted
@@ -1058,9 +1079,7 @@ class Orchestrator:
                     try:
                         await _persist_report(result)
                     except BaseException as report_exc:
-                        logger.error("run.report_write_failed", error=str(report_exc))
-                        cleanup_errors.append(f"report: {report_exc}")
-                        result = result.model_copy(update={"cleanup_errors": list(cleanup_errors)})
+                        await _handle_report_write_failure(report_exc)
             totals = result.metrics.model_dump(exclude={"agents"})
             verification: dict[str, str | int] = {}
             if latest_tests is not None:

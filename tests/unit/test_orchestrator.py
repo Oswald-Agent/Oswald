@@ -1389,3 +1389,55 @@ async def test_worktree_removal_failure_updates_persisted_run_report(
     )
     assert persisted.status == "FAILED"
     assert any("worktree: locked" in err for err in persisted.cleanup_errors)
+
+
+async def test_worktree_removal_and_report_rewrite_failure_preserves_candidate(
+    repo: Path, tmp_path: Path
+) -> None:
+    """If worktree removal fails and the run.json rewrite also fails, save a recovery candidate and block continue_task."""
+    from oswald.core.artifacts.storage import atomic_write_text as real_atomic_write_text
+    from oswald.core.orchestrator.pipeline import CheckpointRecoveryError, RunResult
+    from oswald.core.vcs.worktree import WorktreeManager
+
+    h = Harness(repo, tmp_path / "reports")
+    original_remove = WorktreeManager.remove_worktree
+    remove_calls = 0
+    run_json_writes = 0
+
+    async def fail_teardown_remove(self: WorktreeManager, task_id: str) -> None:
+        nonlocal remove_calls
+        remove_calls += 1
+        if remove_calls >= 2:
+            raise RuntimeError("locked")
+        await original_remove(self, task_id)
+
+    def fail_second_run_json(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+        nonlocal run_json_writes
+        if path.name == "run.json":
+            run_json_writes += 1
+            if run_json_writes >= 2:
+                raise OSError("disk full")
+        real_atomic_write_text(path, content, encoding=encoding)
+
+    with (
+        patch.object(WorktreeManager, "remove_worktree", fail_teardown_remove),
+        patch(
+            "oswald.core.orchestrator.pipeline.atomic_write_text",
+            side_effect=fail_second_run_json,
+        ),
+    ):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert any("worktree: locked" in err for err in result.cleanup_errors)
+    assert any("report: disk full" in err for err in result.cleanup_errors)
+    assert any("recoverable candidate:" in err for err in result.cleanup_errors)
+
+    candidates = list((h.output / result.task_id).glob("run-candidate-*.json"))
+    assert len(candidates) == 1
+    candidate_result = RunResult.model_validate_json(candidates[0].read_text(encoding="utf-8"))
+    assert candidate_result.status == "FAILED"
+    assert any("worktree: locked" in err for err in candidate_result.cleanup_errors)
+
+    with pytest.raises(CheckpointRecoveryError, match="unresolved recovery candidate"):
+        await h.pipeline.continue_task(result.task_id)
