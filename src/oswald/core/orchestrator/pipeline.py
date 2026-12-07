@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import re
 import shutil
 from collections.abc import Awaitable, Callable, Sequence
@@ -25,10 +27,13 @@ from oswald.core.artifacts.models import (
     Finding,
     PlanSpec,
     Provenance,
+    ResolvedEnvironment,
+    ReviewProvenance,
     ReviewVerdict,
+    TestProvenance,
     TestResults,
 )
-from oswald.core.artifacts.storage import ArtifactStore
+from oswald.core.artifacts.storage import ArtifactStore, compute_artifact_sha256
 from oswald.core.sandbox import (
     default_manifest_registry,
     resolve_execution_image,
@@ -37,6 +42,7 @@ from oswald.core.sandbox.composite import ensure_composite_image
 from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.tools.tester import WorkspaceSnapshot
 from oswald.core.vcs.workspace import WorkspaceDiff, WorktreeWorkspaceDiff
 from oswald.core.vcs.worktree import WorktreeManager
 
@@ -119,6 +125,12 @@ class _DeferredSandboxRuntime:
         if self._runtime is None:
             return SandboxStatus.PENDING
         return self._runtime.status
+
+    @property
+    def image_digest(self) -> str:
+        if self._runtime is None:
+            return ""
+        return str(getattr(self._runtime, "image_digest", "") or "")
 
     async def start(self) -> None:
         await self._require().start()
@@ -213,6 +225,84 @@ def _format_python_requirement(package: str, version: str | None) -> str:
     if ver.startswith("^"):
         return _format_caret_requirement(package, ver[1:].strip())
     return f"{package}=={ver}"
+
+
+def _hash_workspace(root: Path) -> str:
+    """Return a deterministic SHA-256 digest of workspace files."""
+    snapshot = WorkspaceSnapshot.capture(root)
+    return hashlib.sha256(
+        json.dumps(sorted((p, entry.sha256) for p, entry in snapshot.files.items())).encode("utf-8")
+    ).hexdigest()
+
+
+def _compute_setup_hash(
+    spec: PlanSpec,
+    manifest_reqs: Sequence[str],
+    host_cache_mounts: dict[str, str],
+) -> str:
+    """Return a deterministic SHA-256 digest of dependency and environment setup inputs."""
+    payload = {
+        "dependencies": [d.model_dump() for d in spec.dependencies],
+        "manifest_reqs": sorted(manifest_reqs),
+        "host_cache_mounts": sorted(host_cache_mounts.items()),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _build_resolved_environment(
+    runtime: SandboxRuntime,
+    spec: PlanSpec,
+    manifest_reqs: Sequence[str],
+    host_cache_mounts: dict[str, str],
+) -> ResolvedEnvironment:
+    """Capture the resolved sandbox execution environment."""
+    return ResolvedEnvironment(
+        image=runtime.config.image,
+        image_digest=str(getattr(runtime, "image_digest", "") or ""),
+        network_disabled=runtime.config.network_disabled,
+        setup_hash=_compute_setup_hash(spec, manifest_reqs, host_cache_mounts),
+    )
+
+
+def _is_test_evidence_compatible(
+    tests: TestResults,
+    *,
+    base_commit: str,
+    candidate_hash: str,
+    environment: ResolvedEnvironment,
+) -> bool:
+    """Return True only if saved test evidence is proven compatible with candidate & environment."""
+    prov = tests.provenance
+    if prov is None:
+        return False
+    if prov.base_commit != base_commit:
+        return False
+    if prov.candidate_hash != candidate_hash:
+        return False
+    env = prov.environment
+    if env.image != environment.image:
+        return False
+    if (
+        not env.image_digest
+        or not environment.image_digest
+        or env.image_digest != environment.image_digest
+    ):
+        return False
+    if env.network_disabled != environment.network_disabled:
+        return False
+    if env.setup_hash != environment.setup_hash:
+        return False
+    if tests.passed and prov.evidence:
+        current_evidence = [
+            e for e in prov.evidence if not e.stale and e.candidate_hash == candidate_hash
+        ]
+        if not current_evidence:
+            return False
+        if any(e.exit_code != 0 or e.tests_failed > 0 for e in current_evidence):
+            return False
+        if not any(e.tests_run > 0 for e in current_evidence):
+            return False
+    return True
 
 
 class Orchestrator:
@@ -547,6 +637,9 @@ class Orchestrator:
         cleanup_errors: list[str] = []
         latest_tests: TestResults | None = None
         latest_review: ReviewVerdict | None = None
+        approved_diff: str | None = None
+        approved_workspace_hash: str = ""
+        approved_base_commit: str = ""
 
         async def save[T: BaseArtifact](name: str, artifact: T, model: type[T]) -> T:
             # Revalidate even model_construct()/model_copy() outputs at every handoff.
@@ -729,6 +822,12 @@ class Orchestrator:
                     )
                 # Air-gap execution: lock container to --network none for subsequent Coder edits and Tester loops
                 await runtime.isolate_network()
+                manifest_reqs = await asyncio.to_thread(
+                    self._read_python_manifest_requirements, root
+                )
+                resolved_env = _build_resolved_environment(
+                    runtime, spec, manifest_reqs, host_cache_mounts
+                )
                 for attempt in range(start_attempt, start_attempt + 2):
                     stage = "coder"
                     changes: CodeChanges | None = None
@@ -768,21 +867,44 @@ class Orchestrator:
                         and attempt == start_attempt
                         and resume_stage == "reviewer"
                     ):
-                        tests = await saved("test_results", TestResults)
+                        saved_tests = await saved("test_results", TestResults)
+                        if saved_tests is not None:
+                            current_candidate_hash = await asyncio.to_thread(_hash_workspace, root)
+                            if _is_test_evidence_compatible(
+                                saved_tests,
+                                base_commit=base_commit,
+                                candidate_hash=current_candidate_hash,
+                                environment=resolved_env,
+                            ):
+                                tests = saved_tests
                     if tests is None:
+                        raw_tests = await invoke(
+                            agents.tester.run(
+                                TesterInput(
+                                    task_id=task_id,
+                                    attempt=attempt,
+                                    spec=spec,
+                                    changes=changes,
+                                    baseline_context=request,
+                                    base_commit=base_commit,
+                                    environment=resolved_env,
+                                )
+                            )
+                        )
+                        if raw_tests.provenance is None:
+                            post_tester_hash = await asyncio.to_thread(_hash_workspace, root)
+                            raw_tests = raw_tests.model_copy(
+                                update={
+                                    "provenance": TestProvenance(
+                                        base_commit=base_commit,
+                                        candidate_hash=post_tester_hash,
+                                        environment=resolved_env,
+                                    )
+                                }
+                            )
                         tests = await save(
                             "test_results",
-                            await invoke(
-                                agents.tester.run(
-                                    TesterInput(
-                                        task_id=task_id,
-                                        attempt=attempt,
-                                        spec=spec,
-                                        changes=changes,
-                                        baseline_context=request,
-                                    )
-                                )
-                            ),
+                            raw_tests,
                             TestResults,
                         )
                     latest_tests = tests
@@ -791,43 +913,80 @@ class Orchestrator:
                         break
                     # Tester can author tests: Reviewer must see the current cumulative patch.
                     current_diff = await call(manager.get_diff(task_id))
+                    reviewed_workspace_hash = await asyncio.to_thread(_hash_workspace, root)
+                    test_evidence_matches_candidate = _is_test_evidence_compatible(
+                        tests,
+                        base_commit=base_commit,
+                        candidate_hash=reviewed_workspace_hash,
+                        environment=resolved_env,
+                    )
                     reviewed_changes = changes.model_copy(update={"diff": current_diff.diff})
                     reviewed_changes = await save("review_changes", reviewed_changes, CodeChanges)
                     stage = "reviewer"
-                    review = await save(
-                        "review",
-                        await invoke(
-                            agents.reviewer.run(
-                                ReviewerInput(
-                                    task_id=task_id,
-                                    attempt=attempt,
-                                    spec=spec,
-                                    changes=reviewed_changes,
-                                    test_results=tests,
-                                    baseline_context=request,
-                                )
+                    raw_review = await invoke(
+                        agents.reviewer.run(
+                            ReviewerInput(
+                                task_id=task_id,
+                                attempt=attempt,
+                                spec=spec,
+                                changes=reviewed_changes,
+                                test_results=tests,
+                                baseline_context=request,
                             )
-                        ),
-                        ReviewVerdict,
+                        )
                     )
+                    if raw_review.provenance is None:
+                        raw_review = raw_review.model_copy(
+                            update={
+                                "provenance": ReviewProvenance(
+                                    base_commit=base_commit,
+                                    candidate_hash=reviewed_workspace_hash,
+                                    diff_sha256=hashlib.sha256(
+                                        reviewed_changes.diff.encode("utf-8")
+                                    ).hexdigest(),
+                                    test_results_sha256=compute_artifact_sha256(tests),
+                                )
+                            }
+                        )
+                    review = await save("review", raw_review, ReviewVerdict)
                     latest_review = review
                     clean_tests = (
                         tests.passed
                         and not tests.execution_error
                         and tests.exit_code == 0
                         and tests.tests_failed == 0
+                        and test_evidence_matches_candidate
                     )
                     if not clean_tests and review.verdict == "APPROVED":
+                        blocking_msg = (
+                            "Test evidence is stale or incompatible with the reviewed candidate"
+                            if not test_evidence_matches_candidate
+                            else "Changes cannot be approved while tests fail"
+                        )
                         review = review.model_copy(
                             update={
                                 "verdict": "CHANGES_REQUESTED",
-                                "blocking_issues": review.blocking_issues
-                                or ["Changes cannot be approved while tests fail"],
+                                "blocking_issues": review.blocking_issues or [blocking_msg],
                             }
                         )
                         review = await save("review", review, ReviewVerdict)
                         latest_review = review
                     if clean_tests and review.verdict == "APPROVED" and not review.blocking_issues:
+                        post_review_diff = await call(manager.get_diff(task_id))
+                        post_review_hash = await asyncio.to_thread(_hash_workspace, root)
+                        if (
+                            post_review_diff.diff != reviewed_changes.diff
+                            or post_review_hash != reviewed_workspace_hash
+                        ):
+                            status, reason = (
+                                "FAILED",
+                                "Candidate changed after review; exported patch would not match "
+                                "reviewed candidate.",
+                            )
+                            break
+                        approved_diff = reviewed_changes.diff
+                        approved_workspace_hash = reviewed_workspace_hash
+                        approved_base_commit = base_commit
                         status, reason = "SUCCEEDED", "Tests passed and Reviewer approved"
                         break
                     if review.verdict == "REJECTED":
@@ -856,7 +1015,7 @@ class Orchestrator:
         finally:
             # Stop even after partial startup; preserve changes if snapshot or teardown fails.
             async def _teardown() -> None:
-                nonlocal root, patch_path, cleanup_errors
+                nonlocal root, patch_path, cleanup_errors, status, reason
                 if runtime is not None:
                     try:
                         await call(runtime.stop())
@@ -876,10 +1035,25 @@ class Orchestrator:
                 if root is not None and manager is not None and workspace_restored:
                     try:
                         final_diff = await call(manager.get_diff(task_id))
+                        final_hash = await asyncio.to_thread(_hash_workspace, root)
+                        if status == "SUCCEEDED" and (
+                            approved_diff is None
+                            or final_diff.diff != approved_diff
+                            or final_hash != approved_workspace_hash
+                            or base_commit != approved_base_commit
+                        ):
+                            status = "FAILED"
+                            reason = (
+                                "Candidate changed after review; exported patch would not match "
+                                "reviewed candidate."
+                            )
                         target = report_dir / "final.patch"
-                        await asyncio.to_thread(
-                            target.write_text, final_diff.diff, encoding="utf-8"
+                        patch_text = (
+                            approved_diff
+                            if status == "SUCCEEDED" and approved_diff is not None
+                            else final_diff.diff
                         )
+                        await asyncio.to_thread(target.write_text, patch_text, encoding="utf-8")
                         patch_path = str(target)
                     except BaseException as exc:
                         cleanup_errors.append(f"patch: {exc}; worktree retained at {root}")

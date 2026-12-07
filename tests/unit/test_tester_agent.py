@@ -1432,3 +1432,193 @@ async def test_write_after_passing_test_run_invalidates_metrics(workspace: Path)
     result = await TesterAgent(llm, sandbox, workspace).run(_input())
     assert not result.passed
     assert result.tests_run == 0
+
+
+async def test_editing_generated_test_not_masked_by_other_test_command(workspace: Path) -> None:
+    """Editing test_a.py after it passed must invalidate its result even if test_b.py passes later."""
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(
+        SandboxConfig(task_id="tester-1", workspace_path=workspace, image="python:3.12-slim"),
+        image_digest="sha256:abc123",
+    )
+    await sandbox.start()
+
+    # Turn 1: create both test_a.py and test_b.py
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w1",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "new_str": "def test_a():\n    assert True\n",
+                        "test_root": "tests",
+                    },
+                ),
+                ToolCall(
+                    id="w2",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_b.py",
+                        "new_str": "def test_b():\n    assert True\n",
+                        "test_root": "tests",
+                    },
+                ),
+            ],
+        )
+    )
+    # Turn 2: run test_a.py -> passes
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r1",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "tests/test_a.py"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+
+    # Turn 3: edit test_a.py (e.g. introduce a failing assertion)
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w3",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "old_str": "assert True",
+                        "new_str": "assert False",
+                        "test_root": "tests",
+                    },
+                )
+            ],
+        )
+    )
+    # Turn 4: run ONLY test_b.py -> passes
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r2",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "tests/test_b.py"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+
+    # Turn 5: report COMPLETED
+    llm.enqueue_text('{"status": "COMPLETED", "content": "All passed"}')
+
+    result = await TesterAgent(llm, sandbox, workspace).run(_input())
+    assert not result.passed
+    assert result.exit_code != 0
+    assert result.execution_error is not None
+    assert "tests/test_a.py" in result.execution_error
+    assert result.provenance is not None
+    assert len(result.provenance.evidence) == 2
+    assert result.provenance.evidence[0].stale is True
+    assert result.provenance.evidence[1].stale is False
+    assert result.provenance.evidence[1].environment.image_digest == "sha256:abc123"
+
+
+async def test_rerunning_edited_test_records_fresh_provenance_and_succeeds(
+    workspace: Path,
+) -> None:
+    """Rerunning an edited test produces non-stale evidence bound to the final candidate."""
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(
+        SandboxConfig(task_id="tester-1", workspace_path=workspace, image="python:3.12-slim"),
+        image_digest="sha256:img1",
+    )
+    await sandbox.start()
+
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w1",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "new_str": "def test_a():\n    assert True\n",
+                        "test_root": "tests",
+                    },
+                )
+            ],
+        )
+    )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r1",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "tests/test_a.py"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w2",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "old_str": "assert True",
+                        "new_str": "assert 1 == 1",
+                        "test_root": "tests",
+                    },
+                )
+            ],
+        )
+    )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r2",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "tests/test_a.py"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+    llm.enqueue_text('{"status": "COMPLETED", "content": "Verified"}')
+
+    tester_input = _input().model_copy(update={"base_commit": "deadbeef"})
+    result = await TesterAgent(llm, sandbox, workspace).run(tester_input)
+    assert result.passed
+    assert result.provenance is not None
+    assert result.provenance.base_commit == "deadbeef"
+    assert result.provenance.environment.image == "python:3.12-slim"
+    assert result.provenance.environment.image_digest == "sha256:img1"
+    assert len(result.provenance.evidence) == 2
+    assert result.provenance.evidence[0].stale is True
+    assert result.provenance.evidence[1].stale is False
+    assert result.provenance.evidence[1].candidate_hash == result.provenance.candidate_hash
+    assert result.provenance.evidence[1].command == [
+        "python",
+        "-B",
+        "-m",
+        "pytest",
+        "tests/test_a.py",
+    ]

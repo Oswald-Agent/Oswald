@@ -19,9 +19,15 @@ from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 class FakeSandboxRuntime:
     """In-memory sandbox test double implementing the SandboxRuntime protocol."""
 
-    def __init__(self, config: SandboxConfig, execute_locally: bool = False) -> None:
+    def __init__(
+        self,
+        config: SandboxConfig,
+        execute_locally: bool = False,
+        image_digest: str | None = None,
+    ) -> None:
         self._config = config
         self._execute_locally = execute_locally
+        self._image_digest = image_digest if image_digest is not None else f"fake:{config.image}"
         self._status: SandboxStatus = SandboxStatus.PENDING
         self.network_isolated: bool = False
         self.executed_commands: list[list[str]] = []
@@ -60,6 +66,10 @@ class FakeSandboxRuntime:
     @property
     def status(self) -> SandboxStatus:
         return self._status
+
+    @property
+    def image_digest(self) -> str:
+        return self._image_digest
 
     def queue_response(
         self,
