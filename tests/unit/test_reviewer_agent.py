@@ -652,3 +652,227 @@ async def test_reviewer_cannot_approve_zero_tests_run(
     verdict = await ReviewerAgent(client, model="fake/reviewer").run(_input(spec, changes, results))
     assert verdict.verdict == "CHANGES_REQUESTED"
     assert "Changes cannot be approved while tests fail" in verdict.blocking_issues
+
+
+async def test_reviewer_allows_permitted_generated_test_outside_target_files(
+    review_inputs: tuple[PlanSpec, CodeChanges, TestResults],
+) -> None:
+    """Tester-authored tests in test_results.test_files pass without Coder authority."""
+    spec, changes, results = review_inputs
+    assert "tests/test_health.py" not in spec.target_files
+    changes = changes.model_copy(
+        update={
+            "modified_files": ["src/health.py", "tests/test_health.py"],
+            "diff": (
+                "diff --git a/src/health.py b/src/health.py\n"
+                "--- /dev/null\n+++ b/src/health.py\n@@ -0,0 +1,2 @@\n+def health():\n+    return 'ok'\n"
+                "diff --git a/tests/test_health.py b/tests/test_health.py\n"
+                "--- /dev/null\n+++ b/tests/test_health.py\n@@ -0,0 +1,2 @@\n+def test_health():\n+    assert True\n"
+            ),
+        }
+    )
+    client = FakeLLMClient()
+    client.enqueue_text(_response("APPROVED"))
+    verdict = await ReviewerAgent(client, model="fake/reviewer").run(_input(spec, changes, results))
+    assert verdict.verdict == "APPROVED"
+
+
+@pytest.mark.parametrize(
+    ("diff_snippet", "reported_tests"),
+    [
+        (
+            "diff --git a/src/extra.py b/src/extra.py\n"
+            "new file mode 100644\n--- /dev/null\n+++ b/src/extra.py\n@@ -0,0 +1 @@\n+x = 1\n",
+            ["tests/test_health.py"],
+        ),
+        (
+            "diff --git a/src/other.py b/src/other.py\n"
+            "--- a/src/other.py\n+++ b/src/other.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n",
+            ["tests/test_health.py"],
+        ),
+        (
+            "diff --git a/src/removed.py b/src/removed.py\n"
+            "deleted file mode 100644\n--- a/src/removed.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n",
+            ["tests/test_health.py"],
+        ),
+        (
+            "diff --git a/src/health.py b/src/renamed.py\n"
+            "similarity index 100%\nrename from src/health.py\nrename to src/renamed.py\n",
+            ["tests/test_health.py"],
+        ),
+        (
+            "diff --git a/tests/test_unreported.py b/tests/test_unreported.py\n"
+            "new file mode 100644\n--- /dev/null\n+++ b/tests/test_unreported.py\n@@ -0,0 +1 @@\n+assert True\n",
+            ["tests/test_health.py"],
+        ),
+        (
+            "diff --git a/src/sneaky.py b/src/sneaky.py\n"
+            "new file mode 100644\n--- /dev/null\n+++ b/src/sneaky.py\n@@ -0,0 +1 @@\n+x = 1\n",
+            ["tests/test_health.py", "src/sneaky.py"],
+        ),
+        (
+            "diff --git a/tests/fixtures/data.json b/tests/fixtures/data.json\n"
+            '--- a/tests/fixtures/data.json\n+++ b/tests/fixtures/data.json\n@@ -1 +1 @@\n-{}\n+{"a":1}\n',
+            ["tests/test_health.py", "tests/fixtures/data.json"],
+        ),
+    ],
+)
+async def test_reviewer_rejects_out_of_scope_diff_paths_even_if_omitted_from_modified_files(
+    review_inputs: tuple[PlanSpec, CodeChanges, TestResults],
+    diff_snippet: str,
+    reported_tests: list[str],
+) -> None:
+    """Every path in the reviewed diff must be authorized before approval."""
+    spec, changes, results = review_inputs
+    changes = changes.model_copy(update={"diff": changes.diff + "\n" + diff_snippet})
+    results = results.model_copy(update={"test_files": reported_tests})
+    client = FakeLLMClient()
+    client.enqueue_text(_response("APPROVED"))
+    with pytest.raises(ValueError, match="outside the specification"):
+        await ReviewerAgent(client, model="fake/reviewer").run(_input(spec, changes, results))
+
+
+async def test_reviewer_rejects_empty_diff_on_approval(
+    review_inputs: tuple[PlanSpec, CodeChanges, TestResults],
+) -> None:
+    """An empty diff cannot be approved."""
+    spec, changes, results = review_inputs
+    changes = changes.model_copy(update={"diff": "   ", "modified_files": []})
+    client = FakeLLMClient()
+    client.enqueue_text(_response("APPROVED"))
+    with pytest.raises(ValueError, match="empty code changes"):
+        await ReviewerAgent(client, model="fake/reviewer").run(_input(spec, changes, results))
+
+
+async def test_reviewer_allows_custom_test_root_file_reported_by_tester(
+    review_inputs: tuple[PlanSpec, CodeChanges, TestResults],
+) -> None:
+    """Tester-authored files under a validated custom test_root pass scope check."""
+    spec, changes, results = review_inputs
+    changes = changes.model_copy(
+        update={
+            "modified_files": ["src/health.py", "checks/smoke.py"],
+            "diff": (
+                "diff --git a/src/health.py b/src/health.py\n"
+                "--- /dev/null\n+++ b/src/health.py\n@@ -0,0 +1,2 @@\n+def health():\n+    return 'ok'\n"
+                "diff --git a/checks/smoke.py b/checks/smoke.py\n"
+                "--- /dev/null\n+++ b/checks/smoke.py\n@@ -0,0 +1,2 @@\n+assert True\n"
+            ),
+        }
+    )
+    results = results.model_copy(
+        update={
+            "test_files": ["checks/smoke.py"],
+            "test_roots": ["checks"],
+        }
+    )
+    client = FakeLLMClient()
+    client.enqueue_text(_response("APPROVED"))
+    verdict = await ReviewerAgent(client, model="fake/reviewer").run(_input(spec, changes, results))
+    assert verdict.verdict == "APPROVED"
+
+
+async def test_reviewer_rejects_unrecognized_file_without_matching_test_root(
+    review_inputs: tuple[PlanSpec, CodeChanges, TestResults],
+) -> None:
+    """Non-standard path in test_files is rejected if not under test_results.test_roots."""
+    spec, changes, results = review_inputs
+    changes = changes.model_copy(
+        update={
+            "modified_files": ["src/health.py", "checks/smoke.py"],
+            "diff": (
+                changes.diff + "\ndiff --git a/checks/smoke.py b/checks/smoke.py\n"
+                "new file mode 100644\n--- /dev/null\n+++ b/checks/smoke.py\n@@ -0,0 +1 @@\n+assert True\n"
+            ),
+        }
+    )
+    results = results.model_copy(update={"test_files": ["checks/smoke.py"], "test_roots": []})
+    client = FakeLLMClient()
+    client.enqueue_text(_response("APPROVED"))
+    with pytest.raises(ValueError, match="outside the specification"):
+        await ReviewerAgent(client, model="fake/reviewer").run(_input(spec, changes, results))
+
+
+async def test_tester_records_custom_test_root_for_reviewer_scope(
+    tmp_path: Path,
+) -> None:
+    """TesterAgent propagates validated custom test_root into TestResults.test_roots."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    (workspace / "app.py").write_text("value = 2\n")
+    spec = PlanSpec(
+        task_id="task-custom-root",
+        summary="Update app",
+        target_files=["app.py"],
+        content="Update app",
+    )
+    changes = CodeChanges(
+        task_id="task-custom-root",
+        summary="Updated app.py",
+        modified_files=["app.py"],
+        diff="diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n",
+        content="Updated app.py",
+    )
+    sandbox = FakeSandboxRuntime(
+        SandboxConfig(task_id="task-custom-root", workspace_path=workspace)
+    )
+    await sandbox.start()
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+
+    tester_llm = FakeLLMClient()
+    tester_llm.enqueue(
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="write-1",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "checks/smoke.py",
+                        "old_str": "",
+                        "new_str": "assert True\n",
+                        "test_root": "checks",
+                    },
+                )
+            ],
+            stop_reason=StopReason.TOOL_USE,
+        )
+    )
+    tester_llm.enqueue(
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="run-1",
+                    name="run_test_command",
+                    arguments={"command": ["pytest", "checks/smoke.py"]},
+                )
+            ],
+            stop_reason=StopReason.TOOL_USE,
+        )
+    )
+    tester_llm.enqueue_text(json.dumps({"status": "COMPLETED", "content": "# Tests\nPassed."}))
+
+    test_results = await TesterAgent(tester_llm, sandbox, workspace, model="fake/tester").run(
+        TesterInput(task_id="task-custom-root", spec=spec, changes=changes)
+    )
+
+    assert test_results.passed is True
+    assert test_results.test_files == ["checks/smoke.py"]
+    assert test_results.test_roots == ["checks"]
+
+    reviewer_changes = changes.model_copy(
+        update={
+            "modified_files": ["app.py", "checks/smoke.py"],
+            "diff": (
+                changes.diff + "\ndiff --git a/checks/smoke.py b/checks/smoke.py\n"
+                "new file mode 100644\n--- /dev/null\n+++ b/checks/smoke.py\n@@ -0,0 +1 @@\n+assert True\n"
+            ),
+        }
+    )
+    reviewer_llm = FakeLLMClient()
+    reviewer_llm.enqueue_text(_response("APPROVED"))
+    verdict = await ReviewerAgent(reviewer_llm, model="fake/reviewer").run(
+        _input(spec, reviewer_changes, test_results)
+    )
+    assert verdict.verdict == "APPROVED"
