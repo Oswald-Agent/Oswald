@@ -40,7 +40,13 @@ _IGNORED_DIFF_PREFIXES = (
 
 
 async def run_git(
-    cwd: Path, args: list[str], *, timeout_seconds: float = 30, check: bool = True
+    cwd: Path,
+    args: list[str],
+    *,
+    timeout_seconds: float | None = 30,
+    check: bool = True,
+    input_bytes: bytes | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     cmd = ["git", *args]
 
@@ -48,6 +54,8 @@ async def run_git(
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(cwd),
+            env=env,
+            stdin=asyncio.subprocess.PIPE if input_bytes is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -56,7 +64,7 @@ async def run_git(
 
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(),
+            proc.communicate(input_bytes),
             timeout=timeout_seconds,
         )
     except (TimeoutError, asyncio.CancelledError) as exc:
