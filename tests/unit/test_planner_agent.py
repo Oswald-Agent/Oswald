@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from oswald.core.agents.coder import InMemoryEventSink
+from oswald.core.agents.coder import CoderAgent, CoderInput, InMemoryEventSink
 from oswald.core.agents.planner import PlannerAgent, PlannerInput
 from oswald.core.artifacts.models import PlanSpec
 from oswald.core.llm.adapters.fake import FakeLLMClient
@@ -17,6 +17,9 @@ from oswald.core.llm.types import (
     TokenUsage,
     ToolCall,
 )
+from oswald.core.sandbox import SandboxConfig
+from oswald.core.sandbox.fake import FakeSandboxRuntime
+from oswald.core.vcs.workspace import FakeWorkspaceDiff
 
 
 @pytest.fixture
@@ -93,6 +96,96 @@ async def test_planner_agent_happy_path(workspace: Path) -> None:
     assert "planner.started" in event_types
     assert "planner.tool_call" in event_types
     assert "planner.completed" in event_types
+
+
+@pytest.mark.asyncio
+async def test_planner_keeps_check_only_steps_out_of_edit_scope(workspace: Path) -> None:
+    llm = FakeLLMClient()
+    llm.enqueue_text(
+        json.dumps(
+            {
+                "summary": "Discover the existing tests",
+                "content": "# Test discovery",
+                "tasks": [{"action": "check", "description": "Discover tests"}],
+            }
+        )
+    )
+    spec = await PlannerAgent(llm=llm, workspace_root=workspace).run(
+        PlannerInput(task_id="test-discovery", prompt="Discover tests")
+    )
+
+    assert not spec.has_open_questions
+    assert spec.target_files == []
+    assert len(spec.tasks) == 1
+    assert spec.tasks[0].action == "check"
+    assert spec.tasks[0].target_file is None
+
+
+@pytest.mark.asyncio
+async def test_planner_passes_declared_edits_to_coder(workspace: Path) -> None:
+    edits = {"create": "new.py", "modify": "main.py", "delete": "old.py"}
+    llm = FakeLLMClient()
+    llm.enqueue_text(
+        json.dumps(
+            {
+                "summary": "Update the application",
+                "content": "# Update",
+                "target_files": ["main.py"],
+                "tasks": [
+                    {"action": "check", "target_file": None, "description": "Discover tests"},
+                    *({"action": action, "target_file": path} for action, path in edits.items()),
+                ],
+            }
+        )
+    )
+    spec = await PlannerAgent(llm=llm, workspace_root=workspace).run(
+        PlannerInput(task_id="update-app", prompt="Update the application")
+    )
+
+    assert not spec.has_open_questions
+    assert spec.target_files == ["main.py", "new.py", "old.py"]
+    coder = CoderAgent(
+        llm=llm,
+        sandbox=FakeSandboxRuntime(SandboxConfig(task_id=spec.task_id, workspace_path=workspace)),
+        workspace_diff=FakeWorkspaceDiff(),
+        workspace_root=workspace,
+    )
+    prompt = coder._build_initial_messages(CoderInput(task_id=spec.task_id, spec=spec))[1].content
+    assert (
+        f"## Authorized Target Files (Strict Whitelist)\n{json.dumps(spec.target_files, indent=2)}"
+        in prompt
+    )
+    assert "[CHECK] Discover tests" in prompt
+    for action, path in edits.items():
+        assert f"[{action.upper()}] `{path}`" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {"tasks": [{"action": "modify", "target_file": None}]},
+        {"tasks": [{"action": "rename", "target_file": "main.py"}]},
+        {"tasks": [{"target_file": "main.py"}]},
+        {"tasks": [{"action": "check", "target_file": "tests/test_main.py"}]},
+        {"tasks": [{"action": "create", "target_file": " "}]},
+        {"tasks": [{"action": "delete", "target_file": "../main.py"}]},
+        {"target_files": [None]},
+        {"target_files": "main.py"},
+    ],
+)
+async def test_planner_invalid_file_scope_requires_clarification(
+    workspace: Path, invalid_fields: dict[str, object]
+) -> None:
+    llm = FakeLLMClient()
+    llm.enqueue_text(json.dumps({"summary": "Update", "content": "# Update", **invalid_fields}))
+    spec = await PlannerAgent(llm=llm, workspace_root=workspace, max_turns=1).run(
+        PlannerInput(task_id="invalid-scope", prompt="Update the application")
+    )
+
+    assert spec.has_open_questions
+    assert spec.target_files == []
+    assert spec.tasks == []
 
 
 @pytest.mark.asyncio
