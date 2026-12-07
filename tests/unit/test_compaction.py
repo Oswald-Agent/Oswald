@@ -402,3 +402,53 @@ def test_compact_tool_history_respects_context_window_budget() -> None:
     assert all(
         "[Historical read_file_range output" in m.content for m in bounded if m.role == Role.TOOL
     )
+
+
+def test_compact_tool_history_reserves_tool_schemas_and_output_tokens() -> None:
+    """Compaction accounts for tool schema tokens and max_output_tokens in its budget."""
+    from oswald.core.llm.types import ToolDefinition
+
+    tools = [
+        ToolDefinition(
+            name="run_test_command",
+            description="Execute a test command inside the sandbox. " * 20,
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+        )
+    ]
+    medium_output = "x" * 2_000  # ~500 tokens
+    messages = [
+        Message(role=Role.SYSTEM, content="System instructions"),
+        Message(role=Role.USER, content="Run tests"),
+        Message(
+            role=Role.ASSISTANT,
+            content="Running",
+            tool_calls=[
+                ToolCall(id="tc-1", name="read_file_range", arguments={"file_path": "a.py"})
+            ],
+        ),
+        Message(role=Role.TOOL, content=medium_output, tool_call_id="tc-1"),
+        Message(role=Role.ASSISTANT, content="Next"),
+    ]
+    tool_call_turns = {"tc-1": (1, "read_file_range", "a.py")}
+
+    # Without tool/output reservation, 75% of 1000 = 750 > ~510 tokens, so nothing is compacted.
+    without_reservation = compact_tool_history(
+        messages,
+        tool_call_turns,
+        current_turn=2,
+        retention_turns=12,
+        context_window=1_000,
+    )
+    assert without_reservation[3].content == medium_output
+
+    # With 300 output tokens + tool schema overhead reserved, budget drops below ~510 tokens.
+    with_reservation = compact_tool_history(
+        messages,
+        tool_call_turns,
+        current_turn=2,
+        retention_turns=12,
+        context_window=1_000,
+        tools=tools,
+        max_output_tokens=300,
+    )
+    assert "[Historical read_file_range output" in with_reservation[3].content

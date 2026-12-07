@@ -79,6 +79,7 @@ async def run(args: argparse.Namespace) -> int:
                     model=settings.planner_model,
                     max_turns=settings.planner_max_turns,
                     context_window=settings.effective_context_window(settings.planner_model),
+                    max_output_tokens=settings.effective_max_tokens(settings.planner_model),
                     budget_guard=budget_guard,
                 )
             )
@@ -92,6 +93,7 @@ async def run(args: argparse.Namespace) -> int:
                 model=settings.coder_model,
                 max_turns=settings.coder_max_turns,
                 context_window=settings.effective_context_window(settings.coder_model),
+                max_output_tokens=settings.effective_max_tokens(settings.coder_model),
                 budget_guard=budget_guard,
             ),
             tester=TesterAgent(
@@ -101,6 +103,7 @@ async def run(args: argparse.Namespace) -> int:
                 model=settings.tester_model,
                 max_turns=settings.tester_max_turns,
                 context_window=settings.effective_context_window(settings.tester_model),
+                max_output_tokens=settings.effective_max_tokens(settings.tester_model),
                 budget_guard=budget_guard,
             ),
             reviewer=ReviewerAgent(
@@ -109,6 +112,7 @@ async def run(args: argparse.Namespace) -> int:
                 workspace_root=root,
                 max_turns=settings.reviewer_max_turns,
                 context_window=settings.effective_context_window(settings.reviewer_model),
+                max_output_tokens=settings.effective_max_tokens(settings.reviewer_model),
                 budget_guard=budget_guard,
             ),
         )

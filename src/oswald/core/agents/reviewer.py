@@ -86,6 +86,7 @@ class ReviewerAgent:
         max_schema_retries: int = 2,
         max_turns: int = 10,
         context_window: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
         from oswald.core.llm.adapters.providers import resolve_provider_profile
 
@@ -95,10 +96,12 @@ class ReviewerAgent:
         self.model = model
         self.workspace_root = workspace_root
         self.indexer = indexer
+        profile = resolve_provider_profile(self.model)
         self.context_window = (
-            context_window
-            if context_window is not None
-            else resolve_provider_profile(self.model).context_window
+            context_window if context_window is not None else profile.context_window
+        )
+        self.max_output_tokens = (
+            max_output_tokens if max_output_tokens is not None else profile.default_max_tokens
         )
         self.budget_guard = budget_guard or NoOpBudgetGuard()
         self.event_sink = event_sink if event_sink is not None else NoOpEventSink()
@@ -198,13 +201,15 @@ class ReviewerAgent:
         for turn in range(1, max_loop_turns + 1):
             if self.workspace_root is not None:
                 self.budget_guard.check(data.task_id)
+                final_turn = turn >= self.max_turns
                 messages = compact_tool_history(
                     messages,
                     tool_call_history,
                     turn,
                     context_window=self.context_window,
+                    tools=[] if final_turn else SHARED_READ_TOOL_DEFINITIONS,
+                    max_output_tokens=self.max_output_tokens,
                 )
-                final_turn = turn >= self.max_turns
                 if turn == self.max_turns:
                     messages.append(
                         Message(

@@ -101,6 +101,7 @@ class TesterAgent:
         max_schema_retries: int = 2,
         prompt_path: Path | None = None,
         context_window: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
         from oswald.core.llm.adapters.providers import resolve_provider_profile
 
@@ -112,10 +113,12 @@ class TesterAgent:
         self.indexer = indexer
         self.model = model
         self.max_turns = max_turns
+        profile = resolve_provider_profile(self.model)
         self.context_window = (
-            context_window
-            if context_window is not None
-            else resolve_provider_profile(self.model).context_window
+            context_window if context_window is not None else profile.context_window
+        )
+        self.max_output_tokens = (
+            max_output_tokens if max_output_tokens is not None else profile.default_max_tokens
         )
         self.max_schema_retries = max_schema_retries
         self.prompt_path = prompt_path or _PROMPT_PATH
@@ -360,6 +363,20 @@ class TesterAgent:
                         None,
                     )
 
+                if (
+                    command_result.exit_code == 2
+                    and "ERROR collecting" in command_result.output
+                    and "ModuleNotFoundError: No module named" in command_result.output
+                    and Path(command[0]).name in {"pytest", "pytest.exe"}
+                ):
+                    return (
+                        command_result.output
+                        + "\nPytest collection could not import workspace modules without '-m': "
+                        "use ['python', '-B', '-m', 'pytest', ...].",
+                        False,
+                        None,
+                    )
+
                 # Tool invocation succeeded if the command executed in the sandbox without runtime crash/timeout
                 is_tool_success = not (
                     command_result.exit_code == 124
@@ -534,14 +551,16 @@ class TesterAgent:
         while turn < effective_max_turns:
             turn += 1
             self.budget_guard.check(data.task_id)
+            report_only = turn == effective_max_turns or report_requested
             messages = compact_tool_history(
                 messages,
                 tool_call_history,
                 turn,
                 retention_turns=12,
                 context_window=self.context_window,
+                tools=[] if report_only else TESTER_TOOL_DEFINITIONS,
+                max_output_tokens=self.max_output_tokens,
             )
-            report_only = turn == effective_max_turns or report_requested
             if report_only:
                 messages.append(
                     Message(
@@ -872,9 +891,12 @@ class TesterAgent:
             test_files = sorted(all_workspace_tests)
 
         # Quantitative metrics parsed from the latest distinct command invocations
+        # on the final workspace state (ignoring stale pre-edit exploratory runs).
+        latest_workspace_hash = execution_ledger[-1].workspace_hash if execution_ledger else None
         latest_by_command: dict[str, ExecutionLedgerEntry] = {}
         for entry in execution_ledger:
-            latest_by_command[entry.command_str] = entry
+            if entry.workspace_hash == latest_workspace_hash:
+                latest_by_command[entry.command_str] = entry
 
         latest_cmd_list = (
             [e.result for e in latest_by_command.values()] if latest_by_command else commands

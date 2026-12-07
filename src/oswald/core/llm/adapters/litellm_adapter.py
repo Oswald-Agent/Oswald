@@ -325,6 +325,7 @@ class LiteLLMAdapter:
             "api_key": api_key,
             "timeout": effective_timeout,
             "num_retries": 0,
+            "drop_params": True,
         }
 
         if request.stream or self._default_stream:

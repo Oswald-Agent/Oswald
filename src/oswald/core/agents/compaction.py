@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 
-from oswald.core.llm.types import Message, Role, ToolCall
+from oswald.core.llm.types import Message, Role, ToolCall, ToolDefinition
 
 FILE_READ_TOOLS: frozenset[str] = frozenset(
     {
@@ -145,6 +146,17 @@ def _estimate_messages_tokens(messages: list[Message]) -> int:
     return sum(_estimate_message_tokens(msg) for msg in messages)
 
 
+def _estimate_tools_tokens(tools: Sequence[ToolDefinition] | None) -> int:
+    """Estimate token overhead for tool schemas sent in LLMRequest.tools."""
+    if not tools:
+        return 0
+    total = 0
+    for tool in tools:
+        chars = len(tool.name) + len(tool.description) + len(json.dumps(tool.parameters))
+        total += 8 + chars // 4
+    return total
+
+
 def _trim_oldest_turns(messages: list[Message], target_tokens: int) -> list[Message]:
     """Drop oldest non-system turn groups after the initial prompt until within target_tokens."""
     if _estimate_messages_tokens(messages) <= target_tokens or len(messages) <= 2:
@@ -236,18 +248,25 @@ def compact_tool_history(
     current_turn: int,
     retention_turns: int = 3,
     context_window: int | None = None,
+    tools: Sequence[ToolDefinition] | None = None,
+    max_output_tokens: int | None = None,
 ) -> list[Message]:
     """Compact historical tool outputs and large write payloads older than retention_turns.
 
-    When ``context_window`` is provided and estimated tokens exceed 75% of that budget,
-    compaction tightens ``retention_turns`` down to 0 and trims oldest non-system turn groups
-    if needed so requests stay within the configured window.
+    When ``context_window`` is provided, reserves ``max_output_tokens`` (defaulting to 25% of
+    ``context_window``), ``tools`` schema tokens, and a 10% safety buffer. If estimated message
+    tokens exceed that budget, compaction tightens ``retention_turns`` down to 0 and trims
+    oldest non-system turn groups if needed.
     """
     compacted = _compact_pass(messages, tool_call_turns, current_turn, retention_turns)
     if context_window is None or context_window <= 0:
         return compacted
 
-    target_tokens = int(context_window * 0.75)
+    reserved_output = (
+        max_output_tokens if max_output_tokens is not None else int(context_window * 0.25)
+    )
+    tool_tokens = _estimate_tools_tokens(tools)
+    target_tokens = max(1, int((context_window - reserved_output - tool_tokens) * 0.9))
     if _estimate_messages_tokens(compacted) <= target_tokens:
         return compacted
 

@@ -126,6 +126,7 @@ class CoderAgent:
         max_schema_retries: int = 2,
         prompt_path: Path | None = None,
         context_window: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
         from oswald.core.llm.adapters.providers import resolve_provider_profile
 
@@ -138,10 +139,12 @@ class CoderAgent:
         self.indexer = indexer
         self.model = model
         self.max_turns = max_turns
+        profile = resolve_provider_profile(self.model)
         self.context_window = (
-            context_window
-            if context_window is not None
-            else resolve_provider_profile(self.model).context_window
+            context_window if context_window is not None else profile.context_window
+        )
+        self.max_output_tokens = (
+            max_output_tokens if max_output_tokens is not None else profile.default_max_tokens
         )
         self.max_schema_retries = max_schema_retries
         self.prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
@@ -369,14 +372,16 @@ class CoderAgent:
             turn += 1
             self.budget_guard.check(input_data.task_id)
 
+            finalize_only = turn == effective_max_turns
             messages = compact_tool_history(
                 messages,
                 tool_call_history,
                 turn,
                 retention_turns=12,
                 context_window=self.context_window,
+                tools=[] if finalize_only else CODER_TOOL_DEFINITIONS,
+                max_output_tokens=self.max_output_tokens,
             )
-            finalize_only = turn == effective_max_turns
             if not finalize_only and effective_max_turns >= 5 and turn == effective_max_turns - 2:
                 messages.append(
                     Message(
