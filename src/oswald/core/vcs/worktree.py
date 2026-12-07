@@ -9,17 +9,20 @@ import asyncio
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 import structlog
 
-from oswald.core.vcs.exceptions import GitUnavailableError, WorktreeError
+from oswald.core.vcs.exceptions import GitUnavailableError, UnsupportedChangeError, WorktreeError
 from oswald.core.vcs.models import DiffResult, WorktreeContext
 
 _TASK_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_\-\.]+$")
@@ -151,6 +154,74 @@ class WorktreeManager:
         self._git_env = git_env
         self._log = structlog.get_logger(component="vcs.worktree")
         self._active_contexts: dict[str, WorktreeContext] = {}
+        self._active_procs: dict[Path, set[asyncio.subprocess.Process]] = {}
+        self._unconfirmed_paths: set[Path] = set()
+
+    def _track_proc(self, working_dir: Path, proc: asyncio.subprocess.Process) -> None:
+        key = working_dir.resolve()
+        self._active_procs.setdefault(key, set()).add(proc)
+
+    def _untrack_proc(self, working_dir: Path, proc: asyncio.subprocess.Process) -> None:
+        key = working_dir.resolve()
+        procs = self._active_procs.get(key)
+        if procs is not None:
+            procs.discard(proc)
+            if not procs:
+                self._active_procs.pop(key, None)
+
+    def _assert_path_clean(self, path: Path, task_id: str = "") -> None:
+        resolved = path.resolve()
+        for candidate in (resolved, self.repo_path):
+            if candidate in self._unconfirmed_paths:
+                raise WorktreeError(
+                    f"Previous git operation did not confirm termination on '{candidate}'",
+                    task_id=task_id,
+                )
+        active = self._active_procs.get(resolved)
+        if active and any(p.returncode is None for p in active):
+            raise WorktreeError(
+                f"Git operation is still active on '{resolved}'",
+                task_id=task_id,
+            )
+
+    async def _terminate_git_process(
+        self,
+        proc: asyncio.subprocess.Process,
+        working_dir: Path,
+        wait_timeout: float = 5.0,
+    ) -> bool:
+        """Terminate a git subprocess and its process group, confirming all processes exited."""
+        if sys.platform != "win32":
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=wait_timeout)
+            except (TimeoutError, OSError):
+                self._unconfirmed_paths.add(working_dir)
+                return False
+
+        if sys.platform != "win32":
+            deadline = time.monotonic() + wait_timeout
+            while True:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    self._unconfirmed_paths.add(working_dir)
+                    return False
+                if time.monotonic() >= deadline:
+                    self._unconfirmed_paths.add(working_dir)
+                    return False
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await asyncio.sleep(0.02)
+
+        return proc.returncode is not None
 
     def _validate_task_id(self, task_id: str) -> None:
         """Enforce strict safe naming for task IDs to prevent path traversal."""
@@ -169,19 +240,90 @@ class WorktreeManager:
         self._validate_task_id(task_id)
         return f"oswald/task-{task_id}"
 
+    async def _run_git_bytes(
+        self,
+        args: list[str],
+        cwd: Path | None = None,
+        check: bool = True,
+        env: dict[str, str] | None = None,
+        input_bytes: bytes | None = None,
+    ) -> tuple[int, bytes, str]:
+        """Execute Git asynchronously, returning raw stdout and capturing errors."""
+        working_dir = (cwd or self.repo_path).resolve()
+        self._assert_path_clean(working_dir)
+        cmd = ["git", *args]
+        proc: asyncio.subprocess.Process | None = None
+
+        try:
+            spawn_kwargs: dict[str, Any] = {}
+            if os.name != "nt":
+                spawn_kwargs["start_new_session"] = True
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(working_dir),
+                stdin=asyncio.subprocess.PIPE if input_bytes is not None else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._git_env if env is None else env,
+                **spawn_kwargs,
+            )
+            self._track_proc(working_dir, proc)
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(input=input_bytes),
+                timeout=self._timeout,
+            )
+        except TimeoutError as exc:
+            confirmed = True
+            if proc is not None:
+                confirmed = await self._terminate_git_process(proc, working_dir)
+            if not confirmed:
+                raise WorktreeError(
+                    f"Git command timed out after {self._timeout}s and process termination "
+                    f"could not be confirmed for '{working_dir}': {' '.join(cmd)}"
+                ) from exc
+            raise WorktreeError(
+                f"Git command timed out after {self._timeout}s: {' '.join(cmd)}"
+            ) from exc
+        except asyncio.CancelledError:
+            if proc is not None:
+                await self._terminate_git_process(proc, working_dir)
+            raise
+        except FileNotFoundError as exc:
+            if await asyncio.to_thread(working_dir.is_dir):
+                raise GitUnavailableError(
+                    "Git is required to run tasks. Install git and retry."
+                ) from exc
+            raise WorktreeError(f"Workspace folder is unavailable: {working_dir}") from exc
+        except OSError as exc:
+            raise WorktreeError(f"Failed to execute git process: {exc}") from exc
+        finally:
+            if proc is not None:
+                self._untrack_proc(working_dir, proc)
+
+        stderr = stderr_bytes.decode("utf-8", errors="replace")
+        exit_code = proc.returncode if proc.returncode is not None else 1
+
+        if check and exit_code != 0:
+            raise WorktreeError(
+                f"Git command failed ({exit_code}): {' '.join(cmd)}\nStderr: {stderr.strip()}",
+                details=stderr.strip(),
+            )
+
+        return exit_code, stdout_bytes, stderr
+
     async def _run_git(
         self,
         args: list[str],
         cwd: Path | None = None,
         check: bool = True,
     ) -> tuple[int, str, str]:
-        return await run_git(
-            cwd or self.repo_path,
+        """Execute a git command asynchronously with timeout and error capturing."""
+        exit_code, stdout_bytes, stderr = await self._run_git_bytes(
             args,
-            timeout_seconds=self._timeout,
+            cwd=cwd,
             check=check,
-            env=self._git_env,
         )
+        return exit_code, stdout_bytes.decode("utf-8", errors="replace"), stderr
 
     async def create_worktree(
         self,
@@ -202,6 +344,7 @@ class WorktreeManager:
         """
         self._validate_task_id(task_id)
         worktree_path = self.get_worktree_path(task_id)
+        self._assert_path_clean(worktree_path, task_id=task_id)
         branch_name = self.get_branch_name(task_id)
 
         # Clean up any leftover previous run with the same task_id
@@ -271,8 +414,84 @@ class WorktreeManager:
             cwd=self.get_worktree_path(task_id),
         )
 
-    async def get_diff(self, task_id: str, base_ref: str | None = None) -> DiffResult:
-        """Capture the unified git diff and modified files list for a task.
+    def _resolve_base_ref(self, task_id: str, base_ref: str | None = None) -> str:
+        """Resolve the base commit/ref for diffing or verifying a task's patch."""
+        target_base = base_ref
+        if not target_base:
+            if task_id in self._active_contexts:
+                target_base = self._active_contexts[task_id].base_ref
+            else:
+                base_meta_path = self.worktree_base_dir / f".task-{task_id}.base"
+                if base_meta_path.exists():
+                    with suppress(OSError):
+                        target_base = base_meta_path.read_text(encoding="utf-8").strip()
+        return target_base or "HEAD"
+
+    async def _check_unmerged_entries(self, task_id: str, worktree_path: Path) -> None:
+        """Fail before mutating the index if the worktree has unresolved merge conflicts."""
+        _, unmerged_bytes, _ = await self._run_git_bytes(
+            ["ls-files", "-u", "-z", "--", ".", *_DIFF_EXCLUDES],
+            cwd=worktree_path,
+        )
+        if unmerged_bytes:
+            first_entry = unmerged_bytes.split(b"\x00", 1)[0]
+            _, _, path_bytes = first_entry.partition(b"\t")
+            conflict_path = (path_bytes or first_entry).decode("utf-8", errors="replace")
+            raise UnsupportedChangeError(
+                f"Unmerged conflict at '{conflict_path}' for task '{task_id}'",
+                task_id=task_id,
+            )
+
+    async def _validate_diff_inventory(
+        self,
+        task_id: str,
+        worktree_path: Path,
+        target_base: str,
+    ) -> None:
+        """Verify all changed entries are exportable and free of unsupported types."""
+        _, raw_bytes, _ = await self._run_git_bytes(
+            ["diff", "--raw", "-z", target_base, "--", ".", *_DIFF_EXCLUDES],
+            cwd=worktree_path,
+        )
+        tokens = raw_bytes.split(b"\x00")
+        idx = 0
+        while idx < len(tokens):
+            token = tokens[idx]
+            idx += 1
+            if not token:
+                continue
+            if not token.startswith(b":"):
+                continue
+            parts = token[1:].decode("utf-8", errors="replace").split()
+            if len(parts) < 5:
+                continue
+            old_mode, new_mode, _, _, status = parts[:5]
+            path = ""
+            if idx < len(tokens):
+                path = tokens[idx].decode("utf-8", errors="replace")
+                idx += 1
+            if status.startswith(("R", "C")) and idx < len(tokens):
+                path = tokens[idx].decode("utf-8", errors="replace")
+                idx += 1
+            if old_mode == "160000" or new_mode == "160000":
+                raise UnsupportedChangeError(
+                    f"Unsupported submodule/gitlink change at '{path}' for task '{task_id}'",
+                    task_id=task_id,
+                )
+            if status.startswith("U"):
+                raise UnsupportedChangeError(
+                    f"Unmerged conflict at '{path}' for task '{task_id}'",
+                    task_id=task_id,
+                )
+
+    async def get_diff(
+        self,
+        task_id: str,
+        base_ref: str | None = None,
+        *,
+        include_binary: bool = False,
+    ) -> DiffResult:
+        """Capture the git diff and modified files list for a task.
 
         Runs inside the task worktree. Uses `git add -N .` to ensure newly
         created untracked files are included in the diff. Compares against the
@@ -283,9 +502,13 @@ class WorktreeManager:
             task_id: Unique task identifier.
             base_ref: Optional explicit base commit/ref to diff against. If omitted,
                 uses the base commit the worktree was created with.
+            include_binary: When True, also capture raw `--binary` patch bytes in
+                `DiffResult.patch_bytes` for export, while keeping `DiffResult.diff`
+                free of large encoded binary payloads.
 
         Returns:
-            DiffResult containing unified diff text and list of touched files.
+            DiffResult containing prompt-safe diff text, optional raw patch bytes,
+            and touched files.
         """
         self._validate_task_id(task_id)
         worktree_path = self.get_worktree_path(task_id)
@@ -295,48 +518,121 @@ class WorktreeManager:
                 task_id=task_id,
             )
 
-        # Resolve target base commit
-        target_base = base_ref
-        if not target_base:
-            if task_id in self._active_contexts:
-                target_base = self._active_contexts[task_id].base_ref
-            else:
-                base_meta_path = self.worktree_base_dir / f".task-{task_id}.base"
-                if base_meta_path.exists():
-                    with suppress(OSError):
-                        target_base = base_meta_path.read_text(encoding="utf-8").strip()
+        target_base = self._resolve_base_ref(task_id, base_ref)
 
-        if not target_base:
-            target_base = "HEAD"
+        # Check for unmerged index entries before git add -N can clear conflict stages
+        await self._check_unmerged_entries(task_id, worktree_path)
 
         # Intent-to-add so git diff includes newly added files, excluding internal/dependency dirs
         await self._run_git(
-            ["add", "-N", "--", ".", *_DIFF_EXCLUDES], cwd=worktree_path, check=False
+            ["add", "-N", "--", ".", *_DIFF_EXCLUDES],
+            cwd=worktree_path,
+            check=True,
         )
 
-        # Capture raw unified diff against the base commit
-        _, diff_text, _ = await self._run_git(
-            ["diff", target_base, "--", ".", *_DIFF_EXCLUDES],
+        await self._validate_diff_inventory(task_id, worktree_path, target_base)
+
+        # Capture prompt-safe text diff (omits encoded binary payloads)
+        _, text_diff_bytes, _ = await self._run_git_bytes(
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                target_base,
+                "--",
+                ".",
+                *_DIFF_EXCLUDES,
+            ],
             cwd=worktree_path,
         )
 
-        # Capture file names
-        _, name_list, _ = await self._run_git(
-            ["diff", "--name-only", target_base, "--", ".", *_DIFF_EXCLUDES],
+        patch_bytes = b""
+        if include_binary:
+            _, patch_bytes, _ = await self._run_git_bytes(
+                [
+                    "diff",
+                    "--binary",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    target_base,
+                    "--",
+                    ".",
+                    *_DIFF_EXCLUDES,
+                ],
+                cwd=worktree_path,
+            )
+
+        # Capture file names with NUL delimiters to avoid path-quoting corruption
+        _, name_bytes, _ = await self._run_git_bytes(
+            ["diff", "--name-only", "-z", target_base, "--", ".", *_DIFF_EXCLUDES],
             cwd=worktree_path,
         )
         files_changed = [
-            f.strip()
-            for f in name_list.splitlines()
-            if f.strip()
-            and f.strip().replace("\\", "/").split("/", 1)[0] not in _IGNORED_DIFF_PREFIXES
+            f
+            for raw_name in name_bytes.split(b"\x00")
+            if (f := raw_name.decode("utf-8", errors="replace").strip())
+            and f.replace("\\", "/").split("/", 1)[0] not in _IGNORED_DIFF_PREFIXES
         ]
+
+        if files_changed and not (patch_bytes if include_binary else text_diff_bytes):
+            raise UnsupportedChangeError(
+                f"Changed files were detected without exportable patch content for task '{task_id}'",
+                task_id=task_id,
+            )
 
         return DiffResult(
             task_id=task_id,
-            diff=diff_text,
+            diff=text_diff_bytes.decode("utf-8", errors="replace"),
+            patch_bytes=patch_bytes,
             files_changed=files_changed,
         )
+
+    async def verify_patch(
+        self,
+        base_ref: str,
+        patch_bytes: bytes,
+        *,
+        task_id: str = "",
+    ) -> None:
+        """Verify that raw patch bytes apply cleanly onto the pinned base commit."""
+        if not patch_bytes:
+            return
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_index = Path(tmp_dir) / "verify.index"
+            git_env = os.environ if self._git_env is None else self._git_env
+            env = {**git_env, "GIT_INDEX_FILE": str(tmp_index)}
+            await self._run_git_bytes(
+                ["read-tree", base_ref],
+                cwd=self.repo_path,
+                env=env,
+            )
+            try:
+                await self._run_git_bytes(
+                    ["apply", "--check", "--cached", "--whitespace=nowarn"],
+                    cwd=self.repo_path,
+                    env=env,
+                    input_bytes=patch_bytes,
+                )
+            except WorktreeError as exc:
+                raise UnsupportedChangeError(
+                    f"Exported patch cannot be replayed cleanly on base '{base_ref}': "
+                    f"{exc.details or exc.message}",
+                    task_id=task_id,
+                    details=exc.details,
+                ) from exc
+
+    async def export_patch(
+        self,
+        task_id: str,
+        output_path: Path,
+        base_ref: str | None = None,
+    ) -> DiffResult:
+        """Capture, verify against base, and write a binary-safe patch file."""
+        diff_result = await self.get_diff(task_id, base_ref=base_ref, include_binary=True)
+        target_base = self._resolve_base_ref(task_id, base_ref)
+        await self.verify_patch(target_base, diff_result.patch_bytes, task_id=task_id)
+        await asyncio.to_thread(output_path.write_bytes, diff_result.patch_bytes)
+        return diff_result
 
     async def remove_worktree(
         self,
@@ -351,6 +647,7 @@ class WorktreeManager:
         """
         self._validate_task_id(task_id)
         worktree_path = self.get_worktree_path(task_id)
+        self._assert_path_clean(worktree_path, task_id=task_id)
         branch_name = self.get_branch_name(task_id)
 
         self._active_contexts.pop(task_id, None)

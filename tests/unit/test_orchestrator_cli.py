@@ -227,3 +227,40 @@ def test_cli_does_not_open_tui_without_a_terminal(
     capture = capsys.readouterr()
     assert capture.out == ""
     assert "a task request is required outside an interactive terminal" in capture.err
+
+
+async def test_cli_surfaces_report_persistence_failure_with_recoverable_candidate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = argparse.Namespace(
+        repo=str(tmp_path),
+        output=str(tmp_path / "reports"),
+        plan=None,
+        planner=None,
+        image=None,
+        stage_timeout=60,
+        request="Test task",
+        base_ref="HEAD",
+    )
+    result = RunResult(
+        task_id="abc",
+        status="FAILED",
+        stage="reviewer",
+        reason="Report write failed: disk full",
+        attempts=1,
+        workspace_root=str(tmp_path / "wt"),
+        patch_path=str(tmp_path / "final.patch"),
+        cleanup_errors=[
+            "report: disk full",
+            f"worktree retained at {tmp_path / 'wt'}",
+            f"recoverable candidate: {tmp_path / 'run-candidate.json'}",
+        ],
+    )
+    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
+        pipeline.return_value.run = AsyncMock(return_value=result)
+        assert await run(args) == 1
+
+    captured = capsys.readouterr()
+    assert "report: disk full" in captured.err
+    assert str(tmp_path / "final.patch") in captured.err
+    assert str(tmp_path / "wt") in captured.err

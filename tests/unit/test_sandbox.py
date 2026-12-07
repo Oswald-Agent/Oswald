@@ -405,7 +405,7 @@ async def test_docker_sandbox_exec_timeout_keeps_container_running(
     sample_config: SandboxConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SandboxTimeoutError during exec_command preserves container status so agents can recover."""
+    """SandboxTimeoutError preserves container status only when command cleanup is confirmed."""
     runtime = DockerSandboxRuntime(config=sample_config)
     runtime._status = SandboxStatus.RUNNING
 
@@ -413,8 +413,11 @@ async def test_docker_sandbox_exec_timeout_keeps_container_running(
 
     async def mock_run_docker(args: object, **kwargs: object) -> tuple[int, str, str]:
         if isinstance(args, (list, tuple)):
-            calls.append(list(args))
-            if "exec" in args:
+            arg_list = list(args)
+            calls.append(arg_list)
+            if "exec" in arg_list and "oswald-cleanup" in arg_list:
+                return 0, "OSWALD_CLEANUP_CONFIRMED\n", ""
+            if "exec" in arg_list:
                 raise SandboxTimeoutError("timed out", task_id="task-42")
         return 0, "", ""
 
@@ -425,7 +428,13 @@ async def test_docker_sandbox_exec_timeout_keeps_container_running(
         await runtime.exec_command(["sleep", "100"])
 
     assert runtime.status == SandboxStatus.RUNNING
-    assert not any("kill" in c and runtime.container_name in c for c in calls)
+    assert not any(c[0] == "kill" and runtime.container_name in c for c in calls)
+    exec_call = next(c for c in calls if "exec" in c and "oswald-cleanup" not in c)
+    cleanup_call = next(c for c in calls if "exec" in c and "oswald-cleanup" in c)
+    exec_id = next(
+        item.split("=", 1)[1] for item in exec_call if item.startswith("OSWALD_EXEC_ID=")
+    )
+    assert cleanup_call[-1] == exec_id
 
 
 async def test_fake_sandbox_timeout_kills_process(sample_config: SandboxConfig) -> None:
@@ -644,3 +653,133 @@ async def test_fake_sandbox_isolate_network(sample_config: SandboxConfig) -> Non
     await sandbox.isolate_network()
     assert sandbox.network_isolated is True
     assert ["network", "isolate"] in sandbox.executed_commands
+
+
+async def test_docker_sandbox_exec_timeout_escalates_when_cleanup_unconfirmed(
+    sample_config: SandboxConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unconfirmed command cleanup kills container, confirms stop, and blocks further execs."""
+    runtime = DockerSandboxRuntime(config=sample_config)
+    runtime._status = SandboxStatus.RUNNING
+    calls: list[list[str]] = []
+
+    async def mock_run_docker(args: object, **kwargs: object) -> tuple[int, str, str]:
+        if isinstance(args, (list, tuple)):
+            arg_list = list(args)
+            calls.append(arg_list)
+            if "exec" in arg_list and "oswald-cleanup" in arg_list:
+                return 1, "OSWALD_CLEANUP_UNCONFIRMED:42\n", ""
+            if "exec" in arg_list:
+                raise SandboxTimeoutError("timed out", task_id="task-42")
+            if arg_list[0] == "inspect":
+                return 0, "false\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(runtime, "_run_docker", mock_run_docker)
+
+    with pytest.raises(SandboxTimeoutError):
+        await runtime.exec_command(["sleep", "100"])
+
+    assert runtime.status == SandboxStatus.FAILED
+    assert any(c[0] == "kill" and runtime.container_name in c for c in calls)
+    assert any(c[0] == "inspect" and runtime.container_name in c for c in calls)
+    with pytest.raises(ContainerNotRunningError):
+        await runtime.exec_command(["echo", "after-failure"])
+
+
+async def test_docker_sandbox_exec_timeout_raises_sandbox_error_if_container_stop_unconfirmed(
+    sample_config: SandboxConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unconfirmed container termination raises SandboxError naming affected resources."""
+    runtime = DockerSandboxRuntime(config=sample_config)
+    runtime._status = SandboxStatus.RUNNING
+
+    async def mock_run_docker(args: object, **kwargs: object) -> tuple[int, str, str]:
+        if isinstance(args, (list, tuple)):
+            arg_list = list(args)
+            if "exec" in arg_list and "oswald-cleanup" in arg_list:
+                return 1, "", "exec failed"
+            if "exec" in arg_list:
+                raise SandboxTimeoutError("timed out", task_id="task-42")
+            if arg_list[0] == "inspect":
+                return 0, "true\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(runtime, "_run_docker", mock_run_docker)
+
+    with pytest.raises(SandboxError, match=runtime.container_name):
+        await runtime.exec_command(["sleep", "100"])
+
+    assert runtime.status == SandboxStatus.FAILED
+
+
+async def test_docker_sandbox_exec_timeout_prevents_delayed_file_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timed-out Docker exec terminates the in-container process before it can write a delayed file."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    delayed_file = workspace / "delayed.txt"
+    pid_file = tmp_path / "running.pid"
+
+    fake_docker_py = tmp_path / "fake_docker.py"
+    fake_docker_py.write_text(
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        "args = sys.argv[1:]\n"
+        f"pid_file = pathlib.Path({str(pid_file)!r})\n"
+        "if args[0] == 'exec':\n"
+        "    if 'oswald-cleanup' in args:\n"
+        "        assert pid_file.exists(), 'pid_file missing'\n"
+        "        pid = int(pid_file.read_text().strip())\n"
+        "        if os.name == 'nt':\n"
+        "            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], check=False, capture_output=True)\n"
+        "        else:\n"
+        "            os.kill(pid, signal.SIGKILL)\n"
+        "        time.sleep(0.05)\n"
+        "        print('OSWALD_CLEANUP_CONFIRMED')\n"
+        "        sys.exit(0)\n"
+        "    idx = args.index('oswald-sandbox-task-delayed') + 1\n"
+        "    proc = subprocess.Popen(args[idx:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    pid_file.write_text(str(proc.pid))\n"
+        "    sys.exit(proc.wait())\n"
+        "if args[0] == 'inspect':\n"
+        "    print('true')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    from typing import Any
+
+    py_exe = str(Path(sys.base_prefix) / "python.exe") if os.name == "nt" else sys.executable
+    original_create = asyncio.create_subprocess_exec
+
+    async def routed_create_subprocess_exec(
+        *args: Any, **kwargs: Any
+    ) -> asyncio.subprocess.Process:
+        if args and args[0] == "fake-docker":
+            return await original_create(py_exe, str(fake_docker_py), *args[1:], **kwargs)
+        return await original_create(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", routed_create_subprocess_exec)
+
+    config = SandboxConfig(task_id="task-delayed", workspace_path=workspace)
+    runtime = DockerSandboxRuntime(config=config, docker_bin="fake-docker")
+    runtime._status = SandboxStatus.RUNNING
+
+    with pytest.raises(SandboxTimeoutError):
+        await runtime.exec_command(
+            [
+                py_exe,
+                "-c",
+                f"import pathlib, time; time.sleep(1.5); pathlib.Path({str(delayed_file)!r}).write_text('late')",
+            ],
+            timeout_seconds=0.5,
+        )
+
+    await asyncio.sleep(1.2)
+    assert not delayed_file.exists()
+    assert runtime.status == SandboxStatus.RUNNING

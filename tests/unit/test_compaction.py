@@ -356,3 +356,99 @@ def test_compact_assistant_write_tool_calls_new_str_payloads() -> None:
         f"[Historical write_test_file new_str for 'tests/test_app.py' (15 lines, {len(large_test)} chars) "
         "compacted to conserve context]"
     )
+
+
+def test_compact_tool_history_respects_context_window_budget() -> None:
+    """When estimated tokens exceed context_window, compaction tightens retention and trims old turns."""
+    big_output = "\n".join(f"line {i}: " + ("x" * 80) for i in range(60))
+    messages = [
+        Message(role=Role.SYSTEM, content="System instructions"),
+        Message(role=Role.USER, content="Implement feature"),
+        Message(
+            role=Role.ASSISTANT,
+            content="Reading file 1",
+            tool_calls=[
+                ToolCall(id="tc-1", name="read_file_range", arguments={"file_path": "a.py"})
+            ],
+        ),
+        Message(role=Role.TOOL, content=big_output, tool_call_id="tc-1"),
+        Message(
+            role=Role.ASSISTANT,
+            content="Reading file 2",
+            tool_calls=[
+                ToolCall(id="tc-2", name="read_file_range", arguments={"file_path": "b.py"})
+            ],
+        ),
+        Message(role=Role.TOOL, content=big_output, tool_call_id="tc-2"),
+        Message(role=Role.ASSISTANT, content="Done"),
+    ]
+    tool_call_turns = {
+        "tc-1": (1, "read_file_range", "a.py"),
+        "tc-2": (2, "read_file_range", "b.py"),
+    }
+
+    # With retention_turns=12 and no context_window, nothing is compacted at turn 3.
+    unbounded = compact_tool_history(messages, tool_call_turns, current_turn=3, retention_turns=12)
+    assert unbounded[3].content == big_output
+    assert unbounded[5].content == big_output
+
+    # With a tight context_window, retention tightens so historical tool outputs are tombstoned.
+    bounded = compact_tool_history(
+        messages, tool_call_turns, current_turn=3, retention_turns=12, context_window=400
+    )
+    assert bounded[0].role == Role.SYSTEM
+    assert bounded[1].role == Role.USER
+    assert bounded[-1].content == "Done"
+    assert all(
+        "[Historical read_file_range output" in m.content for m in bounded if m.role == Role.TOOL
+    )
+
+
+def test_compact_tool_history_reserves_tool_schemas_and_output_tokens() -> None:
+    """Compaction accounts for tool schema tokens and max_output_tokens in its budget."""
+    from oswald.core.llm.types import ToolDefinition
+
+    tools = [
+        ToolDefinition(
+            name="run_test_command",
+            description="Execute a test command inside the sandbox. " * 20,
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+        )
+    ]
+    medium_output = "x" * 2_000  # ~500 tokens
+    messages = [
+        Message(role=Role.SYSTEM, content="System instructions"),
+        Message(role=Role.USER, content="Run tests"),
+        Message(
+            role=Role.ASSISTANT,
+            content="Running",
+            tool_calls=[
+                ToolCall(id="tc-1", name="read_file_range", arguments={"file_path": "a.py"})
+            ],
+        ),
+        Message(role=Role.TOOL, content=medium_output, tool_call_id="tc-1"),
+        Message(role=Role.ASSISTANT, content="Next"),
+    ]
+    tool_call_turns = {"tc-1": (1, "read_file_range", "a.py")}
+
+    # Without tool/output reservation, 75% of 1000 = 750 > ~510 tokens, so nothing is compacted.
+    without_reservation = compact_tool_history(
+        messages,
+        tool_call_turns,
+        current_turn=2,
+        retention_turns=12,
+        context_window=1_000,
+    )
+    assert without_reservation[3].content == medium_output
+
+    # With 300 output tokens + tool schema overhead reserved, budget drops below ~510 tokens.
+    with_reservation = compact_tool_history(
+        messages,
+        tool_call_turns,
+        current_turn=2,
+        retention_turns=12,
+        context_window=1_000,
+        tools=tools,
+        max_output_tokens=300,
+    )
+    assert "[Historical read_file_range output" in with_reservation[3].content

@@ -26,15 +26,18 @@ from oswald.core.artifacts.models import (
 )
 from oswald.core.artifacts.storage import (
     ArtifactConcurrencyError,
+    ArtifactCorruptionError,
     ArtifactNotFoundError,
     ArtifactStore,
     FileSystemArtifactStore,
     InMemoryArtifactStore,
+    atomic_write_text,
     compute_artifact_sha256,
 )
 
 __all__ = [
     "ArtifactConcurrencyError",
+    "ArtifactCorruptionError",
     "ArtifactNotFoundError",
     "ArtifactRef",
     "ArtifactStore",
@@ -53,6 +56,7 @@ __all__ = [
     "ReviewVerdictStatus",
     "TaskItem",
     "TestResults",
+    "atomic_write_text",
     "compute_artifact_sha256",
     "generate_task_id",
     "uuid7",

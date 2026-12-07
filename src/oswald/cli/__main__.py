@@ -38,6 +38,15 @@ async def run(args: argparse.Namespace) -> int:
     else:
         result = await orchestrator.run(args.request, base_ref=getattr(args, "base_ref", None))
     print(result.model_dump_json(indent=2, exclude={"network_disabled"}))
+    if result.cleanup_errors:
+        print(
+            f"Run cleanup/persistence error ({result.task_id}): {'; '.join(result.cleanup_errors)}",
+            file=sys.stderr,
+        )
+        if result.patch_path:
+            print(f"Recoverable patch: {result.patch_path}", file=sys.stderr)
+        if result.workspace_root:
+            print(f"Workspace path: {result.workspace_root}", file=sys.stderr)
     return 0 if result.status == "SUCCEEDED" else 1
 
 

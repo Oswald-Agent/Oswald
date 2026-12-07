@@ -408,12 +408,13 @@ def test_invalid_request_timeout_is_rejected(timeout: float) -> None:
 
 
 @pytest.mark.parametrize("model", ["deepseek/deepseek-v4-flash", "deepseek/deepseek-flash"])
+@pytest.mark.parametrize("enable_thinking", [False, True])
 async def test_deepseek_flash_uses_content_mode(
-    monkeypatch: pytest.MonkeyPatch, model: str
+    monkeypatch: pytest.MonkeyPatch, model: str, enable_thinking: bool
 ) -> None:
     complete = AsyncMock(return_value=_make_dummy_response())
     monkeypatch.setattr(litellm, "acompletion", complete)
-    await LiteLLMAdapter(api_key="test").complete(
+    await LiteLLMAdapter(api_key="test", enable_thinking=enable_thinking).complete(
         LLMRequest(model=model, messages=[Message(role=Role.USER, content="Hi")]),
     )
     assert complete.call_args.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
@@ -672,3 +673,62 @@ async def test_litellm_adapter_streams_text_and_tool_calls(
     assert resp.tool_calls[0].arguments == {"directory": "."}
     assert resp.usage.cached_tokens == 12
     assert resp.provider_metadata["streamed"] is True
+
+
+async def test_per_profile_transport_defaults_apply_per_request_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from oswald.core.llm.adapters import litellm_adapter as adapter_module
+
+    now = [0.0]
+    recorded: list[tuple[str, float, float]] = []
+
+    async def sleep(delay: float) -> None:
+        now[0] += delay
+
+    async def completion(**kwargs: Any) -> SimpleNamespace:
+        recorded.append((kwargs["model"], kwargs["timeout"], now[0]))
+        return _make_dummy_response()
+
+    monkeypatch.setattr(adapter_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(
+        adapter_module,
+        "asyncio",
+        SimpleNamespace(Lock=asyncio.Lock, timeout=asyncio.timeout, sleep=sleep),
+    )
+    monkeypatch.setattr(litellm, "acompletion", completion)
+
+    adapter = LiteLLMAdapter(
+        api_key="test",
+        timeout_seconds=120.0,
+        min_request_interval_seconds=0.0,
+        use_profile_timeout=True,
+        use_profile_interval=True,
+        retry_config=RetryConfig(max_retries=0),
+    )
+
+    await adapter.complete(
+        LLMRequest(model="gemini/gemini-2.0-flash", messages=[Message(role=Role.USER, content="1")])
+    )
+    await adapter.complete(
+        LLMRequest(model="nvidia/nemotron-3-ultra", messages=[Message(role=Role.USER, content="2")])
+    )
+    await adapter.complete(
+        LLMRequest(model="nvidia/nemotron-3-ultra", messages=[Message(role=Role.USER, content="3")])
+    )
+    await adapter.complete(
+        LLMRequest(model="groq/llama-3.3-70b", messages=[Message(role=Role.USER, content="4")])
+    )
+    await adapter.complete(
+        LLMRequest(model="groq/llama-3.3-70b", messages=[Message(role=Role.USER, content="5")])
+    )
+
+    assert recorded == [
+        ("gemini/gemini-2.0-flash", 120.0, 0.0),
+        ("nvidia/nemotron-3-ultra", 180.0, 0.0),
+        ("nvidia/nemotron-3-ultra", 180.0, 2.0),
+        ("groq/llama-3.3-70b", 120.0, 2.0),
+        ("groq/llama-3.3-70b", 120.0, 5.0),
+    ]

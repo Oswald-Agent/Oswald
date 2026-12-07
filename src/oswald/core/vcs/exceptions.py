@@ -20,3 +20,7 @@ class WorktreeError(VCSError):
 
 class GitUnavailableError(WorktreeError):
     """The Git executable is missing."""
+
+
+class UnsupportedChangeError(WorktreeError):
+    """Raised when a worktree contains changes that cannot be exported or replayed."""
