@@ -104,3 +104,103 @@ RunPicker {
     height: auto;
     color: $text-muted;
 }
+
+#review-results {
+    height: auto;
+    max-height: 4;
+    padding: 0 1;
+    scrollbar-size: 1 1;
+}
+
+.review-result {
+    height: 2;
+}
+
+.patch-action {
+    width: 19;
+    min-width: 0;
+    height: 1;
+    border: none;
+    margin: 0 1 0 0;
+}
+
+.review-paths {
+    width: 1fr;
+    height: 2;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    color: $text-muted;
+}
+
+ReviewScreen {
+    padding: 0 1;
+}
+
+#review-repository {
+    width: 100%;
+    height: auto;
+    max-height: 3;
+    color: $text-muted;
+}
+
+#review-panes {
+    height: 1fr;
+    min-height: 3;
+}
+
+#review-file-pane {
+    width: 2fr;
+    min-width: 12;
+    border-right: solid $boost;
+}
+
+#review-diff-pane {
+    width: 3fr;
+    min-width: 20;
+    padding-left: 1;
+}
+
+#review-files, #review-diff {
+    height: 1fr;
+    min-height: 1;
+    border: none;
+    padding: 0;
+    scrollbar-size: 1 1;
+}
+
+#review-title {
+    width: 100%;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    text-style: bold;
+}
+
+.review-actions {
+    height: 1;
+    width: 100%;
+}
+
+.review-actions Button {
+    width: 1fr;
+    min-width: 0;
+    height: 1;
+    border: none;
+    padding: 0;
+}
+
+#review-counts {
+    text-style: bold;
+}
+
+#review-error-scroll {
+    height: auto;
+    max-height: 3;
+    scrollbar-size: 1 1;
+}
+
+#review-error {
+    width: 100%;
+    height: auto;
+    color: $error;
+}

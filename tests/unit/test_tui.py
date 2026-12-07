@@ -3,20 +3,25 @@
 import asyncio
 from datetime import UTC, datetime
 
+import pytest
 from textual.pilot import Pilot
 from textual.widgets import Input, Static, TextArea
 
 from oswald.cli.tui.app import OswaldApp
 from oswald.cli.tui.clarification import QuestionPanel
 from oswald.cli.tui.resume import RunPicker
+from oswald.cli.tui.review import ReviewScreen
 from oswald.core.services.interactive import (
     Answer,
     AttemptProgress,
     Clarification,
     LogEvent,
     Outcome,
+    PatchReview,
     ProgressSink,
     Project,
+    ReviewFile,
+    RunState,
     SavedRun,
     Workspace,
 )
@@ -33,6 +38,9 @@ class FakeExecution:
         self.cleaned = asyncio.Event()
         self.release_cleanup = asyncio.Event()
         self.block = False
+        self.review_calls: list[tuple[str, tuple[bool, ...]]] = []
+        self.review_release = asyncio.Event()
+        self.review_release.set()
         self.sink: ProgressSink | None = None
         self.outcome = Outcome("Succeeded", "report.json", "final.patch")
         self.resume_outcome = Outcome("Awaiting clarification", clarification=QUESTIONS)
@@ -84,6 +92,10 @@ class FakeExecution:
     ) -> Outcome:
         self.continuations.append((run_id, answers))
         return self.resume_outcome
+
+    async def complete_review(self, run_id: str, decisions: tuple[bool, ...]) -> None:
+        self.review_calls.append((run_id, decisions))
+        await self.review_release.wait()
 
 
 async def _type_request(app: OswaldApp, pilot: Pilot[None], request: str) -> None:
@@ -259,3 +271,101 @@ async def test_log_retention_and_reading_history() -> None:
             app.log_view.append(LogEvent(f"new {index:03d}"))
         assert len(app.log_view.lines) == 500
         assert "message 000" not in _log(app)
+
+
+def _review_outcome() -> Outcome:
+    files = tuple(
+        ReviewFile(
+            f"{name}.py",
+            f"{name}.py",
+            "Modified",
+            f"@@ -1,+1 @@\n-old {name}\n+[bold]new {name}\x1b\n"
+            + (" context\n" * 3000 + "+last line\n" if name == "d" else ""),
+        )
+        for name in "abcd"
+    )
+    return Outcome(
+        "Succeeded", "run.json", "final.patch", review=PatchReview("run", "/repo", files)
+    )
+
+
+async def test_patch_review_keyboard_revisits_decisions_and_survives_reopening() -> None:
+    fake = FakeExecution()
+    fake.outcome = _review_outcome()
+    app = OswaldApp(fake)
+    async with app.run_test(size=(48, 17)) as pilot:
+        await _type_request(app, pilot, "Generate changes")
+        await pilot.press("shift+tab", "enter")
+        assert isinstance(app.screen, ReviewScreen)
+        screen = app.screen
+        assert screen.apply_button.disabled
+        assert "4 Pending" in str(screen.counts.content)
+
+        await pilot.press("end", "r")
+        await pilot.pause()
+        assert "d.py" in str(screen.title_line.content)
+        assert screen.diff.text.endswith("+last line\n")
+        assert "[bold]new d" in screen.diff.text
+        assert "\x1b" not in screen.diff.text
+        await pilot.press("enter", "pagedown")
+        assert screen.diff.scroll_y > 0
+        await pilot.press("shift+tab", "home", "a", "down", "r", "down")
+        assert "c.py" in str(screen.title_line.content)
+        assert "1 Accepted · 2 Rejected · 1 Pending" in str(screen.counts.content)
+        assert screen.apply_button.disabled
+        assert not fake.review_calls
+
+        await pilot.press("escape")
+        await pilot.click(".patch-action")
+        assert isinstance(app.screen, ReviewScreen)
+        screen = app.screen
+        assert "c.py" in str(screen.title_line.content)
+        assert "1 Accepted · 2 Rejected · 1 Pending" in str(screen.counts.content)
+        await pilot.press("a", "home", "u")
+        assert screen.apply_button.disabled
+        await pilot.press("a")
+        assert not screen.apply_button.disabled
+        assert str(screen.apply_button.label) == "Apply accepted (2)"
+        assert not fake.review_calls
+
+        fake.review_release.clear()
+        await pilot.click("#review-apply")
+        assert screen.apply_button.disabled
+        await pilot.press("escape", "ctrl+q", "ctrl+c")
+        await pilot.click("#review-apply")
+        assert app.screen is screen
+        assert fake.review_calls == [("run", (True, False, True, False))]
+        fake.review_release.set()
+        await pilot.pause()
+        assert "Applied unstaged changes · 2 accepted · 2 rejected" in " ".join(_log(app).split())
+        await pilot.click(".patch-action")
+        assert len(fake.review_calls) == 1
+        assert not isinstance(app.screen, ReviewScreen)
+
+
+async def test_patch_review_can_finish_with_every_file_rejected() -> None:
+    fake = FakeExecution()
+    fake.outcome = _review_outcome()
+    app = OswaldApp(fake)
+    async with app.run_test() as pilot:
+        await _type_request(app, pilot, "Generate changes")
+        await pilot.click(".patch-action")
+        await pilot.press("r", "down", "r", "down", "r", "down", "r")
+        assert isinstance(app.screen, ReviewScreen)
+        assert str(app.screen.apply_button.label) == "Finish review"
+        await pilot.click("#review-apply")
+        assert fake.review_calls == [("run", (False,) * 4)]
+        assert not isinstance(app.screen, ReviewScreen)
+        assert "Review complete · 0 accepted · 4 rejected" in _log(app)
+
+
+@pytest.mark.parametrize("state", ["Succeeded", "Failed"])
+async def test_patch_review_action_requires_a_reviewable_success(state: RunState) -> None:
+    fake = FakeExecution()
+    review = _review_outcome().review if state == "Failed" else None
+    fake.outcome = Outcome(state, "run.json", "final.patch", review=review)
+    app = OswaldApp(fake)
+    async with app.run_test() as pilot:
+        await _type_request(app, pilot, "Generate changes")
+        assert not app.query(".patch-action")
+        assert "Patch  final.patch" in _log(app)

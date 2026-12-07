@@ -1,11 +1,12 @@
 """Local interactive adapter for the existing pipeline and its saved reports."""
 
 import asyncio
+import hashlib
 import json
 import re
 import threading
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -25,8 +26,10 @@ from oswald.core.services.interactive import (
     Clarification,
     ExecutionError,
     Outcome,
+    PatchReview,
     ProgressSink,
     Project,
+    ReviewFile,
     RunState,
     SavedRun,
     Workspace,
@@ -34,6 +37,7 @@ from oswald.core.services.interactive import (
 from oswald.core.services.progress import publish_progress
 from oswald.core.services.runtime import RuntimeOptions, build_orchestrator
 from oswald.core.vcs.exceptions import WorktreeError
+from oswald.core.vcs.patch import FilePatch, PatchError, apply_selected, parse_patch, validate_patch
 from oswald.core.vcs.snapshot import Snapshot, resolve_snapshot, snapshot_paths
 from oswald.observability.logging import configure_logging
 
@@ -52,6 +56,14 @@ def _run_id(value: str) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedReview:
+    review: PatchReview
+    base_commit: str
+    files: tuple[FilePatch, ...]
+    digest: bytes
+
+
 class LocalExecution:
     def __init__(self, options: RuntimeOptions, *, verbose: bool = False) -> None:
         self.options = replace(options, output=options.output.resolve())
@@ -60,6 +72,9 @@ class LocalExecution:
         self._snapshot: Snapshot | None = None
         self._workspace: Workspace | None = None
         self._running = False
+        self._reviews: dict[str, _PreparedReview] = {}
+        self._completed_reviews: set[str] = set()
+        self._applying_review = False
 
     async def _project_snapshot(self) -> Snapshot:
         if self._snapshot is None:
@@ -291,8 +306,8 @@ class LocalExecution:
         progress: ProgressSink,
         execute: Callable[[Orchestrator], Awaitable[RunResult]],
     ) -> Outcome:
-        if self._running:
-            raise ExecutionError("An execution is already in progress.")
+        if self._running or self._applying_review:
+            raise ExecutionError("Wait for the active operation to finish.")
         self._running = True
         completed_id: str | None = None
         loop = asyncio.get_running_loop()
@@ -333,6 +348,127 @@ class LocalExecution:
             self._running = False
         return await self._outcome(result)
 
+    def _review_patch(self, result: RunResult) -> bytes:
+        directory = self._report_dir(result.task_id)
+        patch = directory / "final.patch"
+        if Path(result.patch_path) != patch or not patch.is_file():
+            raise ExecutionError("The saved final.patch is missing or invalid. Inspect the report.")
+        return patch.read_bytes()
+
+    async def _prepare_review(self, result: RunResult) -> PatchReview | None:
+        if result.task_id in self._completed_reviews:
+            return None
+        if result.task_id in self._reviews:
+            return self._reviews[result.task_id].review
+
+        def prepare(data: bytes) -> _PreparedReview | None:
+            files = parse_patch(data)
+            if not files:
+                return None
+            if not Path(result.repo_path).is_absolute() or not re.fullmatch(
+                r"(?:[0-9a-f]{40}|[0-9a-f]{64})", result.base_commit
+            ):
+                raise ExecutionError("The saved repository or base commit is missing or invalid.")
+            review = PatchReview(
+                result.task_id,
+                result.repo_path,
+                tuple(
+                    ReviewFile(
+                        file.source,
+                        file.destination,
+                        file.kind,
+                        file.data.decode(errors="backslashreplace"),
+                    )
+                    for file in files
+                ),
+            )
+            return _PreparedReview(review, result.base_commit, files, hashlib.sha256(data).digest())
+
+        data = await asyncio.to_thread(self._review_patch, result)
+        prepared = await asyncio.to_thread(prepare, data)
+        if prepared is None:
+            return None
+        await validate_patch(self.options.output, prepared.files, data)
+        if result.task_id in self._completed_reviews:
+            return None
+        return self._reviews.setdefault(result.task_id, prepared).review
+
+    async def complete_review(self, run_id: str, decisions: tuple[bool, ...]) -> None:
+        if self._running or self._applying_review:
+            raise ExecutionError("Wait for the active operation to finish.")
+        if run_id in self._completed_reviews:
+            raise ExecutionError("This patch review is already complete.")
+        prepared = self._reviews.get(run_id)
+        if prepared is None:
+            raise ExecutionError("This patch is unavailable for review.")
+        if len(decisions) != len(prepared.files) or any(
+            type(item) is not bool for item in decisions
+        ):
+            raise ExecutionError("Decide every file before completing review.")
+        if not any(decisions):
+            self._completed_reviews.add(run_id)
+            del self._reviews[run_id]
+            return
+
+        self._applying_review = True
+        task = asyncio.create_task(self._apply_review(prepared, decisions))
+        try:
+            # Own the Git operation through completion, even if a caller stops waiting.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+            task.result()
+            self._completed_reviews.add(run_id)
+            del self._reviews[run_id]
+        finally:
+            self._applying_review = False
+
+    async def _apply_review(self, prepared: _PreparedReview, decisions: tuple[bool, ...]) -> None:
+        run_id = prepared.review.run_id
+        try:
+            report = await asyncio.to_thread(self._report_dir, run_id)
+            result = await Orchestrator.read_run(report)
+            if (
+                result.status != "SUCCEEDED"
+                or result.cleanup_errors
+                or result.repo_path != prepared.review.repository
+                or result.base_commit != prepared.base_commit
+            ):
+                raise ExecutionError(
+                    "The saved run changed. Restore the original run report and retry."
+                )
+
+            def patch_unchanged() -> bool:
+                return hashlib.sha256(self._review_patch(result)).digest() == prepared.digest
+
+            if not await asyncio.to_thread(patch_unchanged):
+                raise ExecutionError(
+                    "final.patch changed during review. Restore the original patch and retry."
+                )
+        except (OSError, ValueError) as exc:
+            raise ExecutionError(
+                "Cannot read the saved run or patch. Restore the artifacts and retry."
+            ) from exc
+
+        repository = Path(prepared.review.repository)
+        # Protect all run artifacts when the output directory is inside the worktree.
+        output = self.options.output
+        protected = output if output != repository and output.is_relative_to(repository) else report
+        try:
+            await apply_selected(
+                repository,
+                prepared.base_commit,
+                prepared.files,
+                decisions,
+                protected=protected.relative_to(repository).as_posix()
+                if protected.is_relative_to(repository)
+                else None,
+            )
+        except PatchError as exc:
+            raise ExecutionError(str(exc)) from exc
+
     async def _outcome(
         self, result: RunResult, *, questions: Clarification | None = None
     ) -> Outcome:
@@ -351,4 +487,15 @@ class LocalExecution:
                 state = "Awaiting clarification"
         if state == "Failed":
             detail = f"Execution failed during {result.stage}. See the saved report for details."
-        return Outcome(state, str(report), result.patch_path, questions, detail)
+        review = None
+        review_error = ""
+        if state == "Succeeded" and result.patch_path:
+            try:
+                review = await self._prepare_review(result)
+            except (ExecutionError, PatchError) as exc:
+                review_error = str(exc)
+            except OSError:
+                review_error = "Cannot read final.patch. Check the saved patch and its permissions."
+        return Outcome(
+            state, str(report), result.patch_path, questions, detail, review, review_error
+        )

@@ -23,10 +23,9 @@ _STATE_COLORS = {
 }
 
 
-def plain(value: str, *, multiline: bool = False) -> str:
-    return "".join(
-        char if char.isprintable() or (multiline and char == "\n") else "�" for char in value
-    )
+def plain(value: str, *, multiline: bool = False, tabs: bool = False) -> str:
+    preserved = ("\n" if multiline else "") + ("\t" if tabs else "")
+    return "".join(char if char.isprintable() or char in preserved else "�" for char in value)
 
 
 class ExecutionLog(RichLog):

@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Never
 from unittest.mock import patch
@@ -16,15 +17,24 @@ import pytest
 import structlog
 from filelock import FileLock
 
+from oswald.cli.tui.app import OswaldApp
+from oswald.cli.tui.review import ReviewScreen
 from oswald.core.artifacts.models import PlanSpec
 from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.llm.types import LLMRequest, LLMResponse
 from oswald.core.orchestrator import PlannerInput, RunResult
 from oswald.core.orchestrator.pipeline import Orchestrator, RunInUseError, SavedRunChangedError
-from oswald.core.services.interactive import AttemptProgress, ExecutionError, LogEvent, Project
+from oswald.core.services.interactive import (
+    AttemptProgress,
+    ExecutionError,
+    LogEvent,
+    Outcome,
+    Project,
+)
 from oswald.core.services.local import LocalExecution
 from oswald.core.services.progress import publish_progress
 from oswald.core.services.runtime import RuntimeOptions
+from oswald.core.vcs.worktree import WorktreeManager
 
 
 def git(repo: Path, *args: str) -> str:
@@ -248,3 +258,264 @@ def test_structured_event_translation_never_emits_provider_fields() -> None:
         "Model response received",
         "Failed. See the saved report.",
     ]
+
+
+async def _patch_report(
+    repo: Path,
+    edit: Callable[[Path], None],
+    *,
+    current_repo: Path | None = None,
+) -> tuple[LocalExecution, Path, Outcome]:
+    run_id = uuid4().hex
+    manager = WorktreeManager(repo, worktree_base_dir=repo.parent / "worktrees")
+    context = await manager.create_worktree(run_id)
+    try:
+        edit(context.worktree_path)
+        diff = await manager.get_diff(run_id)
+    finally:
+        await manager.remove_worktree(run_id)
+    output = repo.parent / "reports"
+    report = output / run_id
+    report.mkdir(parents=True)
+    artifact = report / "final.patch"
+    artifact.write_text(diff.diff, encoding="utf-8")
+    result = RunResult(
+        task_id=run_id,
+        status="SUCCEEDED",
+        stage="reviewer",
+        reason="complete",
+        attempts=1,
+        base_commit=context.base_ref,
+        repo_path=str(repo),
+        patch_path=str(artifact),
+    )
+    (report / "run.json").write_text(result.model_dump_json())
+    execution = LocalExecution(RuntimeOptions(current_repo or repo, output))
+    outcome = await execution.resume(run_id, lambda _: None)
+    return execution, artifact, outcome
+
+
+async def test_review_mixed_application_preserves_index_and_artifacts(checkout: Path) -> None:
+    file_names = ("a.py", "b.py", "c.py", "d.py")
+    for name in (*file_names, "staged", "unstaged"):
+        (checkout / name).write_text("original\n")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "Base")
+
+    def edit(tree: Path) -> None:
+        for name in file_names:
+            (tree / name).write_text(f"generated {name}\n")
+
+    other_repo = checkout.parent / "other"
+    other_repo.mkdir()
+    git(other_repo, "init")
+    execution, artifact, outcome = await _patch_report(checkout, edit, current_repo=other_repo)
+    assert outcome.review is not None, outcome.review_error
+    review = outcome.review
+    assert [file.destination for file in review.files] == list(file_names)
+    assert review.repository == str(checkout)
+
+    (checkout / "staged").write_text("staged edit\n")
+    git(checkout, "add", "staged")
+    (checkout / "unstaged").write_text("unstaged edit\n")
+    (checkout / "untracked").write_text("untracked edit\n")
+    index = (checkout / ".git" / "index").read_bytes()
+    patch_bytes = artifact.read_bytes()
+    report_bytes = artifact.with_name("run.json").read_bytes()
+    assert all((checkout / name).read_text() == "original\n" for name in file_names)
+
+    await execution.complete_review(review.run_id, (True, False, True, False))
+    assert [(checkout / name).read_text() for name in file_names] == [
+        "generated a.py\n",
+        "original\n",
+        "generated c.py\n",
+        "original\n",
+    ]
+    assert (checkout / ".git" / "index").read_bytes() == index
+    for name in ("staged", "unstaged", "untracked"):
+        assert (checkout / name).read_text() == f"{name} edit\n"
+    assert not (other_repo / "a.py").exists()
+    assert artifact.read_bytes() == patch_bytes
+    assert artifact.with_name("run.json").read_bytes() == report_bytes
+    with pytest.raises(ExecutionError, match="already complete"):
+        await execution.complete_review(review.run_id, (True, False, True, False))
+
+
+async def test_review_conflict_leaves_every_file_unchanged_and_can_retry(checkout: Path) -> None:
+    for name in ("a.py", "b.py"):
+        (checkout / name).write_text("original\n")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "Base")
+
+    def edit(tree: Path) -> None:
+        for name in ("a.py", "b.py"):
+            (tree / name).write_text("generated\n")
+
+    execution, _, outcome = await _patch_report(checkout, edit)
+    assert outcome.review is not None, outcome.review_error
+    (checkout / "b.py").write_text("user edit\n")
+
+    # Supply the completed run at the pipeline boundary. The review uses the real
+    # local service, saved artifacts, and both Git commands.
+    with patch.object(execution, "submit", return_value=outcome):
+        app = OswaldApp(execution)
+        async with app.run_test() as pilot:
+            app.composer.prompt.value = "Generate changes"
+            await pilot.press("enter")
+            await pilot.click(".patch-action")
+            assert isinstance(app.screen, ReviewScreen)
+            screen = app.screen
+            await pilot.press("a", "down", "a")
+            await pilot.click("#review-apply")
+            await app.workers.wait_for_complete()
+            assert app.screen is screen
+            assert "Git preflight failed" in str(screen.error.content)
+            assert "b.py" in str(screen.error.content)
+            assert "2 Accepted · 0 Rejected · 0 Pending" in str(screen.counts.content)
+            assert not screen.apply_button.disabled
+            assert (checkout / "a.py").read_text() == "original\n"
+            assert (checkout / "b.py").read_text() == "user edit\n"
+
+            (checkout / "b.py").write_text("original\n")
+            await pilot.pause(0.25)  # Allow Textual's button press animation to finish.
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.screen is not screen
+            assert all((checkout / name).read_text() == "generated\n" for name in ("a.py", "b.py"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable file modes require POSIX")
+async def test_review_applies_renames_modes_and_git_quoted_paths(checkout: Path) -> None:
+    for name in ('é "old" name.py', "delete.py", "script", "tab\tfile", "type-change"):
+        (checkout / name).write_bytes(b"no final newline")
+    (checkout / "delete.py").write_bytes(b"deleted content")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "Base")
+
+    def edit(tree: Path) -> None:
+        (tree / 'é "old" name.py').rename(tree / 'é "new" name.py')
+        (tree / "delete.py").unlink()
+        (tree / "another b/path").parent.mkdir()
+        (tree / "another b/path").write_bytes(b"added without newline")
+        (tree / "script").chmod(0o755)
+        (tree / "tab\tfile").write_bytes(b"changed without newline")
+        (tree / "type-change").unlink()
+        (tree / "type-change").symlink_to("script")
+
+    execution, artifact, outcome = await _patch_report(checkout, edit)
+    assert outcome.review is not None, outcome.review_error
+    assert {(file.source, file.destination, file.kind) for file in outcome.review.files} == {
+        (None, "another b/path", "Added"),
+        ("delete.py", None, "Deleted"),
+        ('é "old" name.py', 'é "new" name.py', "Renamed"),
+        ("script", "script", "Mode changed"),
+        ("tab\tfile", "tab\tfile", "Modified"),
+        ("type-change", "type-change", "Replaced"),
+    }
+    assert b"\\ No newline at end of file" in artifact.read_bytes()
+    await execution.complete_review(outcome.review.run_id, (True,) * 6)
+    assert not (checkout / "delete.py").exists()
+    assert not (checkout / 'é "old" name.py').exists()
+    assert (checkout / 'é "new" name.py').read_bytes() == b"no final newline"
+    assert (checkout / "another b/path").read_bytes() == b"added without newline"
+    assert (checkout / "tab\tfile").read_bytes() == b"changed without newline"
+    assert (checkout / "script").stat().st_mode & 0o111
+    assert (checkout / "type-change").readlink() == Path("script")
+
+
+async def test_review_validates_patch_and_repository_before_apply(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (checkout / "a.py").write_text("original\n")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "Base")
+
+    def edit(tree: Path) -> None:
+        (tree / "a.py").write_text("generated\n")
+
+    execution, artifact, outcome = await _patch_report(checkout, edit)
+    assert outcome.review is not None, outcome.review_error
+    run_id = outcome.review.run_id
+    original = artifact.read_bytes()
+    artifact.write_bytes(original.replace(b"+generated", b"+tampered"))
+    with pytest.raises(ExecutionError, match=r"final\.patch changed"):
+        await execution.complete_review(run_id, (True,))
+    artifact.write_bytes(original)
+
+    moved = checkout.with_name("relocated")
+    await asyncio.to_thread(checkout.rename, moved)
+    with pytest.raises(ExecutionError, match="original Git repository"):
+        await execution.complete_review(run_id, (True,))
+    await asyncio.to_thread(checkout.mkdir)
+    with pytest.raises(ExecutionError, match="original Git repository"):
+        await execution.complete_review(run_id, (True,))
+    await asyncio.to_thread(checkout.rmdir)
+    await asyncio.to_thread(moved.rename, checkout)
+    assert (checkout / "a.py").read_text() == "original\n"
+
+    monkeypatch.setenv("GIT_DIR", str(checkout.parent / "unrelated.git"))
+    await execution.complete_review(run_id, (True,))
+    assert (checkout / "a.py").read_text() == "generated\n"
+
+
+@pytest.mark.parametrize(
+    ("replacement", "error"),
+    [
+        (b"", ""),
+        (b"not a patch\n", "Expected a Git unified diff"),
+        (b"diff --git a/a.py b/a.py\nindex 123..456 100644\n", "no changes"),
+        (
+            b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1 @@\n-old\n+new\n",
+            "line counts",
+        ),
+        (
+            b"diff --git a/a.py b/a.py\nindex 123..456 100644\nBinary files a/a.py and b/a.py differ\n",
+            "Binary changes",
+        ),
+        (
+            b"diff --git a/../a.py b/../a.py\nold mode 100644\nnew mode 100755\n",
+            "Unsafe repository-relative path",
+        ),
+    ],
+)
+async def test_unreviewable_artifacts_have_no_review(
+    checkout: Path, replacement: bytes, error: str
+) -> None:
+    git(checkout, "commit", "--allow-empty", "-m", "Base")
+    execution, artifact, original = await _patch_report(checkout, lambda _: None)
+    assert original.review is None
+    artifact.write_bytes(replacement)
+    reloaded = await execution.resume(artifact.parent.name, lambda _: None)
+    assert reloaded.state == "Succeeded"
+    assert reloaded.review is None
+    if error:
+        assert error in reloaded.review_error
+    else:
+        assert not reloaded.review_error
+
+
+async def test_review_reports_structural_dependencies_and_allows_rejecting_everything(
+    checkout: Path,
+) -> None:
+    (checkout / "path").write_text("original\n")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-m", "Base")
+
+    def edit(tree: Path) -> None:
+        (tree / "path").unlink()
+        (tree / "path").mkdir()
+        (tree / "path" / "child").write_text("generated\n")
+
+    execution, artifact, outcome = await _patch_report(checkout, edit)
+    assert outcome.review is not None, outcome.review_error
+    index = (checkout / ".git" / "index").read_bytes()
+    patch = artifact.read_bytes()
+    with pytest.raises(ExecutionError, match="overlap"):
+        await execution.complete_review(outcome.review.run_id, (True, False))
+    await execution.complete_review(outcome.review.run_id, (False, False))
+    assert (checkout / "path").read_text() == "original\n"
+    assert (checkout / ".git" / "index").read_bytes() == index
+    assert artifact.read_bytes() == patch
+    with pytest.raises(ExecutionError, match="already complete"):
+        await execution.complete_review(outcome.review.run_id, (False, False))

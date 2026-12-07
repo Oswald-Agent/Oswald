@@ -53,12 +53,29 @@ class Answer:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewFile:
+    source: str | None
+    destination: str | None
+    kind: str
+    diff: str
+
+
+@dataclass(frozen=True, slots=True)
+class PatchReview:
+    run_id: str
+    repository: str
+    files: tuple[ReviewFile, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Outcome:
     state: RunState
     report: str = ""
     patch: str = ""
     clarification: Clarification | None = None
     detail: str = ""
+    review: PatchReview | None = None
+    review_error: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,3 +108,7 @@ class InteractiveExecution(Protocol):
     async def resume(
         self, run_id: str, progress: ProgressSink, *, answers: tuple[Answer, ...] = ()
     ) -> Outcome: ...
+
+    async def complete_review(self, run_id: str, decisions: tuple[bool, ...]) -> None:
+        """Complete a review with True for accepted and False for rejected, in file order."""
+        ...
