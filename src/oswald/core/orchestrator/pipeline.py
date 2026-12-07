@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import re
 import shutil
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -188,6 +189,18 @@ async def _resolve_execution_image_with_plan(
     return await ensure_composite_image(matched, tag=compute_composite_tag(matched))
 
 
+def _format_caret_requirement(package: str, raw_version: str) -> str:
+    """Translate a caret constraint (e.g. ^0.19.0) into a bounded PEP 440 range."""
+    match = re.match(r"^(\d+(?:\.\d+)*)(.*)$", raw_version)
+    if not match:
+        return f"{package}>={raw_version}"
+    parts = [int(segment) for segment in match.group(1).split(".")]
+    bump_idx = next((idx for idx, value in enumerate(parts) if value > 0), len(parts) - 1)
+    upper_parts = [*parts[:bump_idx], parts[bump_idx] + 1, *([0] * (len(parts) - bump_idx - 1))]
+    upper_bound = ".".join(str(part) for part in upper_parts)
+    return f"{package}>={raw_version},<{upper_bound}"
+
+
 def _format_python_requirement(package: str, version: str | None) -> str:
     """Format a Python package and optional version/specifier into a valid PEP 508 requirement."""
     if not version:
@@ -198,7 +211,7 @@ def _format_python_requirement(package: str, version: str | None) -> str:
     if ver.startswith(("==", ">=", "<=", "!=", "~=", "===", ">", "<", "@")):
         return f"{package}{ver}"
     if ver.startswith("^"):
-        return f"{package}>={ver[1:].strip()}"
+        return _format_caret_requirement(package, ver[1:].strip())
     return f"{package}=={ver}"
 
 

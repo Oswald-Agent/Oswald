@@ -12,5 +12,7 @@ DEEPSEEK_PROFILE = ProviderProfile(
     default_stream=False,
     supports_prompt_caching=False,
     thinking_disable_extra_body={"thinking": {"type": "disabled"}},
+    # Message / _translate_message do not round-trip reasoning_content across tool turns yet.
+    force_disable_thinking=True,
     api_key_env="DEEPSEEK_API_KEY",
 )

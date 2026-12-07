@@ -189,35 +189,35 @@ class Settings(BaseSettings):
 
         return resolve_provider_profile(model or self.default_model)
 
-    def effective_timeout_seconds(self) -> float:
+    def effective_timeout_seconds(self, model: str | None = None) -> float:
         """Return explicit LLM_TIMEOUT_SECONDS or the active provider profile default."""
         if "llm_timeout_seconds" in self.model_fields_set:
             return self.llm_timeout_seconds
-        return self.resolve_llm_profile().default_timeout_seconds
+        return self.resolve_llm_profile(model).default_timeout_seconds
 
-    def effective_min_request_interval_seconds(self) -> float:
+    def effective_min_request_interval_seconds(self, model: str | None = None) -> float:
         """Return explicit LLM_MIN_REQUEST_INTERVAL_SECONDS or the active provider profile default."""
         if "llm_min_request_interval_seconds" in self.model_fields_set:
             return self.llm_min_request_interval_seconds
-        return self.resolve_llm_profile().default_min_request_interval_seconds
+        return self.resolve_llm_profile(model).default_min_request_interval_seconds
 
-    def effective_max_tokens(self) -> int:
+    def effective_max_tokens(self, model: str | None = None) -> int:
         """Return explicit LLM_MAX_TOKENS or the active provider profile default."""
         if self.llm_max_tokens is not None:
             return self.llm_max_tokens
-        return self.resolve_llm_profile().default_max_tokens
+        return self.resolve_llm_profile(model).default_max_tokens
 
-    def effective_context_window(self) -> int:
+    def effective_context_window(self, model: str | None = None) -> int:
         """Return explicit LLM_CONTEXT_WINDOW or the active provider profile default."""
         if self.llm_context_window is not None:
             return self.llm_context_window
-        return self.resolve_llm_profile().context_window
+        return self.resolve_llm_profile(model).context_window
 
-    def effective_stream(self) -> bool | None:
+    def effective_stream(self, model: str | None = None) -> bool | None:
         """Return explicit LLM_STREAM if set, otherwise the active provider profile default."""
         if self.llm_stream is not None:
             return self.llm_stream
-        return self.resolve_llm_profile().default_stream
+        return self.resolve_llm_profile(model).default_stream
 
     def provider_api_keys(self) -> dict[str, str]:
         """Return non-empty per-provider API keys keyed by their env var name."""

@@ -1257,7 +1257,10 @@ async def test_teardown_residual_worktree_does_not_fail_succeeded_run(
         ("uvicorn[standard]", ">=0.27.0,<0.30.0", "uvicorn[standard]>=0.27.0,<0.30.0"),
         ("pydantic", "==2.5.0", "pydantic==2.5.0"),
         ("httpx", "~=0.26.0", "httpx~=0.26.0"),
-        ("aiosqlite", "^0.19.0", "aiosqlite>=0.19.0"),
+        ("aiosqlite", "^0.19.0", "aiosqlite>=0.19.0,<0.20.0"),
+        ("pydantic", "^1.2.3", "pydantic>=1.2.3,<2.0.0"),
+        ("anyio", "^0.0.3", "anyio>=0.0.3,<0.0.4"),
+        ("rich", "^1.2", "rich>=1.2,<2.0"),
     ],
 )
 def test_format_python_requirement_handles_specifiers(

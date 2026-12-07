@@ -80,7 +80,10 @@ class PlannerAgent:
         max_turns: int = 15,
         max_schema_retries: int = 2,
         prompt_path: Path | None = None,
+        context_window: int | None = None,
     ) -> None:
+        from oswald.core.llm.adapters.providers import resolve_provider_profile
+
         self.llm = llm
         self.workspace_root = Path(workspace_root).resolve()
         self.budget_guard: BudgetGuard = budget_guard or NoOpBudgetGuard()
@@ -88,6 +91,11 @@ class PlannerAgent:
         self.indexer = indexer
         self.model = model or Settings().planner_model
         self.max_turns = max_turns
+        self.context_window = (
+            context_window
+            if context_window is not None
+            else resolve_provider_profile(self.model).context_window
+        )
         self.max_schema_retries = max_schema_retries
         self.prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
 
@@ -278,7 +286,12 @@ class PlannerAgent:
 
         for turn in range(1, self.max_turns + 1):
             self.budget_guard.check(input_data.task_id)
-            messages = compact_tool_history(messages, tool_call_history, turn)
+            messages = compact_tool_history(
+                messages,
+                tool_call_history,
+                turn,
+                context_window=self.context_window,
+            )
             final_turn = turn == self.max_turns
             if final_turn:
                 messages.append(

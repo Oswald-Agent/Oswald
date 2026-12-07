@@ -85,13 +85,21 @@ class ReviewerAgent:
         prompt_path: Path | None = None,
         max_schema_retries: int = 2,
         max_turns: int = 10,
+        context_window: int | None = None,
     ) -> None:
+        from oswald.core.llm.adapters.providers import resolve_provider_profile
+
         if not model.strip():
             raise ValueError("Reviewer model must not be blank")
         self.llm = llm
         self.model = model
         self.workspace_root = workspace_root
         self.indexer = indexer
+        self.context_window = (
+            context_window
+            if context_window is not None
+            else resolve_provider_profile(self.model).context_window
+        )
         self.budget_guard = budget_guard or NoOpBudgetGuard()
         self.event_sink = event_sink if event_sink is not None else NoOpEventSink()
         self.prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
@@ -190,7 +198,12 @@ class ReviewerAgent:
         for turn in range(1, max_loop_turns + 1):
             if self.workspace_root is not None:
                 self.budget_guard.check(data.task_id)
-                messages = compact_tool_history(messages, tool_call_history, turn)
+                messages = compact_tool_history(
+                    messages,
+                    tool_call_history,
+                    turn,
+                    context_window=self.context_window,
+                )
                 final_turn = turn >= self.max_turns
                 if turn == self.max_turns:
                     messages.append(

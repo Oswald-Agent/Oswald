@@ -129,6 +129,8 @@ class LiteLLMAdapter:
         enable_thinking: bool | None = None,
         default_max_tokens: int | None = None,
         provider_api_keys: dict[str, str] | None = None,
+        use_profile_timeout: bool = False,
+        use_profile_interval: bool = False,
     ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
@@ -136,6 +138,8 @@ class LiteLLMAdapter:
             raise ValueError("min_request_interval_seconds must be finite and nonnegative")
         self._timeout_seconds = timeout_seconds
         self._min_request_interval_seconds = min_request_interval_seconds
+        self._use_profile_timeout = use_profile_timeout
+        self._use_profile_interval = use_profile_interval
         self._explicit_stream = default_stream
         env_stream = os.getenv("OSWALD_LLM_STREAM", "").lower()
         self._default_stream = (
@@ -157,6 +161,8 @@ class LiteLLMAdapter:
         self._provider_api_keys = dict(provider_api_keys or {})
         self._request_lock = asyncio.Lock()
         self._last_request_started: float | None = None
+        self._provider_locks: dict[str, asyncio.Lock] = {}
+        self._last_request_started_by_provider: dict[str, float] = {}
         self._api_key = api_key
         self._api_base = api_base
         self._retry_config = retry_config or RetryConfig()
@@ -165,34 +171,62 @@ class LiteLLMAdapter:
         # Suppress LiteLLM's verbose stdout logging in favor of structlog
         litellm.suppress_debug_info = True
 
-    async def _wait_for_request_slot(self) -> None:
-        if self._min_request_interval_seconds == 0:
+    async def _wait_for_request_slot(
+        self,
+        *,
+        profile_name: str | None = None,
+        min_interval_seconds: float | None = None,
+    ) -> None:
+        interval = (
+            self._min_request_interval_seconds
+            if min_interval_seconds is None
+            else min_interval_seconds
+        )
+        if interval == 0:
+            return
+        if profile_name is not None and self._use_profile_interval:
+            lock = self._provider_locks.setdefault(profile_name, asyncio.Lock())
+            async with lock:
+                last_started = self._last_request_started_by_provider.get(profile_name)
+                if last_started is not None:
+                    remaining = last_started + interval - time.monotonic()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                self._last_request_started_by_provider[profile_name] = time.monotonic()
             return
         async with self._request_lock:
             if self._last_request_started is not None:
-                remaining = (
-                    self._last_request_started
-                    + self._min_request_interval_seconds
-                    - time.monotonic()
-                )
+                remaining = self._last_request_started + interval - time.monotonic()
                 if remaining > 0:
                     await asyncio.sleep(remaining)
             self._last_request_started = time.monotonic()
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
-        kwargs = self._build_litellm_kwargs(request)
+        profile = resolve_provider_profile(request.model)
+        effective_timeout = (
+            profile.default_timeout_seconds if self._use_profile_timeout else self._timeout_seconds
+        )
+        effective_interval = (
+            profile.default_min_request_interval_seconds
+            if self._use_profile_interval
+            else self._min_request_interval_seconds
+        )
+        kwargs = self._build_litellm_kwargs(request, timeout_seconds=effective_timeout)
 
         async def _call() -> LLMResponse:
-            await self._wait_for_request_slot()
+            await self._wait_for_request_slot(
+                profile_name=profile.name,
+                min_interval_seconds=effective_interval,
+            )
             start = time.monotonic()
             try:
                 logger.debug(
                     "llm.completion.started",
                     run_id=self._run_id,
                     model=request.model,
-                    timeout_seconds=self._timeout_seconds,
+                    timeout_seconds=effective_timeout,
                 )
-                async with asyncio.timeout(self._timeout_seconds):
+                async with asyncio.timeout(effective_timeout):
                     raw = await litellm.acompletion(**kwargs)
                     if kwargs.get("stream"):
                         response = await self._consume_stream(raw, request.model, start)
@@ -215,7 +249,7 @@ class LiteLLMAdapter:
                 return response
             except (TimeoutError, LiteLLMTimeout) as exc:
                 raise LLMProviderError(
-                    f"Model request timed out after {self._timeout_seconds:g} seconds",
+                    f"Model request timed out after {effective_timeout:g} seconds",
                     model=request.model,
                     is_retryable=True,
                 ) from exc
@@ -250,8 +284,22 @@ class LiteLLMAdapter:
             run_id=self._run_id,
         )
 
-    def _build_litellm_kwargs(self, request: LLMRequest) -> dict[str, Any]:
+    def _build_litellm_kwargs(
+        self,
+        request: LLMRequest,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
         profile = resolve_provider_profile(request.model)
+        effective_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else (
+                profile.default_timeout_seconds
+                if self._use_profile_timeout
+                else self._timeout_seconds
+            )
+        )
         messages = [
             self._translate_message(m, auto_cache=bool(self._enable_prompt_caching))
             for m in request.messages
@@ -275,7 +323,7 @@ class LiteLLMAdapter:
             "max_tokens": max_tokens,
             "temperature": request.temperature,
             "api_key": api_key,
-            "timeout": self._timeout_seconds,
+            "timeout": effective_timeout,
             "num_retries": 0,
         }
 

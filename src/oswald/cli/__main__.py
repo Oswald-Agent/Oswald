@@ -52,6 +52,8 @@ async def run(args: argparse.Namespace) -> int:
         api_base=settings.llm_base_url,
         timeout_seconds=settings.effective_timeout_seconds(),
         min_request_interval_seconds=settings.effective_min_request_interval_seconds(),
+        use_profile_timeout="llm_timeout_seconds" not in settings.model_fields_set,
+        use_profile_interval="llm_min_request_interval_seconds" not in settings.model_fields_set,
         default_stream=settings.effective_stream(),
         enable_thinking=settings.llm_enable_thinking,
         default_max_tokens=settings.llm_max_tokens,
@@ -76,6 +78,7 @@ async def run(args: argparse.Namespace) -> int:
                     root,
                     model=settings.planner_model,
                     max_turns=settings.planner_max_turns,
+                    context_window=settings.effective_context_window(settings.planner_model),
                     budget_guard=budget_guard,
                 )
             )
@@ -88,6 +91,7 @@ async def run(args: argparse.Namespace) -> int:
                 root,
                 model=settings.coder_model,
                 max_turns=settings.coder_max_turns,
+                context_window=settings.effective_context_window(settings.coder_model),
                 budget_guard=budget_guard,
             ),
             tester=TesterAgent(
@@ -96,6 +100,7 @@ async def run(args: argparse.Namespace) -> int:
                 root,
                 model=settings.tester_model,
                 max_turns=settings.tester_max_turns,
+                context_window=settings.effective_context_window(settings.tester_model),
                 budget_guard=budget_guard,
             ),
             reviewer=ReviewerAgent(
@@ -103,6 +108,7 @@ async def run(args: argparse.Namespace) -> int:
                 model=settings.reviewer_model,
                 workspace_root=root,
                 max_turns=settings.reviewer_max_turns,
+                context_window=settings.effective_context_window(settings.reviewer_model),
                 budget_guard=budget_guard,
             ),
         )
