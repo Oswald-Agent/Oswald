@@ -230,7 +230,7 @@ async def test_pipeline_declines_locked_or_changed_run(checkout: Path) -> None:
     (directory / "run.json").write_text(new_result.model_dump_json())
     with (
         FileLock(directory / ".continue.lock"),
-        pytest.raises(RunInUseError, match="already being continued"),
+        pytest.raises(RunInUseError, match=f"Task {task_id} is busy"),
     ):
         await pipeline.continue_task(task_id)
     with pytest.raises(SavedRunChangedError, match="saved run has changed"):

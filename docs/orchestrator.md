@@ -188,10 +188,11 @@ The CLI also streams JSONL progress events to `<output>/progress.jsonl`, shared
 across runs in that output directory. Rotation keeps the current file and two
 backups (`progress.jsonl.1` and `.2`), targeting 1 MiB per file. Rotation bounds
 history, not a single exceptionally large record; full task artifacts and sandbox
-command logs have their own existing retention behavior. Use separate output
-directories for concurrently running CLI processes, since file rotation is
-process-local. Per-run final metrics, including one small summary for each agent
-attempt, remain in `<output>/<task-id>/run.json` under `metrics` and in stdout JSON.
+command logs have their own existing retention behavior. Processes sharing an
+output root serialize writes and rotation through `progress.lock`. Use the full
+`task_id` field to filter task events in the shared log. Per-run final metrics,
+including one small summary for each agent attempt, remain in
+`<output>/<task-id>/run.json` under `metrics` and in stdout JSON.
 
 The default event sink discards raw lifecycle/tool event objects after use. Only
 small counters, the current action, and the bounded pipeline's attempt summaries
@@ -257,8 +258,30 @@ remain in the store.
 This uses the saved `run.json`, `request.json`, artifacts, and `final.patch`, so it
 also supports runs produced before this command existed. Abrupt process kills
 without a saved terminal report are unsupported. Runs with cleanup errors require
-recovery of their retained workspace first. Do not continue a task while another
-invocation of that task is running.
+recovery of their retained workspace first. An invocation owns the task from
+execution through report persistence and worktree cleanup. If another CLI process
+tries to continue a saved task during that time, it exits with code `1` and prints
+a busy error with the task ID. Retry after the owning invocation exits.
+
+## Concurrent local CLI runs
+
+The tested envelope is two independent tasks on the same committed Git repository
+on a Linux host with local storage and Docker. Both tasks can use the same
+`--output` directory or separate output directories. Each task has its own Git
+worktree, container, artifacts, and final patch. A continuation must use the
+original output root. Keep a single copy of each active task directory and keep
+outputs on a local filesystem that supports file locking. For parallel runs
+against a plain folder, keep all output outside the source folder so one run's
+reports cannot be captured in another run's baseline. The parallel tests cover
+committed Git repositories.
+
+Each default sandbox has a ceiling of 2 CPUs, 2 GiB of RAM, and 512 PIDs. Two
+concurrent sandboxes can request up to 4 CPUs, 4 GiB, and 1,024 PIDs in aggregate.
+Allow additional capacity for the host, Docker, and both CLI processes. Worktrees,
+patches, artifacts, command logs, and images also consume disk space. Oswald
+doesn't schedule across invocations or enforce an aggregate resource or model
+provider limit. Keep the combined model request rate and token usage within your
+provider's quotas.
 
 ## Programmatic use and optional Planner overrides
 
