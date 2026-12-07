@@ -2,8 +2,8 @@
 
 import asyncio
 import contextlib
+import json
 import re
-import shutil
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +11,7 @@ from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 import structlog
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from oswald.core.agents.coder import CoderInput
 from oswald.core.agents.reviewer import ReviewerInput
@@ -28,7 +28,12 @@ from oswald.core.artifacts.models import (
     ReviewVerdict,
     TestResults,
 )
-from oswald.core.artifacts.storage import ArtifactStore
+from oswald.core.artifacts.storage import (
+    ArtifactCorruptionError,
+    ArtifactNotFoundError,
+    ArtifactStore,
+    atomic_write_text,
+)
 from oswald.core.sandbox import (
     default_manifest_registry,
     resolve_execution_image,
@@ -66,6 +71,19 @@ class Agents:
     coder: Agent[CoderInput, CodeChanges]
     tester: Agent[TesterInput, TestResults]
     reviewer: Agent[ReviewerInput, ReviewVerdict]
+
+
+class CheckpointRecoveryError(ValueError):
+    """Raised when a saved task checkpoint cannot be safely recovered."""
+
+
+_CHECKPOINT_ARTIFACT_MODELS: dict[str, type[BaseArtifact]] = {
+    "spec": PlanSpec,
+    "code_changes": CodeChanges,
+    "review_changes": CodeChanges,
+    "test_results": TestResults,
+    "review": ReviewVerdict,
+}
 
 
 class RunResult(BaseArtifact):
@@ -260,23 +278,60 @@ class Orchestrator:
         if UUID(task_id).hex != task_id:
             raise ValueError("Expected the task ID printed by the orchestrator")
         report_dir = self.output_dir / task_id
-        previous = RunResult.model_validate_json(
-            await asyncio.to_thread((report_dir / "run.json").read_text, encoding="utf-8")
-        )
+        run_path = report_dir / "run.json"
+        try:
+            run_raw = await asyncio.to_thread(run_path.read_text, encoding="utf-8")
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise CheckpointRecoveryError(
+                f"Failed to read run report at {run_path}: {exc}"
+            ) from exc
+        try:
+            previous = RunResult.model_validate_json(run_raw)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise CheckpointRecoveryError(f"Corrupted run report at {run_path}: {exc}") from exc
         if previous.task_id != task_id:
             raise ValueError("Saved run belongs to another task")
         if previous.status == "SUCCEEDED":
             return previous
         if previous.cleanup_errors:
             raise ValueError("Recover the retained workspace/cleanup errors before continuing")
-        data = PlannerInput.model_validate_json(
-            await asyncio.to_thread((report_dir / "request.json").read_text, encoding="utf-8")
-        )
+        request_path = report_dir / "request.json"
+        try:
+            request_raw = await asyncio.to_thread(request_path.read_text, encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise CheckpointRecoveryError(f"Missing saved request at {request_path}") from exc
+        except OSError as exc:
+            raise CheckpointRecoveryError(
+                f"Failed to read saved request at {request_path}: {exc}"
+            ) from exc
+        try:
+            data = PlannerInput.model_validate_json(request_raw)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise CheckpointRecoveryError(
+                f"Corrupted saved request at {request_path}: {exc}"
+            ) from exc
         if data.task_id != task_id or data.base_commit != previous.base_commit:
             raise ValueError("Saved request does not match the run")
+        latest_refs_by_name: dict[str, ArtifactRef] = {}
+        for ref in previous.artifacts:
+            latest_refs_by_name[ref.name] = ref
+        for name, ref in latest_refs_by_name.items():
+            model_cls = _CHECKPOINT_ARTIFACT_MODELS.get(name)
+            if model_cls is None:
+                continue
+            try:
+                await self.store.load(ref, model_cls)
+            except (ArtifactCorruptionError, ArtifactNotFoundError, ValueError) as exc:
+                raise CheckpointRecoveryError(
+                    f"Cannot recover saved '{name}' checkpoint (v{ref.version}) for task {task_id}: {exc}"
+                ) from exc
         # Keep the preceding outcome reviewable even after run.json is updated.
         await asyncio.to_thread(
-            shutil.copyfile, report_dir / "run.json", report_dir / f"run-{uuid4().hex}.json"
+            atomic_write_text,
+            report_dir / f"run-{uuid4().hex}.json",
+            run_raw,
         )
         # Explicit CLI or orchestrator image takes absolute precedence; otherwise use continue parameter
         effective_image = self.image if self.image is not None else image
@@ -562,11 +617,10 @@ class Orchestrator:
             )
             refs.append(ref)
             attempt_dir = report_dir / f"attempt-{attempt}"
-            await asyncio.to_thread(attempt_dir.mkdir, exist_ok=True)
             await asyncio.to_thread(
-                (attempt_dir / f"{name}.json").write_text,
+                atomic_write_text,
+                attempt_dir / f"{name}.json",
                 validated.model_dump_json(indent=2),
-                encoding="utf-8",
             )
             return validated
 
@@ -574,10 +628,7 @@ class Orchestrator:
             ref = next((ref for ref in reversed(refs) if ref.name == name), None)
             if ref is None:
                 return None
-            try:
-                artifact = await self.store.load(ref, model)
-            except Exception:
-                return None
+            artifact = await self.store.load(ref, model)
             if artifact.task_id != task_id:
                 raise ValueError(f"{name} belongs to another task")
             return artifact
@@ -650,11 +701,11 @@ class Orchestrator:
             root = context.worktree_path
             base_commit = context.base_ref
             await asyncio.to_thread(
-                (report_dir / "request.json").write_text,
+                atomic_write_text,
+                report_dir / "request.json",
                 PlannerInput(
                     task_id=task_id, request=request, workspace_root=root, base_commit=base_commit
                 ).model_dump_json(indent=2),
-                encoding="utf-8",
             )
             if previous and previous.patch_path and resume_stage != "planner":
                 target = report_dir / "final.patch"
@@ -877,23 +928,10 @@ class Orchestrator:
                     try:
                         final_diff = await call(manager.get_diff(task_id))
                         target = report_dir / "final.patch"
-                        await asyncio.to_thread(
-                            target.write_text, final_diff.diff, encoding="utf-8"
-                        )
+                        await asyncio.to_thread(atomic_write_text, target, final_diff.diff)
                         patch_path = str(target)
                     except BaseException as exc:
                         cleanup_errors.append(f"patch: {exc}; worktree retained at {root}")
-                    if patch_path and not cleanup_errors:
-                        try:
-                            await call(manager.remove_worktree(task_id))
-                            if await asyncio.to_thread(root.exists):
-                                logger.warning(
-                                    "run.worktree_residual",
-                                    task_id=task_id,
-                                    path=str(root),
-                                )
-                        except BaseException as exc:
-                            cleanup_errors.append(f"worktree: {exc}")
 
             teardown_task = asyncio.create_task(_teardown())
             while not teardown_task.done():
@@ -922,21 +960,107 @@ class Orchestrator:
                 resume_stage=resume_stage if stage in {"workspace", "sandbox"} else stage,
                 findings=findings,
             )
-            while True:
-                try:
-                    await asyncio.shield(
-                        asyncio.to_thread(
-                            (report_dir / "run.json").write_text,
-                            result.model_dump_json(indent=2),
-                            encoding="utf-8",
+
+            async def _persist_report(res: RunResult) -> None:
+                payload = res.model_dump_json(indent=2)
+                while True:
+                    try:
+                        await asyncio.shield(
+                            asyncio.to_thread(
+                                atomic_write_text,
+                                report_dir / "run.json",
+                                payload,
+                            )
                         )
+                        return
+                    except asyncio.CancelledError:
+                        continue
+
+            def _write_recovery_candidate(res: RunResult) -> Path | None:
+                payload = res.model_dump_json(indent=2)
+                candidates = [
+                    report_dir / f"run-candidate-{uuid4().hex}.json",
+                    self.output_dir / f"{task_id}.run-candidate.json",
+                ]
+                for candidate in candidates:
+                    try:
+                        atomic_write_text(candidate, payload)
+                    except BaseException as cand_exc:
+                        logger.warning(
+                            "run.recovery_candidate_write_failed",
+                            path=str(candidate),
+                            error=str(cand_exc),
+                        )
+                        continue
+                    return candidate
+                return None
+
+            report_persisted = False
+            try:
+                await _persist_report(result)
+                report_persisted = True
+            except BaseException as exc:
+                logger.error("run.report_write_failed", error=str(exc))
+                cleanup_errors.append(f"report: {exc}")
+                if root is not None:
+                    cleanup_errors.append(f"worktree retained at {root}")
+                if status != "CANCELLED":
+                    status = "FAILED"
+                    reason = (
+                        f"{reason}; Report write failed: {exc}"
+                        if reason
+                        else f"Report write failed: {exc}"
                     )
-                    break
-                except asyncio.CancelledError:
-                    continue
+                result = result.model_copy(
+                    update={
+                        "status": status,
+                        "reason": reason,
+                        "cleanup_errors": list(cleanup_errors),
+                    }
+                )
+                candidate_path = await asyncio.to_thread(_write_recovery_candidate, result)
+                if candidate_path is not None:
+                    cleanup_errors.append(f"recoverable candidate: {candidate_path}")
+                    result = result.model_copy(update={"cleanup_errors": list(cleanup_errors)})
+
+            if (
+                report_persisted
+                and root is not None
+                and manager is not None
+                and workspace_restored
+                and patch_path
+                and not cleanup_errors
+            ):
+                try:
+                    await call(manager.remove_worktree(task_id))
+                    if await asyncio.to_thread(root.exists):
+                        logger.warning(
+                            "run.worktree_residual",
+                            task_id=task_id,
+                            path=str(root),
+                        )
                 except BaseException as exc:
-                    logger.error("run.report_write_failed", error=str(exc))
-                    break
+                    cleanup_errors.append(f"worktree: {exc}")
+                    if status != "CANCELLED":
+                        status = "FAILED"
+                        reason = (
+                            f"{reason}; Cleanup failed: worktree: {exc}"
+                            if reason
+                            else f"Cleanup failed: worktree: {exc}"
+                        )
+                    result = result.model_copy(
+                        update={
+                            "status": status,
+                            "reason": reason,
+                            "cleanup_errors": list(cleanup_errors),
+                        }
+                    )
+                    try:
+                        await _persist_report(result)
+                    except BaseException as report_exc:
+                        logger.error("run.report_write_failed", error=str(report_exc))
+                        cleanup_errors.append(f"report: {report_exc}")
+                        result = result.model_copy(update={"cleanup_errors": list(cleanup_errors)})
             totals = result.metrics.model_dump(exclude={"agents"})
             verification: dict[str, str | int] = {}
             if latest_tests is not None:

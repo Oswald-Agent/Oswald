@@ -1,14 +1,19 @@
 """Unit tests for pipeline artifact schemas, versioned storage, and identifiers."""
 
+import hashlib
+import json
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
 from oswald.core.artifacts import (
     ArtifactConcurrencyError,
+    ArtifactCorruptionError,
     ArtifactNotFoundError,
+    ArtifactRef,
     CodeChanges,
     DependencySpec,
     FileSystemArtifactStore,
@@ -338,3 +343,142 @@ def test_uuid7_generation() -> None:
     assert isinstance(task_id, str)
     parsed = uuid.UUID(task_id)
     assert parsed.version == 7
+
+
+@pytest.mark.asyncio
+async def test_filesystem_artifact_store_rejects_tampered_payload(tmp_path: Path) -> None:
+    """Verify FileSystemArtifactStore rejects a payload whose hash no longer matches its ref."""
+    store = FileSystemArtifactStore(base_dir=tmp_path)
+    changes = CodeChanges(
+        task_id="task-tamper",
+        summary="Original summary",
+        modified_files=["foo.py"],
+        diff="+foo",
+        content="# Changes",
+    )
+    ref = await store.save("task-tamper", "code_changes", changes)
+    payload_file = tmp_path / "task-tamper" / "code_changes" / f"v1_{ref.sha256[:12]}.json"
+    tampered = json.loads(payload_file.read_text(encoding="utf-8"))
+    tampered["summary"] = "Tampered summary"
+    payload_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+
+    with pytest.raises(ArtifactCorruptionError, match="hash mismatch"):
+        await store.load(ref, CodeChanges)
+    with pytest.raises(ArtifactCorruptionError, match="hash mismatch"):
+        await store.load_latest("task-tamper", "code_changes", CodeChanges)
+
+
+@pytest.mark.asyncio
+async def test_filesystem_artifact_store_rejects_corrupted_json_payload(tmp_path: Path) -> None:
+    """Verify FileSystemArtifactStore rejects truncated/corrupted JSON payloads."""
+    store = FileSystemArtifactStore(base_dir=tmp_path)
+    changes = CodeChanges(
+        task_id="task-corrupt",
+        summary="Original summary",
+        modified_files=["foo.py"],
+        diff="+foo",
+        content="# Changes",
+    )
+    ref = await store.save("task-corrupt", "code_changes", changes)
+    payload_file = tmp_path / "task-corrupt" / "code_changes" / f"v1_{ref.sha256[:12]}.json"
+    payload_file.write_text("{truncated", encoding="utf-8")
+
+    with pytest.raises(ArtifactCorruptionError, match="Corrupted artifact JSON"):
+        await store.load(ref, CodeChanges)
+
+
+@pytest.mark.asyncio
+async def test_filesystem_artifact_store_interrupted_write_preserves_prior_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """Interrupted writes during v2 save leave v1 readable and leave no stray temp files."""
+    store = FileSystemArtifactStore(base_dir=tmp_path)
+    v1 = CodeChanges(
+        task_id="task-interrupt",
+        summary="Version 1",
+        modified_files=["foo.py"],
+        diff="+v1",
+        content="# v1",
+    )
+    v2 = CodeChanges(
+        task_id="task-interrupt",
+        summary="Version 2",
+        modified_files=["foo.py"],
+        diff="+v2",
+        content="# v2",
+    )
+    ref1 = await store.save("task-interrupt", "code_changes", v1)
+
+    with (
+        patch("oswald.core.artifacts.storage.os.replace", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        await store.save("task-interrupt", "code_changes", v2)
+
+    artifact_dir = tmp_path / "task-interrupt" / "code_changes"
+    assert not list(artifact_dir.glob("*.tmp"))
+    assert await store.latest("task-interrupt", "code_changes") == ref1
+    loaded = await store.load_latest("task-interrupt", "code_changes", CodeChanges)
+    assert loaded.summary == "Version 1"
+
+
+@pytest.mark.asyncio
+async def test_filesystem_artifact_store_corrupted_lineage_raises_recovery_error(
+    tmp_path: Path,
+) -> None:
+    """Corrupted _lineage.json must raise ArtifactCorruptionError instead of returning empty."""
+    store = FileSystemArtifactStore(base_dir=tmp_path)
+    changes = CodeChanges(
+        task_id="task-lineage",
+        summary="Valid",
+        modified_files=["foo.py"],
+        diff="+foo",
+        content="# Valid",
+    )
+    await store.save("task-lineage", "code_changes", changes)
+    lineage_file = tmp_path / "task-lineage" / "code_changes" / "_lineage.json"
+    lineage_file.write_text("{corrupt", encoding="utf-8")
+
+    with pytest.raises(ArtifactCorruptionError, match="Corrupted lineage metadata"):
+        await store.latest("task-lineage", "code_changes")
+    with pytest.raises(ArtifactCorruptionError, match="Corrupted lineage metadata"):
+        await store.history("task-lineage", "code_changes")
+    with pytest.raises(ArtifactCorruptionError, match="Corrupted lineage metadata"):
+        await store.load_latest("task-lineage", "code_changes", CodeChanges)
+
+
+@pytest.mark.asyncio
+async def test_filesystem_artifact_store_loads_legacy_artifact_without_new_optional_fields(
+    tmp_path: Path,
+) -> None:
+    """Older artifacts missing newly-added default fields remain readable when their hash matches."""
+    store = FileSystemArtifactStore(base_dir=tmp_path)
+    legacy_payload = {
+        "task_id": "task-legacy",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "summary": "Legacy plan",
+        "target_files": ["app.py"],
+        "tasks": [],
+        "acceptance_criteria": [],
+        "has_open_questions": False,
+        "open_questions": [],
+        "content": "# Legacy Plan",
+    }
+    hash_input = {k: v for k, v in legacy_payload.items() if k != "created_at"}
+    canonical = json.dumps(hash_input, sort_keys=True, separators=(",", ":"))
+    legacy_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    ref = ArtifactRef(task_id="task-legacy", name="spec", version=1, sha256=legacy_sha)
+    artifact_dir = tmp_path / "task-legacy" / "spec"
+    artifact_dir.mkdir(parents=True)
+    (artifact_dir / f"v1_{legacy_sha[:12]}.json").write_text(
+        json.dumps(legacy_payload, indent=2), encoding="utf-8"
+    )
+    (artifact_dir / "_lineage.json").write_text(
+        json.dumps([{"ref": ref.model_dump(), "produced_by": {"agent": "planner"}, "inputs": []}]),
+        encoding="utf-8",
+    )
+
+    loaded = await store.load_latest("task-legacy", "spec", PlanSpec)
+    assert loaded.summary == "Legacy plan"
+    assert loaded.dependencies == []
