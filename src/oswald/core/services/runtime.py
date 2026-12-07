@@ -45,7 +45,7 @@ class RuntimeOptions:
     output: Path
     base_ref: str | None = None
     image: str | None = None
-    network_disabled: bool = True
+    network_disabled: bool = False
     stage_timeout: float = 1800
     progress_interval: float = 10
     plan: str | None = None

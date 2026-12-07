@@ -117,7 +117,7 @@ class RunResult(BaseArtifact):
     repo_path: str = ""
     workspace_kind: Literal["git", "folder"] = "git"
     image: str = ""
-    network_disabled: bool = True
+    network_disabled: bool = False
     resume_stage: str = ""
     findings: list[Finding] = Field(default_factory=list)
 
@@ -512,7 +512,7 @@ class Orchestrator:
         sandbox: Callable[[SandboxConfig], SandboxRuntime],
         *,
         image: str | None = None,
-        network_disabled: bool = True,
+        network_disabled: bool = False,
         stage_timeout: float = 1800,
         progress_interval: float = 10,
     ) -> None:
