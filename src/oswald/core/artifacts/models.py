@@ -346,6 +346,10 @@ class TestResults(BaseArtifact):
         default_factory=list,
         description="Test files created, updated, or executed",
     )
+    test_roots: list[str] = Field(
+        default_factory=list,
+        description="Validated custom test roots used by Tester",
+    )
     output: str = Field(
         default="",
         description="Raw terminal stdout/stderr output from the test execution",

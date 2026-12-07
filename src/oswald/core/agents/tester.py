@@ -1240,6 +1240,7 @@ class TesterAgent:
             tests_run=tests_run,
             tests_failed=tests_failed,
             test_files=test_files,
+            test_roots=sorted(test_roots),
             output=output_text,
             content=content,
             provenance=provenance,

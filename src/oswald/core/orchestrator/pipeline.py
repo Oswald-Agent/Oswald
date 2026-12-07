@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from oswald.core.agents.coder import CoderInput
 from oswald.core.agents.reviewer import ReviewerInput
+from oswald.core.agents.scope import collect_candidate_paths
 from oswald.core.agents.telemetry import RunProgress, RunStats, agent_scope
 from oswald.core.agents.tester import TesterInput
 from oswald.core.artifacts.models import (
@@ -1004,7 +1005,8 @@ class Orchestrator:
                     if tests.execution_error:
                         status, reason = "FAILED", tests.execution_error
                         break
-                    # Tester can author tests: Reviewer must see the current cumulative patch.
+                    # Tester can author tests: Reviewer must see the current cumulative patch
+                    # and the full set of paths present in that candidate.
                     current_diff = await call(manager.get_diff(task_id))
                     reviewed_workspace_hash = await asyncio.to_thread(hash_workspace_state, root)
                     test_evidence_matches_candidate = _is_test_evidence_compatible(
@@ -1013,7 +1015,15 @@ class Orchestrator:
                         candidate_hash=reviewed_workspace_hash,
                         environment=resolved_env,
                     )
-                    reviewed_changes = changes.model_copy(update={"diff": current_diff.diff})
+                    reviewed_files = collect_candidate_paths(
+                        current_diff.diff, current_diff.files_changed
+                    )
+                    reviewed_changes = changes.model_copy(
+                        update={
+                            "diff": current_diff.diff,
+                            "modified_files": reviewed_files,
+                        }
+                    )
                     reviewed_changes = await save("review_changes", reviewed_changes, CodeChanges)
                     stage = "reviewer"
                     raw_review = await invoke(
