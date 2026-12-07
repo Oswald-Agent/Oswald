@@ -13,6 +13,7 @@ from oswald.core.llm.adapters.providers.registry import (
     register_provider_profile,
     resolve_provider_profile,
 )
+from oswald.core.llm.adapters.providers.subq import SUBQ_PROFILE
 
 __all__ = [
     "ANTHROPIC_PROFILE",
@@ -23,6 +24,7 @@ __all__ = [
     "NVIDIA_PROFILE",
     "OLLAMA_PROFILE",
     "OPENAI_PROFILE",
+    "SUBQ_PROFILE",
     "ProviderProfile",
     "register_provider_profile",
     "resolve_provider_profile",

@@ -167,6 +167,7 @@ class LiteLLMAdapter:
         self._api_base = api_base
         self._retry_config = retry_config or RetryConfig()
         self._run_id = run_id
+        self._fixed_temp_models: dict[str, float] = {}
 
         # Suppress LiteLLM's verbose stdout logging in favor of structlog
         litellm.suppress_debug_info = True
@@ -213,7 +214,7 @@ class LiteLLMAdapter:
         )
         kwargs = self._build_litellm_kwargs(request, timeout_seconds=effective_timeout)
 
-        async def _call() -> LLMResponse:
+        async def _attempt_once() -> LLMResponse:
             await self._wait_for_request_slot(
                 profile_name=profile.name,
                 min_interval_seconds=effective_interval,
@@ -278,6 +279,27 @@ class LiteLLMAdapter:
                     is_retryable=is_retryable,
                 ) from exc
 
+        async def _call() -> LLMResponse:
+            try:
+                return await _attempt_once()
+            except LLMProviderError as exc:
+                if (
+                    exc.status_code == 400
+                    and "temperature" in str(exc).lower()
+                    and kwargs.get("temperature") != 1.0
+                ):
+                    logger.warning(
+                        "llm.temperature_fallback",
+                        run_id=self._run_id,
+                        model=request.model,
+                        from_temperature=kwargs.get("temperature"),
+                        to_temperature=1.0,
+                    )
+                    self._fixed_temp_models[request.model] = 1.0
+                    kwargs["temperature"] = 1.0
+                    return await _attempt_once()
+                raise
+
         return await retry_with_backoff(
             _call,
             config=self._retry_config,
@@ -317,11 +339,16 @@ class LiteLLMAdapter:
             else None
         ) or self._api_key
 
+        temperature = self._fixed_temp_models.get(
+            request.model,
+            profile.resolve_temperature(request.model, request.temperature),
+        )
+
         kwargs: dict[str, Any] = {
             "model": request.model,
             "messages": messages,
             "max_tokens": max_tokens,
-            "temperature": request.temperature,
+            "temperature": temperature,
             "api_key": api_key,
             "timeout": effective_timeout,
             "num_retries": 0,

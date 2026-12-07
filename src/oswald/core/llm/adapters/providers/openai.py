@@ -11,5 +11,16 @@ OPENAI_PROFILE = ProviderProfile(
     default_min_request_interval_seconds=0.0,
     default_stream=False,
     supports_prompt_caching=False,
+    fixed_temperature=1.0,
+    fixed_temperature_prefixes=(
+        "o1",
+        "o3",
+        "o4",
+        "gpt-5",
+        "openai/o1",
+        "openai/o3",
+        "openai/o4",
+        "openai/gpt-5",
+    ),
     api_key_env="OPENAI_API_KEY",
 )

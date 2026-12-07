@@ -732,3 +732,63 @@ async def test_per_profile_transport_defaults_apply_per_request_model(
         ("groq/llama-3.3-70b", 120.0, 2.0),
         ("groq/llama-3.3-70b", 120.0, 5.0),
     ]
+
+
+async def test_litellm_adapter_clamps_fixed_temperature_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SubQ Savant and OpenAI reasoning prefixes force temperature=1.0 while standard models keep requested."""
+    mock_acompletion = AsyncMock(return_value=_make_dummy_response())
+    monkeypatch.setattr(litellm, "acompletion", mock_acompletion)
+
+    adapter = LiteLLMAdapter(api_key="test", retry_config=RetryConfig(max_retries=0))
+
+    for model, requested, expected in [
+        ("openai/subq-savant-latest", 0.0, 1.0),
+        ("openai/subq-savant-1.4", 0.2, 1.0),
+        ("o3-mini", 0.0, 1.0),
+        ("gpt-4o", 0.2, 0.2),
+    ]:
+        await adapter.complete(
+            LLMRequest(
+                model=model,
+                messages=[Message(role=Role.USER, content="Hi")],
+                temperature=requested,
+            )
+        )
+        assert mock_acompletion.call_args.kwargs["temperature"] == expected
+
+
+async def test_litellm_adapter_retries_on_400_temperature_error_and_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 400 BadRequestError rejecting temperature triggers a 1.0 retry and caches per model."""
+    calls: list[float] = []
+
+    async def fake_acompletion(**kwargs: Any) -> SimpleNamespace:
+        calls.append(kwargs["temperature"])
+        if kwargs["temperature"] != 1.0:
+            raise APIError(
+                message="Unsupported value: 'temperature' must be 1.",
+                llm_provider="openai",
+                model=kwargs["model"],
+                status_code=400,
+            )
+        return _make_dummy_response("recovered")
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+    adapter = LiteLLMAdapter(api_key="test", retry_config=RetryConfig(max_retries=0))
+    req = LLMRequest(
+        model="openai/custom-reasoning-model",
+        messages=[Message(role=Role.USER, content="Hi")],
+        temperature=0.2,
+    )
+
+    resp1 = await adapter.complete(req)
+    assert resp1.content == "recovered"
+    assert calls == [0.2, 1.0]
+
+    resp2 = await adapter.complete(req)
+    assert resp2.content == "recovered"
+    assert calls == [0.2, 1.0, 1.0]
