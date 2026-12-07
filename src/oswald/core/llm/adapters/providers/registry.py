@@ -10,6 +10,7 @@ from oswald.core.llm.adapters.providers.groq import GROQ_PROFILE
 from oswald.core.llm.adapters.providers.nvidia import NVIDIA_PROFILE
 from oswald.core.llm.adapters.providers.ollama import OLLAMA_PROFILE
 from oswald.core.llm.adapters.providers.openai import OPENAI_PROFILE
+from oswald.core.llm.adapters.providers.subq import SUBQ_PROFILE
 
 DEFAULT_PROFILE = ProviderProfile(
     name="default",
@@ -23,6 +24,7 @@ DEFAULT_PROFILE = ProviderProfile(
 )
 
 _PROVIDER_PROFILES: list[ProviderProfile] = [
+    SUBQ_PROFILE,
     NVIDIA_PROFILE,
     DEEPSEEK_PROFILE,
     OPENAI_PROFILE,
