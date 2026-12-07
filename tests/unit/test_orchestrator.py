@@ -1290,3 +1290,30 @@ async def test_orchestrator_dependency_setup_preserves_version_operators(
     assert "fastapi>=0.109.0" in pip_cmd
     assert "pytest==7.4.0" in pip_cmd
     assert "fastapi==>=0.109.0" not in pip_cmd
+
+
+async def test_pipeline_does_not_resume_verification_when_sandbox_failed(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Verification must not resume if sandbox exited RUNNING state during Coder."""
+    h = Harness(repo, tmp_path / "reports")
+    original_agents = h.pipeline.agents
+
+    def failing_agents(root: Path, runtime: SandboxRuntime, diff: WorkspaceDiff) -> Agents:
+        agents = original_agents(root, runtime, diff)
+        orig_code = agents.coder.run
+
+        async def code_and_fail_sandbox(data: CoderInput) -> CodeChanges:
+            res = await orig_code(data)
+            if h.runtime is not None:
+                h.runtime._status = SandboxStatus.FAILED
+            return res
+
+        agents.coder.run = code_and_fail_sandbox  # type: ignore[method-assign]
+        return agents
+
+    h.pipeline.agents = failing_agents
+    result = await h.pipeline.run("Task with unconfirmed sandbox failure")
+    assert result.status == "FAILED"
+    assert "tester" not in h.events
+    assert "cannot resume verification" in result.reason
