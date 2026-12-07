@@ -13,6 +13,7 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -26,6 +27,72 @@ from oswald.core.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
+
+_CLEANUP_CONFIRMED_MARKER = "OSWALD_CLEANUP_CONFIRMED"
+_CLEANUP_TIMEOUT_SECONDS = 10.0
+
+_EXEC_CLEANUP_SCRIPT = """
+target="OSWALD_EXEC_ID=$1"
+find_pids() {
+    pids=""
+    for p in /proc/[0-9]*; do
+        pid="${p##*/}"
+        [ "$pid" = "$$" ] && continue
+        if [ -r "$p/environ" ] && tr '\\0' '\\n' < "$p/environ" 2>/dev/null | grep -Fx -- "$target" >/dev/null 2>&1; then
+            pids="$pids $pid"
+        fi
+    done
+    echo "$pids"
+}
+expand_children() {
+    all="$1"
+    changed=1
+    while [ "$changed" -eq 1 ]; do
+        changed=0
+        for p in /proc/[0-9]*; do
+            pid="${p##*/}"
+            [ "$pid" = "$$" ] && continue
+            case " $all " in *" $pid "*) continue ;; esac
+            [ -r "$p/stat" ] || continue
+            stat_line=$(cat "$p/stat" 2>/dev/null) || continue
+            rest=${stat_line##*) }
+            set -- $rest
+            state=$1
+            ppid=$2
+            [ "$state" = "Z" ] && continue
+            case " $all " in
+                *" $ppid "*) all="$all $pid"; changed=1 ;;
+            esac
+        done
+    done
+    echo "$all"
+}
+pids=$(find_pids)
+if [ -n "$pids" ]; then
+    pids=$(expand_children "$pids")
+    kill -TERM $pids 2>/dev/null || true
+    sleep 0.2 2>/dev/null || sleep 1
+    pids=$(find_pids)
+    if [ -n "$pids" ]; then
+        pids=$(expand_children "$pids")
+        kill -KILL $pids 2>/dev/null || true
+    fi
+fi
+attempt=0
+while [ "$attempt" -lt 10 ]; do
+    rem=$(find_pids)
+    if [ -z "$rem" ]; then
+        echo "OSWALD_CLEANUP_CONFIRMED"
+        exit 0
+    fi
+    rem=$(expand_children "$rem")
+    kill -KILL $rem 2>/dev/null || true
+    sleep 0.1 2>/dev/null || sleep 1
+    attempt=$((attempt + 1))
+done
+echo "OSWALD_CLEANUP_UNCONFIRMED:$rem"
+exit 1
+""".strip()
 
 
 class StreamCollector:
@@ -173,10 +240,14 @@ async def run_docker_command(
             stdout_bytes.decode(errors="replace"),
             stderr_bytes.decode(errors="replace"),
         )
-    except Exception as exc:
+    except BaseException as exc:
         if proc is not None and proc.returncode is None:
             with suppress(Exception):
                 proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         if check:
             raise SandboxError(f"Docker command failed: {' '.join(cmd)}: {exc}") from exc
         return 1, "", str(exc)
@@ -195,6 +266,7 @@ class DockerSandboxRuntime:
         self._workspace_path = Path(config.workspace_path).resolve()
         self._status: SandboxStatus = SandboxStatus.PENDING
         self._empty_git_file: Path | None = None
+        self._image_digest: str = ""
         self._log = structlog.get_logger(
             component="sandbox.docker",
             task_id=config.task_id,
@@ -209,6 +281,11 @@ class DockerSandboxRuntime:
     def status(self) -> SandboxStatus:
         """Current lifecycle status."""
         return self._status
+
+    @property
+    def image_digest(self) -> str:
+        """Resolved image ID/digest for the running container."""
+        return self._image_digest
 
     @property
     def container_name(self) -> str:
@@ -292,12 +369,16 @@ class DockerSandboxRuntime:
             out_collector.close()
             err_collector.close()
             if proc is not None:
-                await asyncio.gather(
-                    proc.wait(),
-                    self._drain_stream(proc.stdout),
-                    self._drain_stream(proc.stderr),
-                    return_exceptions=True,
-                )
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            proc.wait(),
+                            self._drain_stream(proc.stdout),
+                            self._drain_stream(proc.stderr),
+                            return_exceptions=True,
+                        ),
+                        timeout=5.0,
+                    )
             if isinstance(exc, TimeoutError):
                 raise SandboxTimeoutError(
                     f"Docker command timed out after {timeout_seconds}s: {' '.join(cmd)}",
@@ -406,6 +487,12 @@ class DockerSandboxRuntime:
         try:
             await self._run_docker(run_args, timeout_seconds=60.0)
             self._status = SandboxStatus.RUNNING
+            _, image_out, _ = await self._run_docker(
+                ["inspect", "--format", "{{.Image}}", self.container_name],
+                timeout_seconds=10.0,
+                check=False,
+            )
+            self._image_digest = image_out.strip()
             _, path_out, _ = await self._run_docker(
                 ["exec", self.container_name, "printenv", "PATH"],
                 timeout_seconds=10.0,
@@ -440,6 +527,7 @@ class DockerSandboxRuntime:
                 task_id=self._config.task_id,
             )
 
+        exec_id = uuid.uuid4().hex
         exec_args = ["exec", "-i", "-w", "/workspace"]
 
         if not env or "PATH" not in env:
@@ -449,8 +537,11 @@ class DockerSandboxRuntime:
 
         if env:
             for k, v in env.items():
+                if k == "OSWALD_EXEC_ID":
+                    continue
                 exec_args.extend(["-e", f"{k}={v}"])
 
+        exec_args.extend(["-e", f"OSWALD_EXEC_ID={exec_id}"])
         exec_args.append(self.container_name)
         exec_args.extend(cmd)
 
@@ -468,15 +559,45 @@ class DockerSandboxRuntime:
                 logs_dir=logs_dir,
             )
         except SandboxTimeoutError:
-            # Keep the container running on a single command timeout so subsequent
-            # agent tool calls can recover instead of hitting ContainerNotRunningError.
+            command_stopped = await self._terminate_exec_command(exec_id)
+            if command_stopped and await self.is_running():
+                # Command-level termination confirmed; keep container running so agents can recover.
+                raise SandboxTimeoutError(
+                    f"Command timed out after {timeout_seconds}s: {' '.join(cmd)}",
+                    task_id=self._config.task_id,
+                ) from None
+
+            confirmed_container_stop = await self._force_stop_and_confirm_container()
+            self._status = SandboxStatus.FAILED
+            if not confirmed_container_stop:
+                raise SandboxError(
+                    f"Command timed out after {timeout_seconds}s and process termination could not be "
+                    f"confirmed for container '{self.container_name}' "
+                    f"(workspace '{self._workspace_path}'): {' '.join(cmd)}",
+                    task_id=self._config.task_id,
+                ) from None
             raise SandboxTimeoutError(
-                f"Command timed out after {timeout_seconds}s: {' '.join(cmd)}",
+                f"Command timed out after {timeout_seconds}s (container '{self.container_name}' "
+                f"stopped after unconfirmed command cleanup): {' '.join(cmd)}",
                 task_id=self._config.task_id,
             ) from None
-        except (SandboxError, asyncio.CancelledError):
-            await self._run_docker(["kill", self.container_name], check=False)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await self._force_stop_and_confirm_container()
             self._status = SandboxStatus.FAILED
+            raise
+        except SandboxError as exc:
+            confirmed_container_stop = False
+            with suppress(Exception):
+                confirmed_container_stop = await self._force_stop_and_confirm_container()
+            self._status = SandboxStatus.FAILED
+            if not confirmed_container_stop:
+                raise SandboxError(
+                    f"Sandbox command failed and container termination could not be confirmed for "
+                    f"container '{self.container_name}' (workspace '{self._workspace_path}'): {exc}",
+                    task_id=self._config.task_id,
+                    details=exc.details,
+                ) from exc
             raise
         duration = time.perf_counter() - start_time
 
@@ -514,12 +635,56 @@ class DockerSandboxRuntime:
         self._empty_git_file = candidate
         return candidate
 
+    async def _terminate_exec_command(self, exec_id: str) -> bool:
+        """Terminate processes tagged with exec_id inside the container and confirm exit."""
+        try:
+            exit_code, stdout, _ = await self._run_docker(
+                [
+                    "exec",
+                    self.container_name,
+                    "sh",
+                    "-c",
+                    _EXEC_CLEANUP_SCRIPT,
+                    "oswald-cleanup",
+                    exec_id,
+                ],
+                timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (SandboxError, OSError):
+            return False
+        return exit_code == 0 and _CLEANUP_CONFIRMED_MARKER in stdout
+
+    async def _force_stop_and_confirm_container(self) -> bool:
+        """Kill the container and confirm via docker inspect that it is no longer running."""
+        with suppress(SandboxError, OSError):
+            await self._run_docker(
+                ["kill", self.container_name],
+                timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+                check=False,
+            )
+        try:
+            exit_code, stdout, stderr = await self._run_docker(
+                ["inspect", "-f", "{{.State.Running}}", self.container_name],
+                timeout_seconds=_CLEANUP_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (SandboxError, OSError):
+            return False
+        if exit_code == 0:
+            return stdout.strip().lower() == "false"
+        return "no such container" in stderr.lower()
+
     async def stop(self) -> None:
         """Terminate and remove the sandbox container."""
         self._log.info("sandbox.stopping", container=self.container_name)
-        exit_code, _, stderr = await self._run_docker(
-            ["rm", "-f", self.container_name], check=False
-        )
+        try:
+            exit_code, _, stderr = await self._run_docker(
+                ["rm", "-f", self.container_name], check=False
+            )
+        except (SandboxError, asyncio.CancelledError):
+            self._status = SandboxStatus.FAILED
+            raise
         if self._empty_git_file is not None and self._config.report_dir is None:
             with suppress(OSError):
                 self._empty_git_file.unlink(missing_ok=True)

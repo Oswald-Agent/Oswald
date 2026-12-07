@@ -1,0 +1,236 @@
+Screen {
+    background: $surface;
+}
+
+#heading {
+    padding: 0 1;
+    text-style: bold;
+    color: $accent;
+}
+
+#log {
+    height: 1fr;
+    min-height: 1;
+    padding: 0 1;
+}
+
+#log > .execution-log--task {
+    background: $surface-lighten-1;
+    color: $text;
+}
+
+#log, #question-scroll, #task-input, #answer {
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    scrollbar-size: 1 1;
+    scrollbar-background: $surface;
+}
+
+#log, #question-scroll {
+    scrollbar-color: $primary;
+}
+
+#input-area, #composer, #questions {
+    height: auto;
+}
+
+#suggestions {
+    max-height: 5;
+    padding: 0 1;
+    border: none;
+}
+
+#run-search {
+    border: none;
+    padding: 0 1;
+}
+
+#task-input, #answer {
+    height: auto;
+    min-height: 3;
+    max-height: 35vh;
+    padding: 0 1;
+    border: round $border-blurred;
+    overflow-x: hidden;
+    scrollbar-size-horizontal: 0;
+    scrollbar-color: $accent;
+}
+
+#task-input {
+    margin: 0 1;
+}
+
+#task-input:focus, #answer:focus {
+    border: round $accent;
+}
+
+#hints, #status {
+    width: 100%;
+    height: auto;
+    padding: 0 1;
+}
+
+#hints {
+    color: $text-muted;
+}
+
+#status {
+    dock: bottom;
+    background: $boost;
+}
+
+#questions {
+    padding: 0 1;
+}
+
+#question-heading {
+    color: $warning;
+    text-style: bold;
+    height: auto;
+}
+
+#question-scroll {
+    height: auto;
+    max-height: 5;
+    scrollbar-size-horizontal: 0;
+}
+
+#question-actions {
+    grid-size: 2;
+    grid-rows: 1;
+    grid-gutter: 0 1;
+    height: 2;
+}
+
+#question-actions Button {
+    width: 1fr;
+    height: 1;
+    min-width: 0;
+    border: none;
+}
+
+RunPicker {
+    align: center middle;
+    background: $background 60%;
+}
+
+#run-picker {
+    width: 92%;
+    max-width: 86;
+    height: 85%;
+    border: solid $accent;
+    background: $surface;
+    padding: 0 1;
+}
+
+#run-options {
+    height: 1fr;
+    border: none;
+    padding: 0;
+}
+
+#run-detail {
+    width: 100%;
+    height: auto;
+    color: $text-muted;
+}
+
+#review-results {
+    height: auto;
+    max-height: 4;
+    padding: 0 1;
+    scrollbar-size: 1 1;
+}
+
+.review-result {
+    height: 2;
+}
+
+.patch-action {
+    width: 19;
+    min-width: 0;
+    height: 1;
+    border: none;
+    margin: 0 1 0 0;
+}
+
+.review-paths {
+    width: 1fr;
+    height: 2;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    color: $text-muted;
+}
+
+ReviewScreen {
+    padding: 0 1;
+}
+
+#review-repository {
+    width: 100%;
+    height: auto;
+    max-height: 3;
+    color: $text-muted;
+}
+
+#review-panes {
+    height: 1fr;
+    min-height: 3;
+}
+
+#review-file-pane {
+    width: 2fr;
+    min-width: 12;
+    border-right: solid $boost;
+}
+
+#review-diff-pane {
+    width: 3fr;
+    min-width: 20;
+    padding-left: 1;
+}
+
+#review-files, #review-diff {
+    height: 1fr;
+    min-height: 1;
+    border: none;
+    padding: 0;
+    scrollbar-size: 1 1;
+}
+
+#review-title {
+    width: 100%;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    text-style: bold;
+}
+
+.review-actions {
+    height: 1;
+    width: 100%;
+}
+
+.review-actions Button {
+    width: 1fr;
+    min-width: 0;
+    height: 1;
+    border: none;
+    padding: 0;
+}
+
+#review-counts {
+    text-style: bold;
+}
+
+#review-error-scroll {
+    height: auto;
+    max-height: 3;
+    scrollbar-size: 1 1;
+}
+
+#review-error {
+    width: 100%;
+    height: auto;
+    color: $error;
+}

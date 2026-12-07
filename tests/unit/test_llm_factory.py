@@ -35,3 +35,29 @@ def test_create_llm_client_with_default_settings() -> None:
     assert client._api_key == settings.llm_provider_key
     assert client._api_base is None
     assert client._run_id == ""
+    assert client._use_profile_timeout is True
+    assert client._use_profile_interval is True
+
+
+def test_create_llm_client_forwards_provider_api_keys_and_overrides() -> None:
+    """Verify create_llm_client forwards provider_api_keys and explicit transport overrides."""
+    settings = Settings(
+        groq_api_key="gsk-from-settings",
+        nvidia_api_key="nvapi-from-settings",
+        llm_timeout_seconds=45.0,
+        llm_min_request_interval_seconds=1.5,
+        llm_enable_thinking=False,
+    )
+
+    client = create_llm_client(settings)
+
+    assert isinstance(client, LiteLLMAdapter)
+    assert client._provider_api_keys == {
+        "GROQ_API_KEY": "gsk-from-settings",
+        "NVIDIA_API_KEY": "nvapi-from-settings",
+    }
+    assert client._timeout_seconds == 45.0
+    assert client._min_request_interval_seconds == 1.5
+    assert client._use_profile_timeout is False
+    assert client._use_profile_interval is False
+    assert client._enable_thinking is False

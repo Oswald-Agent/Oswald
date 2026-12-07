@@ -23,6 +23,7 @@ from oswald.core.agents.budget import (
     record_budget_usage,
 )
 from oswald.core.agents.compaction import compact_tool_history
+from oswald.core.agents.scope import normalize_repo_path, parse_diff_paths
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
 from oswald.core.agents.tool_batching import execute_tool_calls_batched
 from oswald.core.agents.tool_runner import (
@@ -125,7 +126,11 @@ class CoderAgent:
         max_turns: int = 25,
         max_schema_retries: int = 2,
         prompt_path: Path | None = None,
+        context_window: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
+        from oswald.core.llm.adapters.providers import resolve_provider_profile
+
         self.llm = llm
         self.sandbox = sandbox
         self.workspace_diff = workspace_diff
@@ -135,6 +140,13 @@ class CoderAgent:
         self.indexer = indexer
         self.model = model
         self.max_turns = max_turns
+        profile = resolve_provider_profile(self.model)
+        self.context_window = (
+            context_window if context_window is not None else profile.context_window
+        )
+        self.max_output_tokens = (
+            max_output_tokens if max_output_tokens is not None else profile.default_max_tokens
+        )
         self.max_schema_retries = max_schema_retries
         self.prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
         self._unavailable_static_tools: dict[str, str] = {}
@@ -301,19 +313,7 @@ class CoderAgent:
     @staticmethod
     def _parse_changed_files_from_diff(diff: str) -> list[str]:
         """Extract unique relative file paths from unified git diff headers."""
-        files: list[str] = []
-        seen: set[str] = set()
-        for line in diff.splitlines():
-            if not line.startswith("diff --git "):
-                continue
-            match = re.match(r"^diff --git a/.+? b/(.+)$", line)
-            if not match:
-                continue
-            path = match.group(1).strip().strip('"')
-            if path and path not in seen:
-                seen.add(path)
-                files.append(path)
-        return files
+        return parse_diff_paths(diff)
 
     async def run(self, input_data: CoderInput) -> CodeChanges:
         """Run with bounded progress logging and exception-safe timer cleanup."""
@@ -361,8 +361,16 @@ class CoderAgent:
             turn += 1
             self.budget_guard.check(input_data.task_id)
 
-            messages = compact_tool_history(messages, tool_call_history, turn, retention_turns=12)
             finalize_only = turn == effective_max_turns
+            messages = compact_tool_history(
+                messages,
+                tool_call_history,
+                turn,
+                retention_turns=12,
+                context_window=self.context_window,
+                tools=[] if finalize_only else CODER_TOOL_DEFINITIONS,
+                max_output_tokens=self.max_output_tokens,
+            )
             if not finalize_only and effective_max_turns >= 5 and turn == effective_max_turns - 2:
                 messages.append(
                     Message(
@@ -619,9 +627,13 @@ class CoderAgent:
 
         # COMPLETED path: verify scope whitelist against git diff
         whitelist_set = {
-            f.strip().removeprefix("./").removeprefix("/") for f in input_data.spec.target_files
+            normalized
+            for f in input_data.spec.target_files
+            if (normalized := normalize_repo_path(f))
         }
-        clean_changed = [f.strip().removeprefix("./").removeprefix("/") for f in changed_files]
+        clean_changed = [
+            normalized for f in changed_files if (normalized := normalize_repo_path(f))
+        ]
 
         # Ignore test files in worktree diff (authored by Tester in previous attempts);
         # Coder only implements and validates production source files.

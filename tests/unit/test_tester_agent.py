@@ -1392,3 +1392,320 @@ async def test_per_tool_circuit_breaker_trips_with_varying_arguments(workspace: 
     result = await TesterAgent(llm, sandbox, workspace).run(_input())
     assert not result.passed
     assert "Circuit breaker tripped" in result.content
+
+
+async def test_write_after_passing_test_run_invalidates_metrics(workspace: Path) -> None:
+    """Writing a test file after the last passing run invalidates stale pre-write metrics."""
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-1", workspace_path=workspace))
+    await sandbox.start()
+
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="run-1",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-m", "unittest"]},
+                )
+            ],
+        )
+    )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="write-1",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_extra.py",
+                        "content": "def test_unrun():\n    assert False\n",
+                    },
+                )
+            ],
+        )
+    )
+    llm.enqueue_text('{"status": "COMPLETED", "content": "Done"}')
+
+    result = await TesterAgent(llm, sandbox, workspace).run(_input())
+    assert not result.passed
+    assert result.tests_run == 0
+
+
+async def test_editing_generated_test_not_masked_by_other_test_command(workspace: Path) -> None:
+    """Editing test_a.py after it passed must invalidate its result even if test_b.py passes later."""
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(
+        SandboxConfig(task_id="tester-1", workspace_path=workspace, image="python:3.12-slim"),
+        image_digest="sha256:abc123",
+    )
+    await sandbox.start()
+
+    # Turn 1: create both test_a.py and test_b.py
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w1",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "new_str": "def test_a():\n    assert True\n",
+                        "test_root": "tests",
+                    },
+                ),
+                ToolCall(
+                    id="w2",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_b.py",
+                        "new_str": "def test_b():\n    assert True\n",
+                        "test_root": "tests",
+                    },
+                ),
+            ],
+        )
+    )
+    # Turn 2: run test_a.py -> passes
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r1",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "tests/test_a.py"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+
+    # Turn 3: edit test_a.py (e.g. introduce a failing assertion)
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w3",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "old_str": "assert True",
+                        "new_str": "assert False",
+                        "test_root": "tests",
+                    },
+                )
+            ],
+        )
+    )
+    # Turn 4: run ONLY test_b.py -> passes
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r2",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "tests/test_b.py"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+
+    # Turn 5: report COMPLETED
+    llm.enqueue_text('{"status": "COMPLETED", "content": "All passed"}')
+
+    result = await TesterAgent(llm, sandbox, workspace).run(_input())
+    assert not result.passed
+    assert result.exit_code != 0
+    assert result.execution_error is not None
+    assert "tests/test_a.py" in result.execution_error
+    assert result.provenance is not None
+    assert len(result.provenance.evidence) == 2
+    assert result.provenance.evidence[0].stale is True
+    assert result.provenance.evidence[1].stale is False
+    assert result.provenance.evidence[1].environment.image_digest == "sha256:abc123"
+
+
+async def test_rerunning_edited_test_records_fresh_provenance_and_succeeds(
+    workspace: Path,
+) -> None:
+    """Rerunning an edited test produces non-stale evidence bound to the final candidate."""
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(
+        SandboxConfig(task_id="tester-1", workspace_path=workspace, image="python:3.12-slim"),
+        image_digest="sha256:img1",
+    )
+    await sandbox.start()
+
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w1",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "new_str": "def test_a():\n    assert True\n",
+                        "test_root": "tests",
+                    },
+                )
+            ],
+        )
+    )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r1",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "tests/test_a.py"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w2",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "old_str": "assert True",
+                        "new_str": "assert 1 == 1",
+                        "test_root": "tests",
+                    },
+                )
+            ],
+        )
+    )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r2",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "tests/test_a.py"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed in 0.01s\n")
+    llm.enqueue_text('{"status": "COMPLETED", "content": "Verified"}')
+
+    tester_input = _input().model_copy(update={"base_commit": "deadbeef"})
+    result = await TesterAgent(llm, sandbox, workspace).run(tester_input)
+    assert result.passed
+    assert result.provenance is not None
+    assert result.provenance.base_commit == "deadbeef"
+    assert result.provenance.environment.image == "python:3.12-slim"
+    assert result.provenance.environment.image_digest == "sha256:img1"
+    assert len(result.provenance.evidence) == 2
+    assert result.provenance.evidence[0].stale is True
+    assert result.provenance.evidence[1].stale is False
+    assert result.provenance.evidence[1].candidate_hash == result.provenance.candidate_hash
+    assert result.provenance.evidence[1].command == [
+        "python",
+        "-B",
+        "-m",
+        "pytest",
+        "tests/test_a.py",
+    ]
+
+
+async def test_filtered_run_without_explicit_file_target_does_not_cover_edited_test(
+    workspace: Path,
+) -> None:
+    """A filtered run like `pytest -k test_b` must not mark an edited test_a.py as covered."""
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(
+        SandboxConfig(task_id="tester-1", workspace_path=workspace, image="python:3.12-slim"),
+        image_digest="sha256:abc123",
+    )
+    await sandbox.start()
+
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="w1",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_a.py",
+                        "new_str": "def test_a():\n    assert False\n",
+                        "test_root": "tests",
+                    },
+                ),
+                ToolCall(
+                    id="w2",
+                    name="write_test_file",
+                    arguments={
+                        "file_path": "tests/test_b.py",
+                        "new_str": "def test_b():\n    assert True\n",
+                        "test_root": "tests",
+                    },
+                ),
+            ],
+        )
+    )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(
+                    id="r1",
+                    name="run_test_command",
+                    arguments={"command": ["python", "-B", "-m", "pytest", "-k", "test_b"]},
+                )
+            ],
+        )
+    )
+    sandbox.queue_response(exit_code=0, stdout="1 passed, 1 deselected in 0.01s\n")
+    llm.enqueue_text('{"status": "COMPLETED", "content": "Filtered pass"}')
+
+    result = await TesterAgent(llm, sandbox, workspace).run(_input())
+    assert not result.passed
+    assert result.execution_error is not None
+    assert "tests/test_a.py" in result.execution_error
+
+
+def test_hash_workspace_state_includes_mode_and_symlinks(tmp_path: Path) -> None:
+    """Candidate fingerprint must reflect mode changes and symlink target changes."""
+    import os
+
+    from oswald.core.tools.tester import hash_workspace_state
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    script = root / "run.sh"
+    script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    h1 = hash_workspace_state(root)
+
+    before_mode = script.stat().st_mode
+    os.chmod(script, 0o700)
+    after_mode = script.stat().st_mode
+    if after_mode != before_mode:
+        assert hash_workspace_state(root) != h1
+
+    link = root / "latest"
+    try:
+        link.symlink_to("run.sh")
+    except OSError:
+        return
+    h_link1 = hash_workspace_state(root)
+    assert h_link1 != h1
+    link.unlink()
+    link.symlink_to("other.sh")
+    assert hash_workspace_state(root) != h_link1

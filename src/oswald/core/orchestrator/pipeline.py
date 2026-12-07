@@ -2,7 +2,9 @@
 
 import asyncio
 import contextlib
-import shutil
+import hashlib
+import json
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,10 +12,13 @@ from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 import structlog
-from pydantic import BaseModel, ConfigDict, Field
+from filelock import FileLock
+from filelock import Timeout as LockTimeout
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from oswald.core.agents.coder import CoderInput
 from oswald.core.agents.reviewer import ReviewerInput
+from oswald.core.agents.scope import collect_candidate_paths
 from oswald.core.agents.telemetry import RunProgress, RunStats, agent_scope
 from oswald.core.agents.tester import TesterInput
 from oswald.core.artifacts.models import (
@@ -24,11 +29,21 @@ from oswald.core.artifacts.models import (
     Finding,
     PlanSpec,
     Provenance,
+    ResolvedEnvironment,
+    ReviewProvenance,
     ReviewVerdict,
+    TestProvenance,
     TestResults,
 )
-from oswald.core.artifacts.storage import ArtifactStore
+from oswald.core.artifacts.storage import (
+    ArtifactCorruptionError,
+    ArtifactNotFoundError,
+    ArtifactStore,
+    atomic_write_text,
+    compute_artifact_sha256,
+)
 from oswald.core.sandbox import (
+    SandboxError,
     default_manifest_registry,
     resolve_execution_image,
 )
@@ -36,6 +51,14 @@ from oswald.core.sandbox.composite import ensure_composite_image
 from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.tools.tester import hash_workspace_state
+from oswald.core.vcs.folder import (
+    create_folder_baseline,
+    folder_baseline,
+    private_git_env,
+    verify_folder_baseline,
+)
+from oswald.core.vcs.snapshot import Snapshot, resolve_snapshot
 from oswald.core.vcs.workspace import WorkspaceDiff, WorktreeWorkspaceDiff
 from oswald.core.vcs.worktree import WorktreeManager
 
@@ -67,6 +90,19 @@ class Agents:
     reviewer: Agent[ReviewerInput, ReviewVerdict]
 
 
+class CheckpointRecoveryError(ValueError):
+    """Raised when a saved task checkpoint cannot be safely recovered."""
+
+
+_CHECKPOINT_ARTIFACT_MODELS: dict[str, type[BaseArtifact]] = {
+    "spec": PlanSpec,
+    "code_changes": CodeChanges,
+    "review_changes": CodeChanges,
+    "test_results": TestResults,
+    "review": ReviewVerdict,
+}
+
+
 class RunResult(BaseArtifact):
     status: Literal["SUCCEEDED", "STOPPED", "FAILED", "CANCELLED"]
     stage: str
@@ -79,7 +115,9 @@ class RunResult(BaseArtifact):
     cleanup_errors: list[str] = Field(default_factory=list)
     metrics: RunStats = Field(default_factory=RunStats)
     repo_path: str = ""
+    workspace_kind: Literal["git", "folder"] = "git"
     image: str = ""
+    network_disabled: bool = True
     resume_stage: str = ""
     findings: list[Finding] = Field(default_factory=list)
 
@@ -118,6 +156,12 @@ class _DeferredSandboxRuntime:
         if self._runtime is None:
             return SandboxStatus.PENDING
         return self._runtime.status
+
+    @property
+    def image_digest(self) -> str:
+        if self._runtime is None:
+            return ""
+        return str(getattr(self._runtime, "image_digest", "") or "")
 
     async def start(self) -> None:
         await self._require().start()
@@ -188,6 +232,18 @@ async def _resolve_execution_image_with_plan(
     return await ensure_composite_image(matched, tag=compute_composite_tag(matched))
 
 
+def _format_caret_requirement(package: str, raw_version: str) -> str:
+    """Translate a caret constraint (e.g. ^0.19.0) into a bounded PEP 440 range."""
+    match = re.match(r"^(\d+(?:\.\d+)*)(.*)$", raw_version)
+    if not match:
+        return f"{package}>={raw_version}"
+    parts = [int(segment) for segment in match.group(1).split(".")]
+    bump_idx = next((idx for idx, value in enumerate(parts) if value > 0), len(parts) - 1)
+    upper_parts = [*parts[:bump_idx], parts[bump_idx] + 1, *([0] * (len(parts) - bump_idx - 1))]
+    upper_bound = ".".join(str(part) for part in upper_parts)
+    return f"{package}>={raw_version},<{upper_bound}"
+
+
 def _format_python_requirement(package: str, version: str | None) -> str:
     """Format a Python package and optional version/specifier into a valid PEP 508 requirement."""
     if not version:
@@ -198,15 +254,253 @@ def _format_python_requirement(package: str, version: str | None) -> str:
     if ver.startswith(("==", ">=", "<=", "!=", "~=", "===", ">", "<", "@")):
         return f"{package}{ver}"
     if ver.startswith("^"):
-        return f"{package}>={ver[1:].strip()}"
+        return _format_caret_requirement(package, ver[1:].strip())
     return f"{package}=={ver}"
+
+
+class RunInUseError(ValueError):
+    """Another local invocation holds the continuation lock."""
+
+
+class SavedRunChangedError(ValueError):
+    """A saved report was replaced after a client inspected it."""
+
+
+@dataclass(frozen=True)
+class _SetupAttempt:
+    """One command invocation within a dependency provisioning step."""
+
+    command: list[str]
+    env: dict[str, str] | None = None
+    timeout_seconds: float = 120.0
+
+
+async def _run_setup_attempts(
+    runtime: SandboxRuntime,
+    *,
+    ecosystem: str,
+    step: str,
+    attempts: Sequence[_SetupAttempt],
+    target: str | None = None,
+) -> None:
+    """Execute provisioning command attempts in order, raising SandboxError if all fail."""
+    logger = structlog.get_logger()
+    last_result: ExecResult | None = None
+    for index, attempt in enumerate(attempts):
+        result = await runtime.exec_command(
+            attempt.command,
+            timeout_seconds=attempt.timeout_seconds,
+            env=attempt.env,
+        )
+        if result.exit_code == 0:
+            return
+        last_result = result
+        detail = result.stderr.strip() or result.stdout.strip() or "no output captured"
+        if index < len(attempts) - 1:
+            logger.info(
+                "pipeline.dependency_setup.fallback",
+                ecosystem=ecosystem,
+                step=step,
+                attempt=index + 1,
+                exit_code=result.exit_code,
+                target=target,
+                error=detail[:200],
+            )
+
+    if last_result is None:
+        raise ValueError(f"No setup attempts provided for {ecosystem} {step}")
+
+    detail = last_result.stderr.strip() or last_result.stdout.strip() or "no output captured"
+    target_ctx = f" for '{target}'" if target else ""
+    attempts_ctx = f" after {len(attempts)} attempts" if len(attempts) > 1 else ""
+    logger.warning(
+        "pipeline.dependency_setup.failed",
+        ecosystem=ecosystem,
+        step=step,
+        exit_code=last_result.exit_code,
+        target=target,
+        error=detail[:200],
+    )
+    raise SandboxError(
+        f"Dependency setup failed during {step}{target_ctx} "
+        f"({ecosystem}){attempts_ctx} (exit {last_result.exit_code}): {detail[:500]}",
+        details=detail,
+    )
+
+
+async def _inspect_python_versions(
+    runtime: SandboxRuntime,
+    root: Path,
+) -> list[tuple[str, str]] | None:
+    """Return sorted (name, version) pairs from sandbox pip, or None if unavailable."""
+    candidates: list[list[str]] = []
+    if (root / ".venv").is_dir():
+        candidates.append(["/workspace/.venv/bin/python", "-m", "pip", "list", "--format=json"])
+    candidates.append(["python3", "-m", "pip", "list", "--format=json"])
+    for cmd in candidates:
+        try:
+            res = await runtime.exec_command(cmd, timeout_seconds=15.0)
+        except Exception as exc:
+            structlog.get_logger().debug("pipeline.pip_inspect_failed", cmd=cmd, error=str(exc))
+            continue
+        if res.exit_code == 0 and res.stdout.strip():
+            try:
+                raw = json.loads(res.stdout)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(raw, list):
+                return sorted(
+                    (str(item["name"]).lower(), str(item.get("version", "")))
+                    for item in raw
+                    if isinstance(item, dict) and "name" in item
+                )
+    return None
+
+
+async def _inspect_node_versions(runtime: SandboxRuntime) -> list[tuple[str, str]] | None:
+    """Return sorted (name, version) pairs from sandbox npm, or None if unavailable."""
+    try:
+        res = await runtime.exec_command(["npm", "ls", "--depth=0", "--json"], timeout_seconds=15.0)
+    except Exception:
+        return None
+    if res.exit_code != 0 or not res.stdout.strip():
+        return None
+    try:
+        raw = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    deps = raw.get("dependencies") if isinstance(raw, dict) else None
+    if not isinstance(deps, dict):
+        return None
+    return sorted(
+        (str(name).lower(), str(meta.get("version", "")) if isinstance(meta, dict) else "")
+        for name, meta in deps.items()
+    )
+
+
+async def _resolve_setup_hash(
+    runtime: SandboxRuntime,
+    root: Path,
+    spec: PlanSpec,
+    manifest_reqs: Sequence[str],
+    host_cache_mounts: dict[str, str],
+) -> str:
+    """Return a deterministic SHA-256 digest of setup inputs and resolved package versions.
+
+    Fails closed (returns "") when dependencies are declared/installed and resolved
+    package versions cannot be verified from the sandbox.
+    """
+    ecosystems = {
+        _ECOSYSTEM_ALIASES.get(d.ecosystem.lower(), d.ecosystem.lower()) for d in spec.dependencies
+    }
+    if manifest_reqs:
+        ecosystems.add("python")
+
+    resolved_packages: dict[str, object] = {}
+    if "python" in ecosystems:
+        py_versions = await _inspect_python_versions(runtime, root)
+        if py_versions is None:
+            return ""
+        resolved_packages["python"] = py_versions
+    if "node" in ecosystems:
+        node_versions = await _inspect_node_versions(runtime)
+        if node_versions is None:
+            return ""
+        resolved_packages["node"] = node_versions
+    if "go" in ecosystems:
+        try:
+            res = await runtime.exec_command(["go", "list", "-m", "all"], timeout_seconds=15.0)
+        except Exception:
+            return ""
+        if res.exit_code != 0 or not res.stdout.strip():
+            return ""
+        resolved_packages["go"] = sorted(
+            line.strip() for line in res.stdout.splitlines() if line.strip()
+        )
+    if "rust" in ecosystems:
+        try:
+            res = await runtime.exec_command(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+                timeout_seconds=15.0,
+            )
+        except Exception:
+            return ""
+        if res.exit_code != 0 or not res.stdout.strip():
+            return ""
+        resolved_packages["rust"] = hashlib.sha256(res.stdout.encode("utf-8")).hexdigest()
+
+    payload = {
+        "dependencies": [d.model_dump() for d in spec.dependencies],
+        "manifest_reqs": sorted(manifest_reqs),
+        "host_cache_mounts": sorted(host_cache_mounts.items()),
+        "resolved_packages": resolved_packages,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+async def _build_resolved_environment(
+    runtime: SandboxRuntime,
+    root: Path,
+    spec: PlanSpec,
+    manifest_reqs: Sequence[str],
+    host_cache_mounts: dict[str, str],
+) -> ResolvedEnvironment:
+    """Capture the resolved sandbox execution environment."""
+    return ResolvedEnvironment(
+        image=runtime.config.image,
+        image_digest=str(getattr(runtime, "image_digest", "") or ""),
+        network_disabled=runtime.config.network_disabled,
+        setup_hash=await _resolve_setup_hash(runtime, root, spec, manifest_reqs, host_cache_mounts),
+    )
+
+
+def _is_test_evidence_compatible(
+    tests: TestResults,
+    *,
+    base_commit: str,
+    candidate_hash: str,
+    environment: ResolvedEnvironment,
+    require_verified_env: bool = False,
+) -> bool:
+    """Return True only if saved test evidence is proven compatible with candidate & environment."""
+    prov = tests.provenance
+    if prov is None:
+        return False
+    if prov.base_commit != base_commit:
+        return False
+    if prov.candidate_hash != candidate_hash:
+        return False
+    env = prov.environment
+    if env.image != environment.image:
+        return False
+    if require_verified_env and (not env.image_digest or not environment.image_digest):
+        return False
+    if env.image_digest != environment.image_digest:
+        return False
+    if env.network_disabled != environment.network_disabled:
+        return False
+    if require_verified_env and (not env.setup_hash or not environment.setup_hash):
+        return False
+    if env.setup_hash != environment.setup_hash:
+        return False
+    if tests.passed and prov.evidence:
+        current_evidence = [
+            e for e in prov.evidence if not e.stale and e.candidate_hash == candidate_hash
+        ]
+        if not current_evidence:
+            return False
+        if any(e.exit_code != 0 or e.tests_failed > 0 for e in current_evidence):
+            return False
+        if not any(e.tests_run > 0 for e in current_evidence):
+            return False
+    return True
 
 
 class Orchestrator:
     """Run one task with at most one correction, persisting before deleting resources.
 
     A private worktree parent avoids collisions with other WorktreeManager users.
-    No commits, pushes, or merges are performed. Reports live outside the worktree.
+    Source workspaces are left untouched. Reports live outside the worktree.
     """
 
     def __init__(
@@ -236,34 +530,132 @@ class Orchestrator:
         RunProgress("", interval=progress_interval)
         self.progress_interval = progress_interval
 
+    @staticmethod
+    async def read_run(report_dir: Path) -> RunResult:
+        previous, _ = await Orchestrator._read_run(report_dir)
+        return previous
+
+    @staticmethod
+    async def _read_run(report_dir: Path) -> tuple[RunResult, str]:
+        run_path = report_dir / "run.json"
+        try:
+            run_raw = await asyncio.to_thread(run_path.read_text, encoding="utf-8")
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise CheckpointRecoveryError(
+                f"Failed to read run report at {run_path}: {exc}"
+            ) from exc
+        try:
+            previous = RunResult.model_validate_json(run_raw)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise CheckpointRecoveryError(f"Corrupted run report at {run_path}: {exc}") from exc
+        if previous.task_id != report_dir.name:
+            raise ValueError("Saved run belongs to another task")
+        return previous, run_raw
+
+    @staticmethod
+    async def read_request(report_dir: Path, previous: RunResult) -> PlannerInput:
+        request_path = report_dir / "request.json"
+        try:
+            request_raw = await asyncio.to_thread(request_path.read_text, encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise CheckpointRecoveryError(f"Missing saved request at {request_path}") from exc
+        except OSError as exc:
+            raise CheckpointRecoveryError(
+                f"Failed to read saved request at {request_path}: {exc}"
+            ) from exc
+        try:
+            data = PlannerInput.model_validate_json(request_raw)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise CheckpointRecoveryError(
+                f"Corrupted saved request at {request_path}: {exc}"
+            ) from exc
+        if data.task_id != previous.task_id or data.base_commit != previous.base_commit:
+            raise ValueError("Saved request does not match the run")
+        return data
+
     async def continue_task(
         self,
         task_id: str,
         *,
         image: str | None = None,
         clarification: str | None = None,
+        expected_report: RunResult | None = None,
     ) -> RunResult:
         """Restore a finished invocation and retry its unfinished stage, without replanning."""
         if UUID(task_id).hex != task_id:
             raise ValueError("Expected the task ID printed by the orchestrator")
         report_dir = self.output_dir / task_id
-        previous = RunResult.model_validate_json(
-            await asyncio.to_thread((report_dir / "run.json").read_text, encoding="utf-8")
+        if not report_dir.is_dir():
+            raise FileNotFoundError(f"Saved run directory missing: {report_dir}")
+        lock = FileLock(report_dir / ".continue.lock")
+        try:
+            lock.acquire(timeout=0)
+        except LockTimeout as exc:
+            raise RunInUseError("This saved run is already being continued") from exc
+        try:
+            return await self._continue(
+                report_dir,
+                image=image,
+                clarification=clarification,
+                expected_report=expected_report,
+            )
+        finally:
+            lock.release()
+
+    async def _continue(
+        self,
+        report_dir: Path,
+        *,
+        image: str | None,
+        clarification: str | None,
+        expected_report: RunResult | None,
+    ) -> RunResult:
+        task_id = report_dir.name
+        previous, run_raw = await self._read_run(report_dir)
+        if expected_report is not None and previous != expected_report:
+            raise SavedRunChangedError("The saved run has changed. Reopen it before continuing.")
+        candidate_reports = await asyncio.to_thread(
+            lambda: [
+                *sorted(report_dir.glob("run-candidate-*.json")),
+                *(
+                    [self.output_dir / f"{task_id}.run-candidate.json"]
+                    if (self.output_dir / f"{task_id}.run-candidate.json").is_file()
+                    else []
+                ),
+            ]
         )
-        if previous.task_id != task_id:
-            raise ValueError("Saved run belongs to another task")
+        if candidate_reports:
+            raise CheckpointRecoveryError(
+                f"Task {task_id} has unresolved recovery candidate(s) ({candidate_reports[0]}); "
+                "recover or remove them before continuing"
+            )
         if previous.status == "SUCCEEDED":
             return previous
         if previous.cleanup_errors:
             raise ValueError("Recover the retained workspace/cleanup errors before continuing")
-        data = PlannerInput.model_validate_json(
-            await asyncio.to_thread((report_dir / "request.json").read_text, encoding="utf-8")
-        )
-        if data.task_id != task_id or data.base_commit != previous.base_commit:
-            raise ValueError("Saved request does not match the run")
+        data = await self.read_request(report_dir, previous)
+        if previous.workspace_kind == "folder":
+            await verify_folder_baseline(report_dir, data.base_commit)
+        latest_refs_by_name: dict[str, ArtifactRef] = {}
+        for ref in previous.artifacts:
+            latest_refs_by_name[ref.name] = ref
+        for name, ref in latest_refs_by_name.items():
+            model_cls = _CHECKPOINT_ARTIFACT_MODELS.get(name)
+            if model_cls is None:
+                continue
+            try:
+                await self.store.load(ref, model_cls)
+            except (ArtifactCorruptionError, ArtifactNotFoundError, ValueError) as exc:
+                raise CheckpointRecoveryError(
+                    f"Cannot recover saved '{name}' checkpoint (v{ref.version}) for task {task_id}: {exc}"
+                ) from exc
         # Keep the preceding outcome reviewable even after run.json is updated.
         await asyncio.to_thread(
-            shutil.copyfile, report_dir / "run.json", report_dir / f"run-{uuid4().hex}.json"
+            atomic_write_text,
+            report_dir / f"run-{uuid4().hex}.json",
+            run_raw,
         )
         # Explicit CLI or orchestrator image takes absolute precedence; otherwise use continue parameter
         effective_image = self.image if self.image is not None else image
@@ -277,8 +669,10 @@ class Orchestrator:
 
         return await self._run(request, base_ref=data.base_commit, previous=previous)
 
-    async def run(self, request: str, *, base_ref: str = "HEAD") -> RunResult:
-        return await self._run(request, base_ref=base_ref)
+    async def run(
+        self, request: str, *, base_ref: str | None = None, snapshot: Snapshot | None = None
+    ) -> RunResult:
+        return await self._run(request, base_ref=base_ref, snapshot=snapshot)
 
     @staticmethod
     def _read_python_manifest_requirements(workspace_root: Path | None) -> list[str]:
@@ -319,10 +713,11 @@ class Orchestrator:
         workspace_root: Path | None = None,
     ) -> None:
         """Execute dedicated setup turn installing dependencies strictly into workspace root."""
-        logger = structlog.get_logger()
         by_eco: dict[str, list[DependencySpec]] = {}
         for dep in dependencies:
-            by_eco.setdefault(dep.ecosystem.lower(), []).append(dep)
+            raw_eco = dep.ecosystem.lower().strip()
+            eco_key = _ECOSYSTEM_ALIASES.get(raw_eco, raw_eco)
+            by_eco.setdefault(eco_key, []).append(dep)
 
         manifest_reqs = Orchestrator._read_python_manifest_requirements(workspace_root)
         if manifest_reqs and "python" not in by_eco:
@@ -330,7 +725,12 @@ class Orchestrator:
 
         for eco_name, deps in by_eco.items():
             if eco_name == "python":
-                await runtime.exec_command(["python3", "-m", "venv", "/workspace/.venv"])
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="python",
+                    step="virtual environment creation",
+                    attempts=(_SetupAttempt(["python3", "-m", "venv", "/workspace/.venv"]),),
+                )
                 pkg_args = [_format_python_requirement(d.package, d.version) for d in deps]
                 seen_names = {d.package.split("[", 1)[0].strip().lower() for d in deps}
                 for req in manifest_reqs:
@@ -349,159 +749,191 @@ class Orchestrator:
                         seen_names.add(req_name)
                 if not pkg_args:
                     continue
-                install_cmd = [
-                    "/workspace/.venv/bin/pip",
-                    "install",
-                    "--only-binary",
-                    ":all:",
-                    "--cache-dir",
-                    "/tmp/pip-cache",  # noqa: S108
-                    "--find-links",
-                    "/host-cache/python",
-                    *pkg_args,
-                ]
-                res = await runtime.exec_command(install_cmd, timeout_seconds=300.0)
-                if res.exit_code != 0:
-                    logger.info(
-                        "pipeline.dependency_setup.fallback",
-                        ecosystem="python",
-                        error=res.stderr.strip()[:200],
-                    )
-                    fallback_cmd = [
-                        "/workspace/.venv/bin/pip",
-                        "install",
-                        "--no-index",
-                        "--find-links",
-                        "/host-cache/python",
-                        "--only-binary",
-                        ":all:",
-                        "--cache-dir",
-                        "/tmp/pip-cache",  # noqa: S108
-                        *pkg_args,
-                    ]
-                    fallback_res = await runtime.exec_command(fallback_cmd, timeout_seconds=300.0)
-                    if fallback_res.exit_code != 0:
-                        online_cmd = [
-                            "/workspace/.venv/bin/pip",
-                            "install",
-                            "--only-binary",
-                            ":all:",
-                            "--cache-dir",
-                            "/tmp/pip-cache",  # noqa: S108
-                            *pkg_args,
-                        ]
-                        online_res = await runtime.exec_command(online_cmd, timeout_seconds=300.0)
-                        if online_res.exit_code != 0:
-                            logger.warning(
-                                "pipeline.dependency_setup.failed",
-                                ecosystem="python",
-                                error=online_res.stderr.strip()[:200],
-                            )
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="python",
+                    step="package installation",
+                    target=", ".join(pkg_args),
+                    attempts=(
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                "--find-links",
+                                "/host-cache/python",
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--no-index",
+                                "--find-links",
+                                "/host-cache/python",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                        _SetupAttempt(
+                            [
+                                "/workspace/.venv/bin/pip",
+                                "install",
+                                "--only-binary",
+                                ":all:",
+                                "--cache-dir",
+                                "/tmp/pip-cache",  # noqa: S108
+                                *pkg_args,
+                            ],
+                            timeout_seconds=300.0,
+                        ),
+                    ),
+                )
 
-            elif eco_name in {"node", "javascript", "typescript", "npm"}:
+            elif eco_name == "node":
+                if not deps:
+                    continue
                 pkg_args = [
                     f"{d.package}@{d.version.strip()}"
                     if d.version and d.version.strip() not in {"*", "latest"}
                     else d.package
                     for d in deps
                 ]
-                install_cmd = [
-                    "npm",
-                    "install",
-                    "--ignore-scripts",
-                    "--no-audit",
-                    "--no-fund",
-                    "--cache",
-                    "/tmp/npm-cache",  # noqa: S108
-                    "--prefer-offline",
-                    *pkg_args,
-                ]
-                res = await runtime.exec_command(install_cmd)
-                if res.exit_code != 0:
-                    logger.info(
-                        "pipeline.dependency_setup.fallback",
-                        ecosystem="node",
-                        error=res.stderr.strip()[:200],
-                    )
-                    fallback_cmd = [
-                        "npm",
-                        "install",
-                        "--ignore-scripts",
-                        "--no-audit",
-                        "--no-fund",
-                        "--cache",
-                        "/host-cache/node",
-                        "--offline",
-                        *pkg_args,
-                    ]
-                    await runtime.exec_command(fallback_cmd)
+                await _run_setup_attempts(
+                    runtime,
+                    ecosystem="node",
+                    step="package installation",
+                    target=", ".join(pkg_args),
+                    attempts=(
+                        _SetupAttempt(
+                            [
+                                "npm",
+                                "install",
+                                "--ignore-scripts",
+                                "--no-audit",
+                                "--no-fund",
+                                "--cache",
+                                "/tmp/npm-cache",  # noqa: S108
+                                "--prefer-offline",
+                                *pkg_args,
+                            ]
+                        ),
+                        _SetupAttempt(
+                            [
+                                "npm",
+                                "install",
+                                "--ignore-scripts",
+                                "--no-audit",
+                                "--no-fund",
+                                "--cache",
+                                "/host-cache/node",
+                                "--offline",
+                                *pkg_args,
+                            ]
+                        ),
+                    ),
+                )
 
             elif eco_name == "go":
                 go_env = {
                     "GOPATH": "/tmp/go",  # noqa: S108
                     "GOCACHE": "/tmp/go-cache",  # noqa: S108
                 }
+                if workspace_root is not None and not (workspace_root / "go.mod").is_file():
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="go",
+                        step="manifest initialization",
+                        target="go.mod",
+                        attempts=(_SetupAttempt(["go", "mod", "init", "app"], env=go_env),),
+                    )
+                offline_env = {
+                    **go_env,
+                    "GOPROXY": "file:///host-cache/go,direct",
+                    "GONOSUMDB": "*",
+                }
                 for d in deps:
                     target = f"{d.package}@{d.version}" if d.version else d.package
-                    res = await runtime.exec_command(["go", "get", target], env=go_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="go",
-                            target=target,
-                            error=res.stderr.strip()[:200],
-                        )
-                        offline_env = {
-                            **go_env,
-                            "GOPROXY": "file:///host-cache/go,direct",
-                            "GONOSUMDB": "*",
-                        }
-                        await runtime.exec_command(["go", "get", target], env=offline_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="go",
+                        step="package installation",
+                        target=target,
+                        attempts=(
+                            _SetupAttempt(["go", "get", target], env=go_env),
+                            _SetupAttempt(["go", "get", target], env=offline_env),
+                        ),
+                    )
 
             elif eco_name == "rust":
                 cargo_env = {
                     "CARGO_HOME": "/tmp/cargo",  # noqa: S108
                     "CARGO_TARGET_DIR": "/workspace/target",
                 }
+                if workspace_root is not None and not (workspace_root / "Cargo.toml").is_file():
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="rust",
+                        step="manifest initialization",
+                        target="Cargo.toml",
+                        attempts=(
+                            _SetupAttempt(["cargo", "init", "--name", "app"], env=cargo_env),
+                        ),
+                    )
                 for d in deps:
                     cmd = ["cargo", "add", d.package]
                     if d.version:
                         cmd.extend(["--version", d.version])
-                    res = await runtime.exec_command(cmd, env=cargo_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="rust",
-                            package=d.package,
-                            error=res.stderr.strip()[:200],
-                        )
-                        offline_cmd = [*cmd, "--offline"]
-                        await runtime.exec_command(offline_cmd, env=cargo_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="rust",
+                        step="package installation",
+                        target=d.package,
+                        attempts=(
+                            _SetupAttempt(cmd, env=cargo_env),
+                            _SetupAttempt([*cmd, "--offline"], env=cargo_env),
+                        ),
+                    )
 
             elif eco_name == "zig":
                 zig_env = {
                     "ZIG_GLOBAL_CACHE_DIR": "/tmp/zig-cache",  # noqa: S108
                     "ZIG_LOCAL_CACHE_DIR": "/workspace/.zig-cache",
                 }
+                fallback_env = {
+                    **zig_env,
+                    "ZIG_GLOBAL_CACHE_DIR": "/host-cache/zig",
+                }
                 for d in deps:
                     target = f"{d.package}@{d.version}" if d.version else d.package
                     cmd = ["zig", "fetch", "--save", target]
-                    res = await runtime.exec_command(cmd, env=zig_env)
-                    if res.exit_code != 0:
-                        logger.info(
-                            "pipeline.dependency_setup.fallback",
-                            ecosystem="zig",
-                            target=target,
-                            error=res.stderr.strip()[:200],
-                        )
-                        fallback_env = {
-                            **zig_env,
-                            "ZIG_GLOBAL_CACHE_DIR": "/host-cache/zig",
-                        }
-                        await runtime.exec_command(cmd, env=fallback_env)
+                    await _run_setup_attempts(
+                        runtime,
+                        ecosystem="zig",
+                        step="package installation",
+                        target=target,
+                        attempts=(
+                            _SetupAttempt(cmd, env=zig_env),
+                            _SetupAttempt(cmd, env=fallback_env),
+                        ),
+                    )
 
     async def _run(
-        self, request: str, *, base_ref: str, previous: RunResult | None = None
+        self,
+        request: str,
+        *,
+        base_ref: str | None,
+        snapshot: Snapshot | None = None,
+        previous: RunResult | None = None,
     ) -> RunResult:
         if not request.strip():
             raise ValueError("Task request must not be blank")
@@ -522,6 +954,7 @@ class Orchestrator:
         workspace_restored = previous is None or not previous.patch_path
         start_attempt = max(previous.attempts, 1) if previous else 1
         repo_path = Path(previous.repo_path) if previous and previous.repo_path else self.repo_path
+        workspace_kind = previous.workspace_kind if previous else "git"
         # Explicit image override takes absolute precedence across all pipeline stages
         image = (
             self.image
@@ -534,6 +967,9 @@ class Orchestrator:
         cleanup_errors: list[str] = []
         latest_tests: TestResults | None = None
         latest_review: ReviewVerdict | None = None
+        approved_diff: str | None = None
+        approved_workspace_hash: str = ""
+        approved_base_commit: str = ""
 
         async def save[T: BaseArtifact](name: str, artifact: T, model: type[T]) -> T:
             # Revalidate even model_construct()/model_copy() outputs at every handoff.
@@ -549,11 +985,10 @@ class Orchestrator:
             )
             refs.append(ref)
             attempt_dir = report_dir / f"attempt-{attempt}"
-            await asyncio.to_thread(attempt_dir.mkdir, exist_ok=True)
             await asyncio.to_thread(
-                (attempt_dir / f"{name}.json").write_text,
+                atomic_write_text,
+                attempt_dir / f"{name}.json",
                 validated.model_dump_json(indent=2),
-                encoding="utf-8",
             )
             return validated
 
@@ -561,10 +996,7 @@ class Orchestrator:
             ref = next((ref for ref in reversed(refs) if ref.name == name), None)
             if ref is None:
                 return None
-            try:
-                artifact = await self.store.load(ref, model)
-            except Exception:
-                return None
+            artifact = await self.store.load(ref, model)
             if artifact.task_id != task_id:
                 raise ValueError(f"{name} belongs to another task")
             return artifact
@@ -632,16 +1064,41 @@ class Orchestrator:
                 if test_results_art or review_art:
                     findings = corrections(test_results_art, review_art)
             attempt = start_attempt if previous else 0
-            manager = WorktreeManager(repo_path, report_dir / "workspace")
+            if previous is None:
+                selected = (
+                    snapshot
+                    if snapshot is not None
+                    else await call(resolve_snapshot(repo_path, base_ref))
+                )
+                repo_path = selected.root
+                base_ref = selected.commit
+                worktree_repo = repo_path
+                if base_ref is None:
+                    workspace_kind = "folder"
+                    worktree_repo, folder_commit = await call(
+                        create_folder_baseline(repo_path, self.output_dir, report_dir)
+                    )
+                    base_ref = base_commit = folder_commit
+            else:
+                worktree_repo = (
+                    folder_baseline(report_dir) if workspace_kind == "folder" else repo_path
+                )
+            manager = WorktreeManager(
+                worktree_repo,
+                report_dir / "workspace",
+                git_env=private_git_env() if workspace_kind == "folder" else None,
+            )
+            if not base_ref:
+                raise ValueError("The run has no saved workspace baseline.")
             context = await call(manager.create_worktree(task_id, base_ref=base_ref))
             root = context.worktree_path
             base_commit = context.base_ref
             await asyncio.to_thread(
-                (report_dir / "request.json").write_text,
+                atomic_write_text,
+                report_dir / "request.json",
                 PlannerInput(
                     task_id=task_id, request=request, workspace_root=root, base_commit=base_commit
                 ).model_dump_json(indent=2),
-                encoding="utf-8",
             )
             if previous and previous.patch_path and resume_stage != "planner":
                 target = report_dir / "final.patch"
@@ -716,6 +1173,12 @@ class Orchestrator:
                     )
                 # Air-gap execution: lock container to --network none for subsequent Coder edits and Tester loops
                 await runtime.isolate_network()
+                manifest_reqs = await asyncio.to_thread(
+                    self._read_python_manifest_requirements, root
+                )
+                resolved_env = await _build_resolved_environment(
+                    runtime, root, spec, manifest_reqs, host_cache_mounts
+                )
                 for attempt in range(start_attempt, start_attempt + 2):
                     stage = "coder"
                     changes: CodeChanges | None = None
@@ -747,6 +1210,16 @@ class Orchestrator:
                     if changes.status == "ESCALATED":
                         reason = changes.escalation or changes.summary
                         break
+                    if runtime.status != SandboxStatus.RUNNING or not await call(
+                        runtime.is_running()
+                    ):
+                        resource = getattr(runtime, "container_name", task_id)
+                        status, reason = (
+                            "FAILED",
+                            f"Sandbox '{resource}' is not running (status={runtime.status.value}); "
+                            f"cannot resume verification on workspace '{root}'",
+                        )
+                        break
                     stage = "tester"
                     tests: TestResults | None = None
                     if (
@@ -755,66 +1228,138 @@ class Orchestrator:
                         and attempt == start_attempt
                         and resume_stage == "reviewer"
                     ):
-                        tests = await saved("test_results", TestResults)
+                        saved_tests = await saved("test_results", TestResults)
+                        if saved_tests is not None:
+                            current_candidate_hash = await asyncio.to_thread(
+                                hash_workspace_state, root
+                            )
+                            if _is_test_evidence_compatible(
+                                saved_tests,
+                                base_commit=base_commit,
+                                candidate_hash=current_candidate_hash,
+                                environment=resolved_env,
+                                require_verified_env=True,
+                            ):
+                                tests = saved_tests
                     if tests is None:
+                        raw_tests = await invoke(
+                            agents.tester.run(
+                                TesterInput(
+                                    task_id=task_id,
+                                    attempt=attempt,
+                                    spec=spec,
+                                    changes=changes,
+                                    baseline_context=request,
+                                    base_commit=base_commit,
+                                    environment=resolved_env,
+                                )
+                            )
+                        )
+                        if raw_tests.provenance is None:
+                            post_tester_hash = await asyncio.to_thread(hash_workspace_state, root)
+                            raw_tests = raw_tests.model_copy(
+                                update={
+                                    "provenance": TestProvenance(
+                                        base_commit=base_commit,
+                                        candidate_hash=post_tester_hash,
+                                        environment=resolved_env,
+                                    )
+                                }
+                            )
                         tests = await save(
                             "test_results",
-                            await invoke(
-                                agents.tester.run(
-                                    TesterInput(
-                                        task_id=task_id,
-                                        attempt=attempt,
-                                        spec=spec,
-                                        changes=changes,
-                                        baseline_context=request,
-                                    )
-                                )
-                            ),
+                            raw_tests,
                             TestResults,
                         )
                     latest_tests = tests
                     if tests.execution_error:
                         status, reason = "FAILED", tests.execution_error
                         break
-                    # Tester can author tests: Reviewer must see the current cumulative patch.
+                    # Tester can author tests: Reviewer must see the current cumulative patch
+                    # and the full set of paths present in that candidate.
                     current_diff = await call(manager.get_diff(task_id))
-                    reviewed_changes = changes.model_copy(update={"diff": current_diff.diff})
+                    reviewed_workspace_hash = await asyncio.to_thread(hash_workspace_state, root)
+                    test_evidence_matches_candidate = _is_test_evidence_compatible(
+                        tests,
+                        base_commit=base_commit,
+                        candidate_hash=reviewed_workspace_hash,
+                        environment=resolved_env,
+                    )
+                    reviewed_files = collect_candidate_paths(
+                        current_diff.diff, current_diff.files_changed
+                    )
+                    reviewed_changes = changes.model_copy(
+                        update={
+                            "diff": current_diff.diff,
+                            "modified_files": reviewed_files,
+                        }
+                    )
                     reviewed_changes = await save("review_changes", reviewed_changes, CodeChanges)
                     stage = "reviewer"
-                    review = await save(
-                        "review",
-                        await invoke(
-                            agents.reviewer.run(
-                                ReviewerInput(
-                                    task_id=task_id,
-                                    attempt=attempt,
-                                    spec=spec,
-                                    changes=reviewed_changes,
-                                    test_results=tests,
-                                    baseline_context=request,
-                                )
+                    raw_review = await invoke(
+                        agents.reviewer.run(
+                            ReviewerInput(
+                                task_id=task_id,
+                                attempt=attempt,
+                                spec=spec,
+                                changes=reviewed_changes,
+                                test_results=tests,
+                                baseline_context=request,
                             )
-                        ),
-                        ReviewVerdict,
+                        )
                     )
+                    if raw_review.provenance is None:
+                        raw_review = raw_review.model_copy(
+                            update={
+                                "provenance": ReviewProvenance(
+                                    base_commit=base_commit,
+                                    candidate_hash=reviewed_workspace_hash,
+                                    diff_sha256=hashlib.sha256(
+                                        reviewed_changes.diff.encode("utf-8")
+                                    ).hexdigest(),
+                                    test_results_sha256=compute_artifact_sha256(tests),
+                                )
+                            }
+                        )
+                    review = await save("review", raw_review, ReviewVerdict)
                     latest_review = review
                     clean_tests = (
                         tests.passed
                         and not tests.execution_error
                         and tests.exit_code == 0
                         and tests.tests_failed == 0
+                        and test_evidence_matches_candidate
                     )
                     if not clean_tests and review.verdict == "APPROVED":
+                        blocking_msg = (
+                            "Test evidence is stale or incompatible with the reviewed candidate"
+                            if not test_evidence_matches_candidate
+                            else "Changes cannot be approved while tests fail"
+                        )
                         review = review.model_copy(
                             update={
                                 "verdict": "CHANGES_REQUESTED",
-                                "blocking_issues": review.blocking_issues
-                                or ["Changes cannot be approved while tests fail"],
+                                "blocking_issues": review.blocking_issues or [blocking_msg],
                             }
                         )
                         review = await save("review", review, ReviewVerdict)
                         latest_review = review
                     if clean_tests and review.verdict == "APPROVED" and not review.blocking_issues:
+                        post_review_diff = await call(manager.get_diff(task_id))
+                        post_review_hash = await asyncio.to_thread(hash_workspace_state, root)
+                        if (
+                            post_review_diff.diff != reviewed_changes.diff
+                            or post_review_hash != reviewed_workspace_hash
+                        ):
+                            status, reason = (
+                                "FAILED",
+                                "Candidate changed after review; exported patch would not match "
+                                "reviewed candidate.",
+                            )
+                            break
+                        approved_diff = reviewed_changes.diff
+                        approved_workspace_hash = reviewed_workspace_hash
+                        approved_base_commit = base_commit
                         status, reason = "SUCCEEDED", "Tests passed and Reviewer approved"
                         break
                     if review.verdict == "REJECTED":
@@ -843,7 +1388,7 @@ class Orchestrator:
         finally:
             # Stop even after partial startup; preserve changes if snapshot or teardown fails.
             async def _teardown() -> None:
-                nonlocal root, patch_path, cleanup_errors
+                nonlocal root, patch_path, cleanup_errors, status, reason
                 if runtime is not None:
                     try:
                         await call(runtime.stop())
@@ -863,24 +1408,29 @@ class Orchestrator:
                 if root is not None and manager is not None and workspace_restored:
                     try:
                         final_diff = await call(manager.get_diff(task_id))
+                        final_hash = await asyncio.to_thread(hash_workspace_state, root)
+                        if status == "SUCCEEDED" and (
+                            approved_diff is None
+                            or final_diff.diff != approved_diff
+                            or final_hash != approved_workspace_hash
+                            or base_commit != approved_base_commit
+                        ):
+                            status = "FAILED"
+                            reason = (
+                                "Candidate changed after review; exported patch would not match "
+                                "reviewed candidate."
+                            )
                         target = report_dir / "final.patch"
-                        await asyncio.to_thread(
-                            target.write_text, final_diff.diff, encoding="utf-8"
+                        await call(
+                            manager.export_patch(
+                                task_id,
+                                target,
+                                base_ref=base_commit or None,
+                            )
                         )
                         patch_path = str(target)
                     except BaseException as exc:
                         cleanup_errors.append(f"patch: {exc}; worktree retained at {root}")
-                    if patch_path and not cleanup_errors:
-                        try:
-                            await call(manager.remove_worktree(task_id))
-                            if await asyncio.to_thread(root.exists):
-                                logger.warning(
-                                    "run.worktree_residual",
-                                    task_id=task_id,
-                                    path=str(root),
-                                )
-                        except BaseException as exc:
-                            cleanup_errors.append(f"worktree: {exc}")
 
             teardown_task = asyncio.create_task(_teardown())
             while not teardown_task.done():
@@ -905,25 +1455,117 @@ class Orchestrator:
                 cleanup_errors=cleanup_errors,
                 metrics=progress.snapshot(),
                 repo_path=str(repo_path),
+                workspace_kind=workspace_kind,
                 image=image,
+                network_disabled=self.network_disabled,
                 resume_stage=resume_stage if stage in {"workspace", "sandbox"} else stage,
                 findings=findings,
             )
-            while True:
-                try:
-                    await asyncio.shield(
-                        asyncio.to_thread(
-                            (report_dir / "run.json").write_text,
-                            result.model_dump_json(indent=2),
-                            encoding="utf-8",
+
+            async def _persist_report(res: RunResult) -> None:
+                payload = res.model_dump_json(indent=2)
+                while True:
+                    try:
+                        await asyncio.shield(
+                            asyncio.to_thread(
+                                atomic_write_text,
+                                report_dir / "run.json",
+                                payload,
+                            )
                         )
+                        return
+                    except asyncio.CancelledError:
+                        continue
+
+            def _write_recovery_candidate(res: RunResult) -> Path | None:
+                payload = res.model_dump_json(indent=2)
+                candidates = [
+                    report_dir / f"run-candidate-{uuid4().hex}.json",
+                    self.output_dir / f"{task_id}.run-candidate.json",
+                ]
+                for candidate in candidates:
+                    try:
+                        atomic_write_text(candidate, payload)
+                    except BaseException as cand_exc:
+                        logger.warning(
+                            "run.recovery_candidate_write_failed",
+                            path=str(candidate),
+                            error=str(cand_exc),
+                        )
+                        continue
+                    return candidate
+                return None
+
+            async def _handle_report_write_failure(exc: BaseException) -> None:
+                nonlocal status, reason, result
+                logger.error("run.report_write_failed", error=str(exc))
+                cleanup_errors.append(f"report: {exc}")
+                if root is not None:
+                    retained_msg = f"worktree retained at {root}"
+                    if retained_msg not in cleanup_errors:
+                        cleanup_errors.append(retained_msg)
+                if status != "CANCELLED":
+                    status = "FAILED"
+                    reason = (
+                        f"{reason}; Report write failed: {exc}"
+                        if reason
+                        else f"Report write failed: {exc}"
                     )
-                    break
-                except asyncio.CancelledError:
-                    continue
+                result = result.model_copy(
+                    update={
+                        "status": status,
+                        "reason": reason,
+                        "cleanup_errors": list(cleanup_errors),
+                    }
+                )
+                candidate_path = await asyncio.to_thread(_write_recovery_candidate, result)
+                if candidate_path is not None:
+                    cleanup_errors.append(f"recoverable candidate: {candidate_path}")
+                    result = result.model_copy(update={"cleanup_errors": list(cleanup_errors)})
+
+            report_persisted = False
+            try:
+                await _persist_report(result)
+                report_persisted = True
+            except BaseException as exc:
+                await _handle_report_write_failure(exc)
+
+            if (
+                report_persisted
+                and root is not None
+                and manager is not None
+                and workspace_restored
+                and patch_path
+                and not cleanup_errors
+            ):
+                try:
+                    await call(manager.remove_worktree(task_id))
+                    if await asyncio.to_thread(root.exists):
+                        logger.warning(
+                            "run.worktree_residual",
+                            task_id=task_id,
+                            path=str(root),
+                        )
                 except BaseException as exc:
-                    logger.error("run.report_write_failed", error=str(exc))
-                    break
+                    cleanup_errors.append(f"worktree: {exc}")
+                    if status != "CANCELLED":
+                        status = "FAILED"
+                        reason = (
+                            f"{reason}; Cleanup failed: worktree: {exc}"
+                            if reason
+                            else f"Cleanup failed: worktree: {exc}"
+                        )
+                    result = result.model_copy(
+                        update={
+                            "status": status,
+                            "reason": reason,
+                            "cleanup_errors": list(cleanup_errors),
+                        }
+                    )
+                    try:
+                        await _persist_report(result)
+                    except BaseException as report_exc:
+                        await _handle_report_write_failure(report_exc)
             totals = result.metrics.model_dump(exclude={"agents"})
             verification: dict[str, str | int] = {}
             if latest_tests is not None:

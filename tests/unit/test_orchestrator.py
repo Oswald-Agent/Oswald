@@ -13,9 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from oswald.cli.__main__ import SavedPlanPlanner
 from oswald.core.agents.coder import CoderInput
-from oswald.core.agents.reviewer import ReviewerInput
+from oswald.core.agents.reviewer import ReviewerAgent, ReviewerInput
 from oswald.core.agents.tester import TesterInput
 from oswald.core.artifacts.models import (
     CodeChanges,
@@ -26,10 +25,13 @@ from oswald.core.artifacts.models import (
     TestResults,
 )
 from oswald.core.artifacts.storage import FileSystemArtifactStore
+from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.orchestrator import Agents, Orchestrator, PlannerInput
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.services.runtime import SavedPlanPlanner
+from oswald.core.tools.coder.edit import edit_file
 from oswald.core.vcs.workspace import WorkspaceDiff
 
 
@@ -346,14 +348,14 @@ async def test_partial_startup_still_stops(repo: Path, tmp_path: Path) -> None:
 
 async def test_failed_patch_preserves_workspace(repo: Path, tmp_path: Path) -> None:
     h = Harness(repo, tmp_path / "reports")
-    original = Path.write_text
+    original = Path.write_bytes
 
-    def fail_patch(path: Path, *args: Any, **kwargs: Any) -> int:
+    def fail_patch(path: Path, data: Any) -> int:
         if path.name == "final.patch":
             raise OSError("disk full")
-        return original(path, *args, **kwargs)
+        return original(path, data)
 
-    with patch.object(Path, "write_text", fail_patch):
+    with patch.object(Path, "write_bytes", fail_patch):
         result = await h.pipeline.run("Fix")
     assert result.status == "FAILED" and "disk full" in result.reason
     assert Path(result.workspace_root).exists()
@@ -478,11 +480,19 @@ async def test_teardown_failure_is_visible_and_preserves_workspace(
     assert result.cleanup_errors
 
 
-async def test_invalid_repository_reports_workspace_failure(tmp_path: Path) -> None:
-    h = Harness(tmp_path, tmp_path / "reports")
+@pytest.mark.parametrize("damaged_git", [False, True])
+async def test_invalid_workspace_reports_workspace_failure(
+    tmp_path: Path, damaged_git: bool
+) -> None:
+    root = tmp_path / "project"
+    if damaged_git:
+        (root / ".git").mkdir(parents=True)
+    h = Harness(root, tmp_path / "reports")
     result = await h.pipeline.run("Fix")
     assert result.status == "FAILED" and result.stage == "workspace"
-    assert "not a valid Git repository" in result.reason
+    assert (
+        "Cannot inspect Git workspace" if damaged_git else "Workspace folder is unavailable"
+    ) in (result.reason)
 
 
 async def test_revalidation_rejects_constructed_invalid_artifact(
@@ -731,7 +741,7 @@ async def test_continue_legacy_report_and_pinned_commit(repo: Path, tmp_path: Pa
     result = await h.pipeline.run("Fix")
     manifest = h.output / result.task_id / "run.json"
     legacy = json.loads(manifest.read_text())
-    for field in ("repo_path", "image", "resume_stage", "findings"):
+    for field in ("repo_path", "workspace_kind", "image", "resume_stage", "findings"):
         legacy.pop(field)
     manifest.write_text(json.dumps(legacy))
     (repo / "app.py").write_text("value = 999\n")
@@ -1006,11 +1016,11 @@ async def test_orchestrator_dedicated_setup_turn_executes_dependencies(
     assert "--ignore-scripts" in npm_cmd
     assert "lodash@4.17.21" in npm_cmd
 
-    go_cmd = next(c for c in cmds if len(c) > 0 and c[0] == "go")
-    assert go_cmd == ["go", "get", "golang.org/x/sync@v0.7.0"]
+    assert ["go", "mod", "init", "app"] in cmds
+    assert ["go", "get", "golang.org/x/sync@v0.7.0"] in cmds
 
-    cargo_cmd = next(c for c in cmds if len(c) > 0 and c[0] == "cargo")
-    assert cargo_cmd == ["cargo", "add", "serde", "--version", "1.0"]
+    assert ["cargo", "init", "--name", "app"] in cmds
+    assert ["cargo", "add", "serde", "--version", "1.0"] in cmds
 
     zig_cmd = next(c for c in cmds if len(c) > 0 and c[0] == "zig")
     assert zig_cmd == ["zig", "fetch", "--save", "https://github.com/example/zig-pkg.tar.gz"]
@@ -1150,18 +1160,20 @@ async def test_continue_task_with_clarification_from_stopped_stage(
     assert "Clarification: Use simplified implementation" in planner_input.prompt
 
 
-async def test_greenfield_repo_resolves_image_from_planspec(tmp_path: Path) -> None:
+@pytest.mark.parametrize("folder", [False, True])
+async def test_greenfield_repo_resolves_image_from_planspec(tmp_path: Path, folder: bool) -> None:
     """Empty greenfield repo resolves sandbox image from PlanSpec dependencies instead of locking to python:3.12-slim."""
     empty_repo = tmp_path / "greenfield"
     empty_repo.mkdir()
     git = shutil.which("git") or "git"
-    for args in (
-        ["init", "-b", "main"],
-        ["config", "user.name", "Test"],
-        ["config", "user.email", "test@example.com"],
-        ["commit", "--allow-empty", "-m", "empty root"],
-    ):
-        subprocess.run([git, *args], cwd=empty_repo, check=True, capture_output=True)  # noqa: S603, ASYNC221
+    if not folder:
+        for args in (
+            ["init", "-b", "main"],
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.com"],
+            ["commit", "--allow-empty", "-m", "empty root"],
+        ):
+            subprocess.run([git, *args], cwd=empty_repo, check=True, capture_output=True)  # noqa: S603, ASYNC221
 
     output = tmp_path / "reports"
     store = FileSystemArtifactStore(output)
@@ -1222,6 +1234,9 @@ async def test_greenfield_repo_resolves_image_from_planspec(tmp_path: Path) -> N
     pipeline = Orchestrator(empty_repo, output, store, factory, sandbox)
     result = await pipeline.run("Build Node app")
     assert result.status == "SUCCEEDED"
+    if folder:
+        assert list(empty_repo.iterdir()) == []
+        assert "index.js" in Path(result.patch_path).read_text()
     assert result.image == "node:20-bookworm-slim"
     assert captured_runtime is not None
     assert captured_runtime.config.image == "node:20-bookworm-slim"
@@ -1257,7 +1272,10 @@ async def test_teardown_residual_worktree_does_not_fail_succeeded_run(
         ("uvicorn[standard]", ">=0.27.0,<0.30.0", "uvicorn[standard]>=0.27.0,<0.30.0"),
         ("pydantic", "==2.5.0", "pydantic==2.5.0"),
         ("httpx", "~=0.26.0", "httpx~=0.26.0"),
-        ("aiosqlite", "^0.19.0", "aiosqlite>=0.19.0"),
+        ("aiosqlite", "^0.19.0", "aiosqlite>=0.19.0,<0.20.0"),
+        ("pydantic", "^1.2.3", "pydantic>=1.2.3,<2.0.0"),
+        ("anyio", "^0.0.3", "anyio>=0.0.3,<0.0.4"),
+        ("rich", "^1.2", "rich>=1.2,<2.0"),
     ],
 )
 def test_format_python_requirement_handles_specifiers(
@@ -1287,6 +1305,941 @@ async def test_orchestrator_dependency_setup_preserves_version_operators(
     assert "fastapi>=0.109.0" in pip_cmd
     assert "pytest==7.4.0" in pip_cmd
     assert "fastapi==>=0.109.0" not in pip_cmd
+
+
+async def test_pipeline_does_not_resume_verification_when_sandbox_failed(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Verification must not resume if sandbox exited RUNNING state during Coder."""
+    h = Harness(repo, tmp_path / "reports")
+    original_agents = h.pipeline.agents
+
+    def failing_agents(root: Path, runtime: SandboxRuntime, diff: WorkspaceDiff) -> Agents:
+        agents = original_agents(root, runtime, diff)
+        orig_code = agents.coder.run
+
+        async def code_and_fail_sandbox(data: CoderInput) -> CodeChanges:
+            res = await orig_code(data)
+            if h.runtime is not None:
+                h.runtime._status = SandboxStatus.FAILED
+            return res
+
+        agents.coder.run = code_and_fail_sandbox  # type: ignore[method-assign]
+        return agents
+
+    h.pipeline.agents = failing_agents
+    result = await h.pipeline.run("Task with unconfirmed sandbox failure")
+    assert result.status == "FAILED"
+    assert "tester" not in h.events
+    assert "cannot resume verification" in result.reason
+
+
+async def test_continue_task_rejects_tampered_artifact_payload(repo: Path, tmp_path: Path) -> None:
+    """Continuation rejects a tampered artifact payload with CheckpointRecoveryError."""
+    from oswald.core.orchestrator.pipeline import CheckpointRecoveryError
+
+    h = Harness(repo, tmp_path / "reports")
+    h.crash = "reviewer"
+    first = await h.pipeline.run("Fix")
+    assert first.status == "FAILED" and first.stage == "reviewer"
+
+    spec_ref = next(ref for ref in first.artifacts if ref.name == "spec")
+    spec_file = (
+        h.output / first.task_id / "spec" / f"v{spec_ref.version}_{spec_ref.sha256[:12]}.json"
+    )
+    tampered = json.loads(spec_file.read_text(encoding="utf-8"))
+    tampered["summary"] = "Tampered plan summary"
+    spec_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+
+    run_before = (h.output / first.task_id / "run.json").read_text(encoding="utf-8")
+    h.crash = ""
+    h.events.clear()
+    with pytest.raises(CheckpointRecoveryError, match="hash mismatch"):
+        await h.pipeline.continue_task(first.task_id)
+    assert not h.events
+    assert (h.output / first.task_id / "run.json").read_text(encoding="utf-8") == run_before
+
+
+async def test_continue_task_rejects_corrupted_run_report(repo: Path, tmp_path: Path) -> None:
+    """Continuation reports CheckpointRecoveryError when run.json is corrupted."""
+    from oswald.core.orchestrator.pipeline import CheckpointRecoveryError
+
+    h = Harness(repo, tmp_path / "reports")
+    h.crash = "tester"
+    first = await h.pipeline.run("Fix")
+    (h.output / first.task_id / "run.json").write_text("{corrupted", encoding="utf-8")
+
+    with pytest.raises(CheckpointRecoveryError, match="Corrupted run report"):
+        await h.pipeline.continue_task(first.task_id)
+
+
+async def test_report_write_failure_retains_worktree_and_fails_run(
+    repo: Path, tmp_path: Path
+) -> None:
+    """If run.json fails to persist, the worktree is retained, run fails, and a candidate is saved."""
+    from oswald.core.artifacts.storage import atomic_write_text as real_atomic_write_text
+    from oswald.core.orchestrator.pipeline import RunResult
+
+    h = Harness(repo, tmp_path / "reports")
+
+    def fail_on_run_json(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+        if path.name == "run.json":
+            raise OSError("disk full")
+        real_atomic_write_text(path, content, encoding=encoding)
+
+    with patch("oswald.core.orchestrator.pipeline.atomic_write_text", side_effect=fail_on_run_json):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert any("report: disk full" in err for err in result.cleanup_errors)
+    assert any("worktree retained at" in err for err in result.cleanup_errors)
+    assert Path(result.workspace_root).exists()
+    assert Path(result.patch_path).is_file()
+    candidates = list((h.output / result.task_id).glob("run-candidate-*.json"))
+    assert len(candidates) == 1
+    assert (
+        RunResult.model_validate_json(candidates[0].read_text(encoding="utf-8")).task_id
+        == result.task_id
+    )
+
+
+async def test_worktree_removal_failure_updates_persisted_run_report(
+    repo: Path, tmp_path: Path
+) -> None:
+    """If worktree removal fails after report write, run.json is updated to FAILED."""
+    from oswald.core.orchestrator.pipeline import RunResult
+    from oswald.core.vcs.worktree import WorktreeManager
+
+    h = Harness(repo, tmp_path / "reports")
+    original_remove = WorktreeManager.remove_worktree
+    calls = 0
+
+    async def fail_teardown_remove(self: WorktreeManager, task_id: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise RuntimeError("locked")
+        await original_remove(self, task_id)
+
+    with patch.object(WorktreeManager, "remove_worktree", fail_teardown_remove):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert any("worktree: locked" in err for err in result.cleanup_errors)
+    persisted = RunResult.model_validate_json(
+        (h.output / result.task_id / "run.json").read_text(encoding="utf-8")
+    )
+    assert persisted.status == "FAILED"
+    assert any("worktree: locked" in err for err in persisted.cleanup_errors)
+
+
+async def test_worktree_removal_and_report_rewrite_failure_preserves_candidate(
+    repo: Path, tmp_path: Path
+) -> None:
+    """If worktree removal fails and the run.json rewrite also fails, save a recovery candidate and block continue_task."""
+    from oswald.core.artifacts.storage import atomic_write_text as real_atomic_write_text
+    from oswald.core.orchestrator.pipeline import CheckpointRecoveryError, RunResult
+    from oswald.core.vcs.worktree import WorktreeManager
+
+    h = Harness(repo, tmp_path / "reports")
+    original_remove = WorktreeManager.remove_worktree
+    remove_calls = 0
+    run_json_writes = 0
+
+    async def fail_teardown_remove(self: WorktreeManager, task_id: str) -> None:
+        nonlocal remove_calls
+        remove_calls += 1
+        if remove_calls >= 2:
+            raise RuntimeError("locked")
+        await original_remove(self, task_id)
+
+    def fail_second_run_json(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+        nonlocal run_json_writes
+        if path.name == "run.json":
+            run_json_writes += 1
+            if run_json_writes >= 2:
+                raise OSError("disk full")
+        real_atomic_write_text(path, content, encoding=encoding)
+
+    with (
+        patch.object(WorktreeManager, "remove_worktree", fail_teardown_remove),
+        patch(
+            "oswald.core.orchestrator.pipeline.atomic_write_text",
+            side_effect=fail_second_run_json,
+        ),
+    ):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert any("worktree: locked" in err for err in result.cleanup_errors)
+    assert any("report: disk full" in err for err in result.cleanup_errors)
+    assert any("recoverable candidate:" in err for err in result.cleanup_errors)
+
+    candidates = list((h.output / result.task_id).glob("run-candidate-*.json"))
+    assert len(candidates) == 1
+    candidate_result = RunResult.model_validate_json(candidates[0].read_text(encoding="utf-8"))
+    assert candidate_result.status == "FAILED"
+    assert any("worktree: locked" in err for err in candidate_result.cleanup_errors)
+
+    with pytest.raises(CheckpointRecoveryError, match="unresolved recovery candidate"):
+        await h.pipeline.continue_task(result.task_id)
+
+
+async def test_orchestrator_binary_patch_roundtrip_on_base(repo: Path, tmp_path: Path) -> None:
+    """Orchestrator exports binary additions and edits that replay byte-for-byte on base."""
+    git = shutil.which("git") or "git"
+    initial_bin = b"\x89PNG\r\n\x1a\n\x00\x01\x02\x03"
+    (repo / "asset.bin").write_bytes(initial_bin)
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "add", "asset.bin"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "commit", "-m", "Add binary asset"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    h = Harness(repo, tmp_path / "reports")
+    updated_bin = b"\x89PNG\r\n\x1a\n" + bytes(reversed(range(64)))
+    added_bin = bytes(range(256)) + b"\x00\xff\xfe"
+
+    original_factory = h.factory
+
+    def binary_factory(root: Path, runtime: SandboxRuntime, diff: WorkspaceDiff) -> Agents:
+        agents = original_factory(root, runtime, diff)
+        orig_coder = agents.coder
+
+        class BinaryCoder:
+            async def run(self, data: CoderInput) -> CodeChanges:
+                res = await orig_coder.run(data)
+                (root / "asset.bin").write_bytes(updated_bin)
+                (root / "new.bin").write_bytes(added_bin)
+                return res.model_copy(
+                    update={
+                        "diff": await diff.diff_since_base(data.task_id),
+                        "files_changed": await diff.changed_files(data.task_id),
+                    }
+                )
+
+        return Agents(agents.planner, BinaryCoder(), agents.tester, agents.reviewer)
+
+    h.pipeline.agents = binary_factory
+    result = await h.pipeline.run("Update binary asset")
+    assert result.status == "SUCCEEDED"
+    assert Path(result.patch_path).exists()
+    assert not Path(result.workspace_root).exists()
+    review_input = next(x for x in reversed(h.inputs) if isinstance(x, ReviewerInput))
+    assert "GIT binary patch" not in review_input.changes.diff
+
+    replay_dir = tmp_path / "replay"
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "worktree", "add", "--detach", str(replay_dir), result.base_commit],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "apply", "--whitespace=nowarn", "--", result.patch_path],
+        cwd=replay_dir,
+        check=True,
+        capture_output=True,
+    )
+    assert (replay_dir / "asset.bin").read_bytes() == updated_bin
+    assert (replay_dir / "new.bin").read_bytes() == added_bin
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "worktree", "remove", "--force", str(replay_dir)],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+async def test_failed_export_or_unsupported_change_retains_worktree(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A failed inventory or unsupported export fails the run and retains the worktree."""
+    from oswald.core.vcs import UnsupportedChangeError, WorktreeManager
+
+    h = Harness(repo, tmp_path / "reports")
+
+    async def fail_export(
+        _self: WorktreeManager, _task_id: str, _output: Path, base_ref: str | None = None
+    ) -> Any:
+        raise UnsupportedChangeError("Unsupported submodule/gitlink change")
+
+    with patch.object(WorktreeManager, "export_patch", fail_export):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert result.cleanup_errors
+    assert "Unsupported submodule/gitlink change" in result.reason
+    assert Path(result.workspace_root).exists()
+
+
+async def test_orchestrator_stops_before_coder_when_venv_creation_fails(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Failed Python venv creation stops in setup stage with zero downstream agent calls."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="python", package="requests", version="2.31.0")]
+
+    real_sandbox = h.sandbox
+
+    def failing_venv_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=1, stderr="No module named venv")
+        return rt
+
+    h.pipeline.sandbox = failing_venv_sandbox
+    result = await h.pipeline.run("Install python dependency")
+
+    assert result.status == "FAILED"
+    assert result.stage == "setup"
+    assert "virtual environment creation" in result.reason
+    assert "No module named venv" in result.reason
+    assert h.events == ["planner"]
+    assert h.runtime is not None
+    assert ["python3", "-m", "venv", "/workspace/.venv"] in h.runtime.executed_commands
+    assert not any(
+        cmd and cmd[0] == "/workspace/.venv/bin/pip" for cmd in h.runtime.executed_commands
+    )
+    assert ["network", "isolate"] not in h.runtime.executed_commands
+
+
+async def test_orchestrator_stops_before_coder_when_python_install_fallbacks_exhausted(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Exhausted Python install fallbacks stop in setup stage before Coder."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="pip", package="requests", version="2.31.0")]
+
+    real_sandbox = h.sandbox
+
+    def failing_pip_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=0)  # venv succeeds
+        rt.queue_response(exit_code=1, stderr="host cache miss")
+        rt.queue_response(exit_code=1, stderr="no matching distribution offline")
+        rt.queue_response(exit_code=2, stdout="ERROR: Could not find a version")
+        return rt
+
+    h.pipeline.sandbox = failing_pip_sandbox
+    result = await h.pipeline.run("Install python dependency")
+
+    assert result.status == "FAILED"
+    assert result.stage == "setup"
+    assert "package installation" in result.reason
+    assert "python" in result.reason
+    assert "ERROR: Could not find a version" in result.reason
+    assert h.events == ["planner"]
+    assert h.runtime is not None
+    pip_cmds = [
+        cmd for cmd in h.runtime.executed_commands if cmd and cmd[0] == "/workspace/.venv/bin/pip"
+    ]
+    assert len(pip_cmds) == 3
+
+
+async def test_orchestrator_proceeds_when_python_final_fallback_succeeds(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A successful final Python install fallback allows the pipeline to proceed."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="python", package="requests", version="2.31.0")]
+
+    real_sandbox = h.sandbox
+
+    def fallback_succeeds_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=0)  # venv succeeds
+        rt.queue_response(exit_code=1, stderr="primary failed")
+        rt.queue_response(exit_code=1, stderr="offline cache failed")
+        rt.queue_response(exit_code=0)  # online fallback succeeds
+        return rt
+
+    h.pipeline.sandbox = fallback_succeeds_sandbox
+    result = await h.pipeline.run("Install python dependency")
+
+    assert result.status == "SUCCEEDED"
+    assert h.events == ["planner", "coder", "tester", "reviewer"]
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "package", "version"),
+    [
+        ("node", "express", "4.19.2"),
+        ("go", "golang.org/x/sync", "v0.7.0"),
+        ("rust", "serde", "1.0"),
+        ("zig", "https://github.com/example/zig-pkg.tar.gz", None),
+    ],
+)
+async def test_orchestrator_stops_before_coder_on_non_python_installer_failure(
+    repo: Path,
+    tmp_path: Path,
+    ecosystem: str,
+    package: str,
+    version: str | None,
+) -> None:
+    """Supported non-Python plans stop in setup stage on their final installer failure."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package, version=version)]
+
+    real_sandbox = h.sandbox
+
+    def failing_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        if ecosystem in {"go", "rust"}:
+            rt.queue_response(exit_code=0)  # manifest bootstrap succeeds
+        rt.queue_response(exit_code=1, stderr="primary network failure")
+        rt.queue_response(exit_code=1, stderr=f"{ecosystem} offline fallback failed")
+        return rt
+
+    h.pipeline.sandbox = failing_sandbox
+    result = await h.pipeline.run(f"Install {ecosystem} dependency")
+
+    assert result.status == "FAILED"
+    assert result.stage == "setup"
+    assert ecosystem in result.reason
+    assert "package installation" in result.reason
+    assert f"{ecosystem} offline fallback failed" in result.reason
+    assert h.events == ["planner"]
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "package", "version"),
+    [
+        ("node", "lodash", "4.17.21"),
+        ("go", "golang.org/x/sync", "v0.7.0"),
+        ("rust", "serde", "1.0"),
+        ("zig", "https://github.com/example/zig-pkg.tar.gz", None),
+    ],
+)
+async def test_orchestrator_proceeds_when_non_python_fallback_succeeds(
+    repo: Path,
+    tmp_path: Path,
+    ecosystem: str,
+    package: str,
+    version: str | None,
+) -> None:
+    """A successful offline fallback for non-Python ecosystems allows the pipeline to proceed."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package, version=version)]
+
+    real_sandbox = h.sandbox
+
+    def fallback_succeeds_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        if ecosystem in {"go", "rust"}:
+            rt.queue_response(exit_code=0)  # manifest bootstrap succeeds
+        rt.queue_response(exit_code=1, stderr="primary failed")
+        rt.queue_response(exit_code=0)  # offline fallback succeeds
+        return rt
+
+    h.pipeline.sandbox = fallback_succeeds_sandbox
+    result = await h.pipeline.run(f"Install {ecosystem} dependency")
+
+    assert result.status == "SUCCEEDED"
+    assert h.events == ["planner", "coder", "tester", "reviewer"]
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "manifest_name", "manifest_body", "package", "init_cmd"),
+    [
+        (
+            "go",
+            "go.mod",
+            "module example.com/existing\n\ngo 1.23\n",
+            "golang.org/x/sync",
+            ["go", "mod", "init", "app"],
+        ),
+        (
+            "rust",
+            "Cargo.toml",
+            '[package]\nname = "existing"\nversion = "0.1.0"\n',
+            "serde",
+            ["cargo", "init", "--name", "app"],
+        ),
+    ],
+)
+async def test_orchestrator_skips_manifest_bootstrap_when_manifest_exists(
+    repo: Path,
+    tmp_path: Path,
+    ecosystem: str,
+    manifest_name: str,
+    manifest_body: str,
+    package: str,
+    init_cmd: list[str],
+) -> None:
+    """Existing Go/Rust manifests are preserved without running go mod init or cargo init."""
+    (repo / manifest_name).write_text(manifest_body, encoding="utf-8")
+    git = shutil.which("git") or "git"
+    for args in (["add", manifest_name], ["commit", "-m", f"add {manifest_name}"]):
+        subprocess.run([git, *args], cwd=repo, check=True, capture_output=True)  # noqa: S603, ASYNC221
+
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package)]
+    result = await h.pipeline.run(f"Install {ecosystem} dependency")
+
+    assert result.status == "SUCCEEDED"
+    assert h.runtime is not None
+    assert init_cmd not in h.runtime.executed_commands
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "package"),
+    [
+        ("go", "golang.org/x/sync"),
+        ("rust", "serde"),
+    ],
+)
+async def test_orchestrator_stops_before_coder_when_manifest_bootstrap_fails(
+    repo: Path, tmp_path: Path, ecosystem: str, package: str
+) -> None:
+    """Failed Go/Rust manifest initialization stops in setup stage before Coder."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package)]
+
+    real_sandbox = h.sandbox
+
+    def failing_init_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = real_sandbox(config)
+        rt.queue_response(exit_code=1, stderr=f"{ecosystem} init failed")
+        return rt
+
+    h.pipeline.sandbox = failing_init_sandbox
+    result = await h.pipeline.run(f"Install {ecosystem} dependency")
+
+    assert result.status == "FAILED"
+    assert result.stage == "setup"
+    assert "manifest initialization" in result.reason
+    assert f"{ecosystem} init failed" in result.reason
+    assert h.events == ["planner"]
+
+
+async def test_orchestrator_refreshes_review_changes_and_validates_tester_file_scope(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Tester-created tests appear in review_changes and pass without Coder edit authority."""
+    store = FileSystemArtifactStore(tmp_path / "reports")
+    reviewer_llm = FakeLLMClient()
+    reviewer_llm.enqueue_text(
+        json.dumps(
+            {
+                "verdict": "APPROVED",
+                "summary": "Approved with generated test",
+                "blocking_issues": [],
+                "content": "# Review\nLooks good.",
+            }
+        )
+    )
+    coder_denied_test_edit: list[bool] = []
+
+    def factory(root: Path, sandbox: object, diff: WorkspaceDiff) -> Agents:
+        async def plan(data: PlannerInput) -> PlanSpec:
+            return PlanSpec(
+                task_id=data.task_id,
+                summary="Update app",
+                target_files=["app.py"],
+                content="Update value in app.py",
+            )
+
+        async def code(data: CoderInput) -> CodeChanges:
+            # Verify Coder cannot edit the generated test path via target_files whitelist.
+            denied = edit_file(
+                root,
+                "tests/test_app.py",
+                old_str="",
+                new_str="assert True\n",
+                target_files_whitelist=data.spec.target_files,
+            )
+            coder_denied_test_edit.append(not denied.success)
+            (root / "app.py").write_text("value = 2\n")
+            return CodeChanges(
+                task_id=data.task_id,
+                summary="Updated app.py",
+                modified_files=["app.py"],
+                diff=await diff.diff_since_base(data.task_id),
+                content="Updated app.py",
+            )
+
+        async def test(data: TesterInput) -> TestResults:
+            (root / "tests").mkdir(exist_ok=True)
+            (root / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n")
+            return TestResults(
+                task_id=data.task_id,
+                passed=True,
+                exit_code=0,
+                tests_run=1,
+                tests_failed=0,
+                test_files=["tests/test_app.py"],
+                content="Test passed",
+                output="1 passed",
+            )
+
+        reviewer = ReviewerAgent(reviewer_llm, model="fake/reviewer")
+        return Agents(AsyncMock(run=plan), AsyncMock(run=code), AsyncMock(run=test), reviewer)
+
+    orchestrator = Orchestrator(
+        repo,
+        tmp_path / "reports",
+        store,
+        factory,
+        lambda cfg: FakeSandboxRuntime(cfg),
+    )
+    result = await orchestrator.run("Update app")
+
+    assert result.status == "SUCCEEDED"
+    assert coder_denied_test_edit == [True]
+    review_changes = await store.load_latest(result.task_id, "review_changes", CodeChanges)
+    assert review_changes is not None
+    assert "tests/test_app.py" in review_changes.diff
+    assert set(review_changes.modified_files) == {"app.py", "tests/test_app.py"}
+
+
+@pytest.fixture
+def repo_with_other(tmp_path: Path) -> Path:
+    root = tmp_path / "repo-with-other"
+    root.mkdir()
+    (root / "app.py").write_text("value = 1\n")
+    (root / "other.py").write_text("other = 1\n")
+    git = shutil.which("git") or "git"
+    for args in (
+        ["init", "-b", "main"],
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "test@example.com"],
+        ["add", "."],
+        ["commit", "-m", "fixture"],
+    ):
+        subprocess.run([git, *args], cwd=root, check=True, capture_output=True)  # noqa: S603
+    return root
+
+
+@pytest.mark.parametrize("mutation", ["add", "modify", "delete"])
+async def test_orchestrator_prevents_approval_on_out_of_scope_tester_mutation(
+    repo_with_other: Path, tmp_path: Path, mutation: str
+) -> None:
+    """Out-of-scope addition, modification, or deletion after Coder prevents approval."""
+    repo = repo_with_other
+
+    store = FileSystemArtifactStore(tmp_path / f"reports-{mutation}")
+    reviewer_llm = FakeLLMClient()
+    reviewer_llm.enqueue_text(
+        json.dumps(
+            {
+                "verdict": "APPROVED",
+                "summary": "Rubber-stamp attempt",
+                "blocking_issues": [],
+                "content": "# Review\nAttempted approval.",
+            }
+        )
+    )
+
+    def factory(root: Path, sandbox: object, diff: WorkspaceDiff) -> Agents:
+        async def plan(data: PlannerInput) -> PlanSpec:
+            return PlanSpec(
+                task_id=data.task_id,
+                summary="Update app",
+                target_files=["app.py"],
+                content="Update value in app.py",
+            )
+
+        async def code(data: CoderInput) -> CodeChanges:
+            (root / "app.py").write_text("value = 2\n")
+            return CodeChanges(
+                task_id=data.task_id,
+                summary="Updated app.py",
+                modified_files=["app.py"],
+                diff=await diff.diff_since_base(data.task_id),
+                content="Updated app.py",
+            )
+
+        async def test(data: TesterInput) -> TestResults:
+            if mutation == "add":
+                (root / "extra.py").write_text("sneaky = 1\n")
+            elif mutation == "modify":
+                (root / "other.py").write_text("other = 999\n")
+            elif mutation == "delete":
+                (root / "other.py").unlink()
+            (root / "test_app.py").write_text("assert True\n")
+            return TestResults(
+                task_id=data.task_id,
+                passed=True,
+                exit_code=0,
+                tests_run=1,
+                tests_failed=0,
+                test_files=["test_app.py"],
+                content="Test passed",
+                output="1 passed",
+            )
+
+        reviewer = ReviewerAgent(reviewer_llm, model="fake/reviewer")
+        return Agents(AsyncMock(run=plan), AsyncMock(run=code), AsyncMock(run=test), reviewer)
+
+    orchestrator = Orchestrator(
+        repo,
+        tmp_path / f"reports-{mutation}",
+        store,
+        factory,
+        lambda cfg: FakeSandboxRuntime(cfg),
+    )
+    result = await orchestrator.run(f"Update app ({mutation})")
+
+    assert result.status == "FAILED"
+    assert "outside the specification" in result.reason
+    review_changes = await store.load_latest(result.task_id, "review_changes", CodeChanges)
+    assert review_changes is not None
+    expected_extra = "extra.py" if mutation == "add" else "other.py"
+    assert expected_extra in review_changes.modified_files
+
+
+@pytest.mark.parametrize("reason", ["image_override", "rebuilt_digest", "network_changed"])
+async def test_continue_in_changed_or_rebuilt_environment_reruns_tester(
+    repo: Path, tmp_path: Path, reason: str
+) -> None:
+    """Continuing in a changed or rebuilt environment must rerun Tester rather than trust old results."""
+    h = Harness(repo, tmp_path / "reports")
+    digest = "sha256:v1"
+
+    def sandbox_factory(config: SandboxConfig) -> FakeSandboxRuntime:
+        h.runtime = FakeSandboxRuntime(config, image_digest=digest)
+        return h.runtime
+
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    h.crash = "reviewer"
+    first = await h.pipeline.run("Fix")
+    assert first.status == "FAILED"
+
+    h.crash = ""
+    h.events.clear()
+    network_disabled = reason != "network_changed"
+    if reason == "rebuilt_digest":
+        digest = "sha256:v2-rebuilt"
+    h.pipeline = Orchestrator(
+        repo,
+        h.output,
+        h.store,
+        h.factory,
+        sandbox_factory,
+        network_disabled=network_disabled,
+    )
+    image_arg = "python:3.13-slim" if reason == "image_override" else None
+    continued = await h.pipeline.continue_task(first.task_id, image=image_arg)
+    assert continued.status == "SUCCEEDED"
+    assert h.events == ["tester", "reviewer"]
+
+
+async def test_continue_rejects_older_test_results_without_provenance(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Older TestResults artifacts without provenance cannot count as passing evidence on resume."""
+    h = Harness(repo, tmp_path / "reports")
+    h.crash = "reviewer"
+    first = await h.pipeline.run("Fix")
+    assert first.status == "FAILED"
+
+    # Replace saved test_results with an older provenance-free artifact and update run.json.
+    legacy_tests = TestResults(
+        task_id=first.task_id,
+        passed=True,
+        exit_code=0,
+        tests_run=1,
+        tests_failed=0,
+        content="legacy test report",
+        output="1 passed",
+        provenance=None,
+    )
+    legacy_ref = await h.store.save(first.task_id, "test_results", legacy_tests)
+    run_file = h.output / first.task_id / "run.json"
+    run_data = json.loads(run_file.read_text(encoding="utf-8"))
+    run_data["artifacts"] = [
+        legacy_ref.model_dump() if a.get("name") == "test_results" else a
+        for a in run_data["artifacts"]
+    ]
+    run_file.write_text(json.dumps(run_data, indent=2), encoding="utf-8")
+    h.crash = ""
+    h.events.clear()
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, h.sandbox)
+    continued = await h.pipeline.continue_task(first.task_id)
+    assert continued.status == "SUCCEEDED"
+    assert h.events == ["tester", "reviewer"]
+
+
+async def test_post_review_candidate_mutation_cannot_report_success(
+    repo: Path, tmp_path: Path
+) -> None:
+    """If the candidate changes after review, the run cannot report SUCCEEDED."""
+    store = FileSystemArtifactStore(tmp_path / "reports")
+
+    def factory(root: Path, sandbox: object, diff: WorkspaceDiff) -> Agents:
+        async def plan(data: PlannerInput) -> PlanSpec:
+            return PlanSpec(
+                task_id=data.task_id,
+                summary="Change value",
+                target_files=["app.py"],
+                content="Set value to 2",
+            )
+
+        async def code(data: CoderInput) -> CodeChanges:
+            (root / "app.py").write_text("value = 2\n")
+            return CodeChanges(
+                task_id=data.task_id,
+                summary="Done",
+                modified_files=["app.py"],
+                diff=await diff.diff_since_base(data.task_id),
+                content="Done",
+            )
+
+        async def test(data: TesterInput) -> TestResults:
+            (root / "test_app.py").write_text("assert True\n")
+            return TestResults(
+                task_id=data.task_id,
+                passed=True,
+                exit_code=0,
+                tests_run=1,
+                tests_failed=0,
+                content="test report",
+                output="1 passed",
+            )
+
+        async def review(data: ReviewerInput) -> ReviewVerdict:
+            # Mutate the candidate during/after review
+            (root / "app.py").write_text("value = 999\n")
+            return ReviewVerdict(
+                task_id=data.task_id,
+                verdict="APPROVED",
+                summary="Looks good",
+                blocking_issues=[],
+                content="Approved",
+            )
+
+        return Agents(
+            AsyncMock(run=plan), AsyncMock(run=code), AsyncMock(run=test), AsyncMock(run=review)
+        )
+
+    orchestrator = Orchestrator(
+        repo, tmp_path / "reports", store, factory, lambda cfg: FakeSandboxRuntime(cfg)
+    )
+    result = await orchestrator.run("Change value")
+    assert result.status == "FAILED"
+    assert "changed after review" in result.reason.lower()
+
+
+async def test_successful_run_patch_recreates_reviewed_candidate_at_base(
+    repo: Path, tmp_path: Path
+) -> None:
+    """The exported patch for a successful run recreates the exact reviewed candidate at base_commit."""
+    h = Harness(repo, tmp_path / "reports")
+    result = await h.pipeline.run("Change value")
+    assert result.status == "SUCCEEDED"
+
+    review_changes = await h.store.load_latest(result.task_id, "review_changes", CodeChanges)
+    review_verdict = await h.store.load_latest(result.task_id, "review", ReviewVerdict)
+    test_results = await h.store.load_latest(result.task_id, "test_results", TestResults)
+    assert review_verdict.provenance is not None
+    assert test_results.provenance is not None
+    assert review_verdict.provenance.base_commit == result.base_commit
+    assert test_results.provenance.base_commit == result.base_commit
+    assert review_verdict.provenance.candidate_hash == test_results.provenance.candidate_hash
+
+    patch_text = Path(result.patch_path).read_text(encoding="utf-8")
+    assert patch_text == review_changes.diff
+
+    # Apply the exported patch to a clean checkout at result.base_commit and verify recreation
+    git = shutil.which("git") or "git"
+    verify_dir = tmp_path / "verify_checkout"
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "clone", str(repo), str(verify_dir)],
+        check=True,
+        capture_output=True,
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "checkout", result.base_commit],
+        cwd=verify_dir,
+        check=True,
+        capture_output=True,
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "apply", "--whitespace=nowarn", result.patch_path],
+        cwd=verify_dir,
+        check=True,
+        capture_output=True,
+    )
+    assert (verify_dir / "app.py").read_text(encoding="utf-8") == "value = 2\n"
+    assert (verify_dir / "test_app.py").read_text(encoding="utf-8") == "assert True\n"
+
+
+async def test_continue_with_different_resolved_package_version_reruns_tester(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Unpinned dependencies resolving to a different version on resume must rerun Tester."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="python", package="httpx")]
+    resolved_version = "0.26.0"
+
+    def sandbox_factory(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = FakeSandboxRuntime(config)
+        # Queue responses for venv creation, pip install, and pip list
+        rt.queue_response(exit_code=0, stdout="")
+        rt.queue_response(exit_code=0, stdout="Successfully installed httpx")
+        rt.queue_response(
+            exit_code=0,
+            stdout=json.dumps([{"name": "httpx", "version": resolved_version}]),
+        )
+        h.runtime = rt
+        return rt
+
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    h.crash = "reviewer"
+    first = await h.pipeline.run("Use httpx")
+    assert first.status == "FAILED"
+
+    h.crash = ""
+    h.events.clear()
+    resolved_version = "0.27.0"
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    continued = await h.pipeline.continue_task(first.task_id)
+    assert continued.status == "SUCCEEDED"
+    assert h.events == ["tester", "reviewer"]
+
+
+async def test_continue_with_unverifiable_package_versions_fails_closed(
+    repo: Path, tmp_path: Path
+) -> None:
+    """When installed package versions cannot be verified, continuation fails closed and reruns Tester."""
+    h = Harness(repo, tmp_path / "reports")
+    h.dependencies = [DependencySpec(ecosystem="python", package="httpx")]
+
+    def sandbox_factory(config: SandboxConfig) -> FakeSandboxRuntime:
+        rt = FakeSandboxRuntime(config)
+        # venv + pip install succeed, pip list fails / returns empty
+        rt.queue_response(exit_code=0, stdout="")
+        rt.queue_response(exit_code=0, stdout="Successfully installed httpx")
+        rt.queue_response(exit_code=1, stderr="pip unavailable")
+        h.runtime = rt
+        return rt
+
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    h.crash = "reviewer"
+    first = await h.pipeline.run("Use httpx")
+    assert first.status == "FAILED"
+
+    h.crash = ""
+    h.events.clear()
+    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    continued = await h.pipeline.continue_task(first.task_id)
+    assert continued.status == "SUCCEEDED"
+    assert h.events == ["tester", "reviewer"]
 
 
 def test_build_workspace_skeleton_bounds_large_repo_with_marker(tmp_path: Path) -> None:

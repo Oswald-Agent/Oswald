@@ -17,6 +17,7 @@ from oswald.core.agents.coder import (
     RunEvent,
 )
 from oswald.core.agents.compaction import compact_tool_history
+from oswald.core.agents.scope import collect_candidate_paths, find_out_of_scope_paths
 from oswald.core.agents.telemetry import agent_scope, complete, tool_call
 from oswald.core.agents.tool_runner import (
     SHARED_READ_TOOL_NAMES,
@@ -85,13 +86,24 @@ class ReviewerAgent:
         prompt_path: Path | None = None,
         max_schema_retries: int = 2,
         max_turns: int = 10,
+        context_window: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
+        from oswald.core.llm.adapters.providers import resolve_provider_profile
+
         if not model.strip():
             raise ValueError("Reviewer model must not be blank")
         self.llm = llm
         self.model = model
         self.workspace_root = workspace_root
         self.indexer = indexer
+        profile = resolve_provider_profile(self.model)
+        self.context_window = (
+            context_window if context_window is not None else profile.context_window
+        )
+        self.max_output_tokens = (
+            max_output_tokens if max_output_tokens is not None else profile.default_max_tokens
+        )
         self.budget_guard = budget_guard or NoOpBudgetGuard()
         self.event_sink = event_sink if event_sink is not None else NoOpEventSink()
         self.prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
@@ -190,8 +202,15 @@ class ReviewerAgent:
         for turn in range(1, max_loop_turns + 1):
             if self.workspace_root is not None:
                 self.budget_guard.check(data.task_id)
-                messages = compact_tool_history(messages, tool_call_history, turn)
                 final_turn = turn >= self.max_turns
+                messages = compact_tool_history(
+                    messages,
+                    tool_call_history,
+                    turn,
+                    context_window=self.context_window,
+                    tools=[] if final_turn else SHARED_READ_TOOL_DEFINITIONS,
+                    max_output_tokens=self.max_output_tokens,
+                )
                 if turn == self.max_turns:
                     messages.append(
                         Message(
@@ -353,16 +372,19 @@ class ReviewerAgent:
                 raise ValueError("Reviewer cannot approve escalated code changes")
             if spec.has_open_questions or spec.open_questions:
                 raise ValueError("Reviewer cannot approve a specification with open questions")
-            # Match the relative path normalization used by the Coder's scope check.
-            targets = {
-                path.strip().removeprefix("./").removeprefix("/") for path in spec.target_files
-            }
-            modified = {
-                path.strip().removeprefix("./").removeprefix("/") for path in changes.modified_files
-            }
-            if modified - targets:
+            candidate_paths = collect_candidate_paths(changes.diff, changes.modified_files)
+            if not candidate_paths or not changes.diff.strip():
+                raise ValueError("Reviewer cannot approve empty code changes")
+            out_of_scope = find_out_of_scope_paths(
+                candidate_paths,
+                target_files=spec.target_files,
+                permitted_test_files=test_results.test_files,
+                permitted_test_roots=test_results.test_roots,
+            )
+            if out_of_scope:
                 raise ValueError(
-                    "Reviewer cannot approve changes outside the specification targets"
+                    "Reviewer cannot approve changes outside the specification targets: "
+                    + ", ".join(out_of_scope)
                 )
         elif not review.blocking_issues:
             raise ValueError("Reviewer must explain blocking issues when changes are not approved")

@@ -28,7 +28,14 @@ from oswald.core.agents.tool_runner import (
     execute_shared_read_tool,
     run_tool_calls_with_read_concurrency,
 )
-from oswald.core.artifacts.models import CodeChanges, PlanSpec, TestResults
+from oswald.core.artifacts.models import (
+    CodeChanges,
+    CommandEvidence,
+    PlanSpec,
+    ResolvedEnvironment,
+    TestProvenance,
+    TestResults,
+)
 from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
 from oswald.core.llm.protocol import LLMClient
@@ -39,6 +46,7 @@ from oswald.core.tools.tester import (
     CommandResult,
     WorkspaceSnapshot,
     execute_test_command,
+    hash_workspace_state,
     is_test_related_path,
     list_installed_packages,
     run_http_probe,
@@ -71,6 +79,8 @@ class TesterInput(BaseModel):
     changes: CodeChanges
     skeleton: str = ""
     baseline_context: str = ""
+    base_commit: str = ""
+    environment: ResolvedEnvironment | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +91,185 @@ class ExecutionLedgerEntry:
     command_str: str
     result: CommandResult
     workspace_hash: str
+    environment: ResolvedEnvironment
+    base_commit: str = ""
+    tests_run: int = 0
+    tests_failed: int = 0
+
+
+_TEST_RUNNER_EXECUTABLES = {
+    "python",
+    "python3",
+    "pypy",
+    "pypy3",
+    "pytest",
+    "pytest.exe",
+    "uv",
+    "poetry",
+    "pipenv",
+    "npm",
+    "npm.cmd",
+    "npx",
+    "yarn",
+    "pnpm",
+    "bun",
+    "node",
+    "go",
+    "cargo",
+    "mvn",
+    "gradle",
+    "dotnet",
+}
+_TEST_RUNNER_MODULES = {"pytest", "unittest", "nose", "nose2", "doctest"}
+
+
+_FILTER_VALUE_FLAGS = {
+    "-k",
+    "-t",
+    "-p",
+    "--pattern",
+    "-g",
+    "--grep",
+    "--testNamePattern",
+    "--test-name-pattern",
+    "--testPathPattern",
+    "-run",
+    "-skip",
+    "--skip",
+    "--ignore",
+    "--ignore-glob",
+    "--deselect",
+    "--test",
+    "--filter",
+}
+_FILTER_BOOLEAN_FLAGS = {"--exact"}
+_FILTER_PREFIXES = (
+    "-k",
+    "-t=",
+    "-p=",
+    "--pattern=",
+    "--grep=",
+    "--testNamePattern=",
+    "--test-name-pattern=",
+    "--testPathPattern=",
+    "-run=",
+    "--ignore=",
+    "--ignore-glob=",
+    "--deselect=",
+    "--filter=",
+)
+
+
+def _extract_command_targets(
+    command: list[str],
+    workspace_files: dict[str, Any],
+) -> tuple[set[str], set[str], bool]:
+    """Return (targeted_files, targeted_dirs, is_filtered) for a test command."""
+    targeted_files: set[str] = set()
+    targeted_dirs: set[str] = set()
+    is_filtered = False
+    if not command:
+        return targeted_files, targeted_dirs, is_filtered
+
+    idx = 1
+    exe_name = Path(command[0]).name.lower()
+    runner_seen = exe_name not in {"python", "python3", "pypy", "pypy3", "uv", "poetry", "pipenv"}
+    if exe_name in {"uv", "poetry", "pipenv"} and idx < len(command) and command[idx] == "run":
+        idx += 2  # skip "run <runner>"
+        runner_seen = True
+
+    skip_next = False
+    while idx < len(command):
+        arg = command[idx]
+        idx += 1
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "-m" and idx < len(command):
+            if not runner_seen:
+                mod = command[idx]
+                idx += 1
+                runner_seen = True
+                if mod in _TEST_RUNNER_MODULES:
+                    if mod == "unittest" and idx < len(command) and command[idx] == "discover":
+                        idx += 1
+                    continue
+                # e.g. python -m tests.test_a
+                mod_path = mod.replace(".", "/") + ".py"
+                if mod_path in workspace_files:
+                    targeted_files.add(mod_path)
+                continue
+            # Marker filter after runner, e.g. pytest -m slow
+            is_filtered = True
+            skip_next = True
+            continue
+        if arg in {"-s", "--start-directory"} and idx < len(command):
+            dir_arg = command[idx].replace("\\", "/").removeprefix("./").strip("/")
+            idx += 1
+            if dir_arg and dir_arg != ".":
+                targeted_dirs.add(dir_arg)
+            continue
+        if arg in _FILTER_VALUE_FLAGS:
+            is_filtered = True
+            skip_next = True
+            continue
+        if arg in _FILTER_BOOLEAN_FLAGS or (
+            arg.startswith("-") and arg.startswith(_FILTER_PREFIXES)
+        ):
+            is_filtered = True
+            continue
+        if arg in {"-c", "-o", "--rootdir"}:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if exe_name in {"npm", "npm.cmd", "yarn", "pnpm", "bun", "cargo", "go"} and arg in {
+            "test",
+            "run",
+            "discover",
+        }:
+            continue
+        if arg in {".", "./", "./..."}:
+            continue
+
+        clean = arg.split("::", 1)[0].replace("\\", "/").removeprefix("./").strip("/")
+        if not clean:
+            continue
+        if "::" in arg:
+            # Node-id filter within a file, e.g. tests/test_a.py::test_one
+            is_filtered = True
+        if clean in workspace_files:
+            targeted_files.add(clean)
+        elif any(p.startswith(f"{clean}/") for p in workspace_files):
+            targeted_dirs.add(clean)
+        elif is_test_related_path(clean):
+            targeted_files.add(clean)
+        elif "." in clean and "/" not in clean:
+            mod_path = clean.replace(".", "/") + ".py"
+            if mod_path in workspace_files:
+                targeted_files.add(mod_path)
+        elif exe_name in {"cargo", "go"}:
+            # Positional test name filter in cargo test / go test
+            is_filtered = True
+
+    return targeted_files, targeted_dirs, is_filtered
+
+
+def _command_covers_test_file(
+    command: list[str],
+    test_file: str,
+    workspace_files: dict[str, Any],
+) -> bool:
+    """Return True if the command covers the given workspace-relative test file."""
+    norm = test_file.replace("\\", "/").removeprefix("./").strip("/")
+    targeted_files, targeted_dirs, is_filtered = _extract_command_targets(command, workspace_files)
+    if norm in targeted_files:
+        return True
+    if is_filtered:
+        return False
+    if not targeted_files and not targeted_dirs:
+        return True
+    return any(norm == d or norm.startswith(f"{d}/") for d in targeted_dirs)
 
 
 class TesterAgent:
@@ -100,7 +289,11 @@ class TesterAgent:
         max_turns: int = 35,
         max_schema_retries: int = 2,
         prompt_path: Path | None = None,
+        context_window: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
+        from oswald.core.llm.adapters.providers import resolve_provider_profile
+
         self.llm = llm
         self.sandbox = sandbox
         self.workspace_root = Path(workspace_root).resolve()
@@ -109,6 +302,13 @@ class TesterAgent:
         self.indexer = indexer
         self.model = model
         self.max_turns = max_turns
+        profile = resolve_provider_profile(self.model)
+        self.context_window = (
+            context_window if context_window is not None else profile.context_window
+        )
+        self.max_output_tokens = (
+            max_output_tokens if max_output_tokens is not None else profile.default_max_tokens
+        )
         self.max_schema_retries = max_schema_retries
         self.prompt_path = prompt_path or _PROMPT_PATH
 
@@ -352,6 +552,20 @@ class TesterAgent:
                         None,
                     )
 
+                if (
+                    command_result.exit_code == 2
+                    and "ERROR collecting" in command_result.output
+                    and "ModuleNotFoundError: No module named" in command_result.output
+                    and Path(command[0]).name in {"pytest", "pytest.exe"}
+                ):
+                    return (
+                        command_result.output
+                        + "\nPytest collection could not import workspace modules without '-m': "
+                        "use ['python', '-B', '-m', 'pytest', ...].",
+                        False,
+                        None,
+                    )
+
                 # Tool invocation succeeded if the command executed in the sandbox without runtime crash/timeout
                 is_tool_success = not (
                     command_result.exit_code == 124
@@ -479,6 +693,21 @@ class TesterAgent:
             progress.result(result)
             return result
 
+    def _resolve_environment(self, data: TesterInput) -> ResolvedEnvironment:
+        """Resolve execution environment metadata from explicit input or sandbox config."""
+        if data.environment is not None:
+            return data.environment
+        cfg = self.sandbox.config
+        setup_hash = hashlib.sha256(
+            json.dumps(sorted(cfg.host_cache_mounts.items())).encode("utf-8")
+        ).hexdigest()
+        return ResolvedEnvironment(
+            image=cfg.image,
+            image_digest=str(getattr(self.sandbox, "image_digest", "") or ""),
+            network_disabled=cfg.network_disabled,
+            setup_hash=setup_hash,
+        )
+
     async def _run(self, data: TesterInput) -> TestResults:
         """Run the Tester turn loop and return mechanically grounded test results."""
 
@@ -502,6 +731,7 @@ class TesterAgent:
 
         # Capture pre-test workspace contents to detect command side-effects
         snapshot = WorkspaceSnapshot.capture(self.workspace_root)
+        resolved_env = self._resolve_environment(data)
         messages = self._build_initial_messages(data)
 
         commands: list[CommandResult] = []
@@ -514,7 +744,7 @@ class TesterAgent:
         tool_failures: dict[str, int] = {}
         per_tool_failures: dict[str, int] = {}
         install_denial_count = 0
-        verified_workspaces: dict[str, dict[str, str]] = {}
+        verified_workspaces: dict[str, str] = {}
         report_requested = False
         tool_call_history: dict[str, tuple[int, str, str]] = {}
 
@@ -526,8 +756,16 @@ class TesterAgent:
         while turn < effective_max_turns:
             turn += 1
             self.budget_guard.check(data.task_id)
-            messages = compact_tool_history(messages, tool_call_history, turn, retention_turns=12)
             report_only = turn == effective_max_turns or report_requested
+            messages = compact_tool_history(
+                messages,
+                tool_call_history,
+                turn,
+                retention_turns=12,
+                context_window=self.context_window,
+                tools=[] if report_only else TESTER_TOOL_DEFINITIONS,
+                max_output_tokens=self.max_output_tokens,
+            )
             if report_only:
                 messages.append(
                     Message(
@@ -598,10 +836,9 @@ class TesterAgent:
                     command_key = json.dumps(call.arguments.get("command"))
                     unchanged_success = False
                     if call.name == "run_test_command" and command_key in verified_workspaces:
-                        state = WorkspaceSnapshot.capture(self.workspace_root)
-                        unchanged_success = verified_workspaces[command_key] == {
-                            path: entry.sha256 for path, entry in state.files.items()
-                        }
+                        unchanged_success = verified_workspaces[
+                            command_key
+                        ] == hash_workspace_state(self.workspace_root)
                     with tool_call(call.name) as tool:
                         if unchanged_success:
                             output, tool_success, command_result = (
@@ -666,17 +903,19 @@ class TesterAgent:
                         commands.append(command_result)
                         cmd_key = " ".join(command_result.command)
                         state = WorkspaceSnapshot.capture(self.workspace_root)
-                        workspace_hash = hashlib.sha256(
-                            json.dumps(
-                                sorted((p, i.sha256) for p, i in state.files.items())
-                            ).encode("utf-8")
-                        ).hexdigest()
+                        workspace_hash = hash_workspace_state(self.workspace_root, state)
+
+                        cmd_tests_run, cmd_tests_failed = self._extract_metrics([command_result])
 
                         entry = ExecutionLedgerEntry(
                             command=command_result.command,
                             command_str=cmd_key,
                             result=command_result,
                             workspace_hash=workspace_hash,
+                            environment=resolved_env,
+                            base_commit=data.base_commit,
+                            tests_run=cmd_tests_run,
+                            tests_failed=cmd_tests_failed,
                         )
                         execution_ledger.append(entry)
 
@@ -700,9 +939,7 @@ class TesterAgent:
                             )
 
                         if command_result.exit_code == 0:
-                            verified_workspaces[command_key] = {
-                                path: entry.sha256 for path, entry in state.files.items()
-                            }
+                            verified_workspaces[command_key] = workspace_hash
                         else:
                             verified_workspaces.pop(command_key, None)
 
@@ -858,13 +1095,14 @@ class TesterAgent:
             test_files = sorted(all_workspace_tests)
 
         # Quantitative metrics parsed from the latest distinct command invocations
+        # on the final workspace state (ignoring stale pre-edit exploratory runs).
+        final_workspace_hash = hash_workspace_state(self.workspace_root, WorkspaceSnapshot(current))
         latest_by_command: dict[str, ExecutionLedgerEntry] = {}
         for entry in execution_ledger:
-            latest_by_command[entry.command_str] = entry
+            if entry.workspace_hash == final_workspace_hash:
+                latest_by_command[entry.command_str] = entry
 
-        latest_cmd_list = (
-            [e.result for e in latest_by_command.values()] if latest_by_command else commands
-        )
+        latest_cmd_list = [e.result for e in latest_by_command.values()]
         tests_run, tests_failed = self._extract_metrics(latest_cmd_list)
 
         # Detect flakiness: any command with conflicting exit codes on the same workspace hash
@@ -879,6 +1117,17 @@ class TesterAgent:
 
         is_flaky = bool(flaky_commands)
 
+        # Ensure any test file created or edited by Tester was executed on the final candidate.
+        uncovered_test_files = sorted(
+            tf
+            for tf in changed_test_files
+            if tf in current
+            and not any(
+                _command_covers_test_file(e.command, tf, current)
+                for e in latest_by_command.values()
+            )
+        )
+
         # Deterministic outcome calculation:
         # 1. At least one test command must have been executed.
         # 2. All final/latest distinct test commands must have exited cleanly with 0.
@@ -886,7 +1135,8 @@ class TesterAgent:
         # 4. Final completion status must be COMPLETED.
         # 5. Tests were executed (tests_run > 0) with zero failures (tests_failed == 0).
         # 6. No flaky test commands with conflicting exit codes on identical workspace state.
-        has_commands = bool(commands)
+        # 7. Every test file created or edited by Tester is covered by a passing run on the final candidate.
+        has_commands = bool(latest_by_command)
         all_latest_clean = (
             has_commands
             and not is_flaky
@@ -895,6 +1145,7 @@ class TesterAgent:
         no_unauthorized_mutations = not bool(changed)
         is_completed = (final_draft or {}).get("status") == "COMPLETED"
         valid_test_metrics = tests_run > 0 and tests_failed == 0
+        all_edited_tests_covered = not bool(uncovered_test_files)
 
         passed = (
             has_commands
@@ -902,6 +1153,7 @@ class TesterAgent:
             and no_unauthorized_mutations
             and is_completed
             and valid_test_metrics
+            and all_edited_tests_covered
         )
 
         # Exit code determination
@@ -949,9 +1201,36 @@ class TesterAgent:
                 f"Test suite flagged as FLAKY: conflicting exit codes on identical workspace "
                 f"state for: {', '.join(sorted(flaky_commands))}."
             )
+        elif uncovered_test_files:
+            execution_error = (
+                "Edited test file(s) lack a passing test run on the final candidate: "
+                + ", ".join(uncovered_test_files)
+            )
         if execution_error:
             passed = False
             exit_code = exit_code or 1
+
+        evidence_entries = [
+            CommandEvidence(
+                base_commit=entry.base_commit,
+                candidate_hash=entry.workspace_hash,
+                command=list(entry.command),
+                environment=entry.environment,
+                exit_code=entry.result.exit_code,
+                duration_seconds=entry.result.duration_seconds,
+                tests_run=entry.tests_run,
+                tests_failed=entry.tests_failed,
+                execution_error=entry.result.execution_error,
+                stale=entry.workspace_hash != final_workspace_hash,
+            )
+            for entry in execution_ledger
+        ]
+        provenance = TestProvenance(
+            base_commit=data.base_commit,
+            candidate_hash=final_workspace_hash,
+            environment=resolved_env,
+            evidence=evidence_entries,
+        )
 
         result = TestResults(
             execution_error=execution_error,
@@ -961,8 +1240,10 @@ class TesterAgent:
             tests_run=tests_run,
             tests_failed=tests_failed,
             test_files=test_files,
+            test_roots=sorted(test_roots),
             output=output_text,
             content=content,
+            provenance=provenance,
         )
 
         await self.event_sink.emit(

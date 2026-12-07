@@ -12,4 +12,5 @@ NVIDIA_PROFILE = ProviderProfile(
     default_stream=True,
     supports_prompt_caching=False,
     thinking_disable_extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    api_key_env="NVIDIA_API_KEY",
 )

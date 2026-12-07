@@ -1,0 +1,1 @@
+"""Textual presentation for Oswald."""

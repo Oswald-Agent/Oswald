@@ -2,7 +2,7 @@
 
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -51,7 +51,12 @@ class CompactRenderer:
 
 
 @contextmanager
-def configure_logging(output_dir: Path, *, verbose: bool = False) -> Iterator[None]:
+def configure_logging(
+    output_dir: Path,
+    *,
+    verbose: bool = False,
+    on_event: Callable[[EventDict], None] | None = None,
+) -> Iterator[None]:
     """Write logs to stderr and at most three 1 MiB JSONL files; leave stdout for results."""
     output_dir.mkdir(parents=True, exist_ok=True)
     level = logging.DEBUG if verbose else logging.INFO
@@ -63,6 +68,13 @@ def configure_logging(output_dir: Path, *, verbose: bool = False) -> Iterator[No
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
     ]
+    if on_event is not None:
+
+        def publish(_logger: object, _name: str, event: EventDict) -> EventDict:
+            on_event(event)
+            return event
+
+        processors.insert(-1, publish)
     structlog.configure(
         processors=processors,
         logger_factory=structlog.stdlib.LoggerFactory(),
@@ -96,14 +108,15 @@ def configure_logging(output_dir: Path, *, verbose: bool = False) -> Iterator[No
     )
     target = logging.getLogger("oswald")
     previous_level, previous_propagate = target.level, target.propagate
-    for handler in (console, disk):
+    handlers = (console, disk) if on_event is None else (disk,)
+    for handler in handlers:
         target.addHandler(handler)
     target.setLevel(level)
     target.propagate = False
     try:
         yield
     finally:
-        for handler in (console, disk):
+        for handler in handlers:
             target.removeHandler(handler)
             handler.close()
         target.setLevel(previous_level)

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Sequence
 
-from oswald.core.llm.types import Message, Role, ToolCall
+from oswald.core.llm.types import Message, Role, ToolCall, ToolDefinition
 
 FILE_READ_TOOLS: frozenset[str] = frozenset(
     {
@@ -131,26 +133,82 @@ def _compact_assistant_tool_calls(
     return updated_calls, changed
 
 
-def compact_tool_history(
+def _estimate_message_tokens(msg: Message) -> int:
+    """Estimate token count conservatively (~4 chars per token plus message framing)."""
+    chars = len(msg.content)
+    for tc in msg.tool_calls:
+        chars += len(tc.name) + len(json.dumps(tc.arguments))
+    return 4 + chars // 4
+
+
+def _estimate_messages_tokens(messages: list[Message]) -> int:
+    """Estimate total token count across a conversation message list."""
+    return sum(_estimate_message_tokens(msg) for msg in messages)
+
+
+def _estimate_tools_tokens(tools: Sequence[ToolDefinition] | None) -> int:
+    """Estimate token overhead for tool schemas sent in LLMRequest.tools."""
+    if not tools:
+        return 0
+    total = 0
+    for tool in tools:
+        chars = len(tool.name) + len(tool.description) + len(json.dumps(tool.parameters))
+        total += 8 + chars // 4
+    return total
+
+
+def _trim_oldest_turns(messages: list[Message], target_tokens: int) -> list[Message]:
+    """Drop oldest non-system turn groups after the initial prompt until within target_tokens."""
+    if _estimate_messages_tokens(messages) <= target_tokens or len(messages) <= 2:
+        return messages
+
+    # Preserve leading system message(s) and the initial user task message.
+    prefix_end = 0
+    while prefix_end < len(messages) and messages[prefix_end].role == Role.SYSTEM:
+        prefix_end += 1
+    if prefix_end < len(messages) and messages[prefix_end].role == Role.USER:
+        prefix_end += 1
+
+    # Group remaining messages into atomic turn units so Role.TOOL never loses its assistant call.
+    groups: list[list[Message]] = []
+    idx = prefix_end
+    while idx < len(messages):
+        msg = messages[idx]
+        if msg.role == Role.ASSISTANT and msg.tool_calls:
+            group = [msg]
+            idx += 1
+            while idx < len(messages) and messages[idx].role == Role.TOOL:
+                group.append(messages[idx])
+                idx += 1
+            groups.append(group)
+        else:
+            groups.append([msg])
+            idx += 1
+
+    prefix = messages[:prefix_end]
+    prefix_tokens = _estimate_messages_tokens(prefix)
+    group_tokens = [_estimate_messages_tokens(group) for group in groups]
+    total_tokens = prefix_tokens + sum(group_tokens)
+
+    drop_idx = 0
+    # Always keep at least the most recent group.
+    while drop_idx < len(groups) - 1 and total_tokens > target_tokens:
+        total_tokens -= group_tokens[drop_idx]
+        drop_idx += 1
+
+    kept: list[Message] = list(prefix)
+    for group in groups[drop_idx:]:
+        kept.extend(group)
+    return kept
+
+
+def _compact_pass(
     messages: list[Message],
     tool_call_turns: dict[str, tuple[int, str, str]],
     current_turn: int,
-    retention_turns: int = 3,
+    retention_turns: int,
 ) -> list[Message]:
-    """Compact historical tool outputs and large write payloads older than retention_turns.
-
-    Args:
-        messages: Conversation message list to inspect and compact.
-        tool_call_turns: Mapping from tool_call_id to (turn_number, tool_name, target_arg).
-        current_turn: Current turn number in the agent interaction loop.
-        retention_turns: Number of recent turns to retain before compacting (default 3).
-
-    Returns:
-        List of messages where historical file-reading outputs are tombstoned,
-        command/check outputs are summarized (keeping exit code + head/tail),
-        and large new_str payloads in edit_file/write_test_file assistant tool_calls
-        are replaced with concise placeholders.
-    """
+    """Run one pass of historical tool output and write payload compaction."""
     compacted: list[Message] = []
     for msg in messages:
         if msg.role == Role.TOOL and msg.tool_call_id and msg.tool_call_id in tool_call_turns:
@@ -182,3 +240,39 @@ def compact_tool_history(
                 continue
         compacted.append(msg)
     return compacted
+
+
+def compact_tool_history(
+    messages: list[Message],
+    tool_call_turns: dict[str, tuple[int, str, str]],
+    current_turn: int,
+    retention_turns: int = 3,
+    context_window: int | None = None,
+    tools: Sequence[ToolDefinition] | None = None,
+    max_output_tokens: int | None = None,
+) -> list[Message]:
+    """Compact historical tool outputs and large write payloads older than retention_turns.
+
+    When ``context_window`` is provided, reserves ``max_output_tokens`` (defaulting to 25% of
+    ``context_window``), ``tools`` schema tokens, and a 10% safety buffer. If estimated message
+    tokens exceed that budget, compaction tightens ``retention_turns`` down to 0 and trims
+    oldest non-system turn groups if needed.
+    """
+    compacted = _compact_pass(messages, tool_call_turns, current_turn, retention_turns)
+    if context_window is None or context_window <= 0:
+        return compacted
+
+    reserved_output = (
+        max_output_tokens if max_output_tokens is not None else int(context_window * 0.25)
+    )
+    tool_tokens = _estimate_tools_tokens(tools)
+    target_tokens = max(1, int((context_window - reserved_output - tool_tokens) * 0.9))
+    if _estimate_messages_tokens(compacted) <= target_tokens:
+        return compacted
+
+    for tighter_retention in range(retention_turns - 1, -1, -1):
+        compacted = _compact_pass(compacted, tool_call_turns, current_turn, tighter_retention)
+        if _estimate_messages_tokens(compacted) <= target_tokens:
+            return compacted
+
+    return _trim_oldest_turns(compacted, target_tokens)
