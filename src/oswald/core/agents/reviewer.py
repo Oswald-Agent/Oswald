@@ -8,7 +8,7 @@ from pathlib import Path
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from oswald.core.agents.budget import record_budget_usage
+from oswald.core.agents.budget import check_dispatch_budget, record_budget_usage
 from oswald.core.agents.coder import (
     BudgetGuard,
     EventSink,
@@ -160,7 +160,7 @@ class ReviewerAgent:
         if any(artifact.task_id != data.task_id for artifact in (spec, changes, test_results)):
             raise ValueError("Reviewer input artifacts must belong to the same task")
 
-        self.budget_guard.check(data.task_id)
+        check_dispatch_budget(self.budget_guard, data.task_id)
         await self.event_sink.emit(
             RunEvent(
                 task_id=data.task_id,
@@ -201,7 +201,7 @@ class ReviewerAgent:
 
         for turn in range(1, max_loop_turns + 1):
             if self.workspace_root is not None:
-                self.budget_guard.check(data.task_id)
+                check_dispatch_budget(self.budget_guard, data.task_id)
                 final_turn = turn >= self.max_turns
                 messages = compact_tool_history(
                     messages,

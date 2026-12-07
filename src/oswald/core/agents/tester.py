@@ -13,7 +13,7 @@ from typing import Any
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
-from oswald.core.agents.budget import record_budget_usage
+from oswald.core.agents.budget import check_dispatch_budget, record_budget_usage
 from oswald.core.agents.coder import (
     BudgetGuard,
     EventSink,
@@ -755,7 +755,7 @@ class TesterAgent:
         turn = 0
         while turn < effective_max_turns:
             turn += 1
-            self.budget_guard.check(data.task_id)
+            check_dispatch_budget(self.budget_guard, data.task_id)
             report_only = turn == effective_max_turns or report_requested
             messages = compact_tool_history(
                 messages,

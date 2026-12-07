@@ -16,6 +16,7 @@ from filelock import FileLock
 from filelock import Timeout as LockTimeout
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from oswald.core.agents.budget import BudgetPersister, TaskBudgetUsage
 from oswald.core.agents.coder import CoderInput
 from oswald.core.agents.reviewer import ReviewerInput
 from oswald.core.agents.scope import collect_candidate_paths
@@ -120,6 +121,9 @@ class RunResult(BaseArtifact):
     network_disabled: bool = False
     resume_stage: str = ""
     findings: list[Finding] = Field(default_factory=list)
+    budget_usage: TaskBudgetUsage = Field(default_factory=TaskBudgetUsage)
+    correction_attempts: int = 0
+    elapsed_seconds: float = 0.0
 
 
 AgentFactory = Callable[[Path, SandboxRuntime, WorkspaceDiff], Agents]
@@ -965,6 +969,7 @@ class Orchestrator:
         reason = ""
         patch_path = previous.patch_path if previous else ""
         cleanup_errors: list[str] = []
+        budget_persister: BudgetPersister | None = None
         latest_tests: TestResults | None = None
         latest_review: ReviewVerdict | None = None
         approved_diff: str | None = None
@@ -1109,6 +1114,19 @@ class Orchestrator:
             deferred_runtime = _DeferredSandboxRuntime()
             stage = "planner"
             agents = self.agents(root, deferred_runtime, diff)
+            for candidate in (
+                agents.coder,
+                agents.tester,
+                agents.reviewer,
+                agents.planner,
+                getattr(agents.planner, "agent", None),
+            ):
+                guard = getattr(candidate, "budget_guard", None)
+                if isinstance(guard, BudgetPersister):
+                    budget_persister = guard
+                    break
+            if previous is not None and budget_persister is not None:
+                budget_persister.restore_usage(task_id, previous.budget_usage)
             restored_spec = False
             spec: PlanSpec | None = None
             if previous and resume_stage not in {"workspace", "sandbox", "planner"}:
@@ -1460,6 +1478,11 @@ class Orchestrator:
                 network_disabled=self.network_disabled,
                 resume_stage=resume_stage if stage in {"workspace", "sandbox"} else stage,
                 findings=findings,
+                budget_usage=(
+                    budget_persister.get_usage(task_id)
+                    if budget_persister is not None
+                    else (previous.budget_usage if previous is not None else TaskBudgetUsage())
+                ),
             )
 
             async def _persist_report(res: RunResult) -> None:

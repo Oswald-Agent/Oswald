@@ -12,7 +12,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
 from oswald.config import Settings
-from oswald.core.agents.budget import record_budget_usage
+from oswald.core.agents.budget import check_dispatch_budget, record_budget_usage
 from oswald.core.agents.coder import (
     BudgetGuard,
     EventSink,
@@ -288,7 +288,7 @@ class PlannerAgent:
         final_turn = False
 
         for turn in range(1, self.max_turns + 1):
-            self.budget_guard.check(input_data.task_id)
+            check_dispatch_budget(self.budget_guard, input_data.task_id)
             final_turn = turn == self.max_turns
             messages = compact_tool_history(
                 messages,
