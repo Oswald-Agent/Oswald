@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import structlog
 from filelock import FileLock
@@ -120,6 +120,55 @@ class RunResult(BaseArtifact):
     network_disabled: bool = False
     resume_stage: str = ""
     findings: list[Finding] = Field(default_factory=list)
+    stop_kind: Literal["plan_approval", "clarification", "plan_cancelled"] | None = None
+
+
+@dataclass(frozen=True)
+class PendingPlan:
+    ref: ArtifactRef
+    spec: PlanSpec
+
+    @property
+    def approval_token(self) -> str:
+        return f"{self.ref.version}:{self.ref.sha256}"
+
+
+def editable_plan_fields(spec: PlanSpec) -> dict[str, Any]:
+    return spec.model_dump(
+        mode="json",
+        include={"summary", "tasks", "target_files", "dependencies", "acceptance_criteria"},
+    )
+
+
+async def pending_plan(result: RunResult, store: ArtifactStore) -> PendingPlan | None:
+    if result.status != "STOPPED" or result.stage != "planner" or result.cleanup_errors:
+        return None
+    ref = next((ref for ref in reversed(result.artifacts) if ref.name == "spec"), None)
+    if (
+        ref is None
+        or ref.task_id != result.task_id
+        or not re.fullmatch(r"[0-9a-f]{64}", ref.sha256)
+    ):
+        raise CheckpointRecoveryError("Saved Planner specification is missing or invalid.")
+    try:
+        spec = await store.load(ref, PlanSpec)
+    except (OSError, ValueError) as exc:
+        raise CheckpointRecoveryError(
+            "Cannot read the saved Planner specification. Restore its artifact before resuming."
+        ) from exc
+    if spec.task_id != result.task_id:
+        raise CheckpointRecoveryError("Saved Planner specification belongs to another task.")
+    if spec.has_open_questions or spec.open_questions:
+        if (
+            result.stop_kind == "plan_approval"
+            or not spec.open_questions
+            or any(not question.strip() for question in spec.open_questions)
+        ):
+            raise CheckpointRecoveryError("Saved Planner specification has invalid open questions.")
+        return PendingPlan(ref, spec)
+    if result.stop_kind == "clarification":
+        raise CheckpointRecoveryError("Saved Planner specification is missing its open questions.")
+    return PendingPlan(ref, spec) if result.stop_kind == "plan_approval" else None
 
 
 AgentFactory = Callable[[Path, SandboxRuntime, WorkspaceDiff], Agents]
@@ -602,6 +651,148 @@ class Orchestrator:
             raise ValueError("Saved request does not match the run")
         return data
 
+    @staticmethod
+    def saved_report_dir(output_dir: Path, task_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{32}", task_id):
+            raise ValueError("Expected the task ID printed by the orchestrator")
+        report_dir = output_dir / task_id
+        if report_dir.is_symlink() or not (report_dir / "run.json").is_file():
+            raise FileNotFoundError(f"Saved run report missing: {report_dir / 'run.json'}")
+        if any((report_dir / name).is_symlink() for name in ("run.json", "request.json", "spec")):
+            raise CheckpointRecoveryError("Saved run contains linked artifacts.")
+        return report_dir
+
+    @staticmethod
+    async def _read_owned_checkpoint(
+        report_dir: Path, expected_report: RunResult | None
+    ) -> tuple[RunResult, str]:
+        previous, run_raw = await Orchestrator._read_run(report_dir)
+        if expected_report is not None and previous != expected_report:
+            raise SavedRunChangedError("The saved run has changed. Reopen it before continuing.")
+        candidate = await asyncio.to_thread(
+            lambda: next(report_dir.glob("run-candidate-*.json"), None)
+        )
+        external_candidate = report_dir.parent / f"{report_dir.name}.run-candidate.json"
+        if candidate is not None or external_candidate.is_file():
+            raise CheckpointRecoveryError(
+                f"Task {report_dir.name} has an unresolved recovery candidate "
+                f"({candidate or external_candidate}). Resolve it before continuing."
+            )
+        if previous.cleanup_errors:
+            raise CheckpointRecoveryError(
+                "Recover the retained workspace/cleanup errors before continuing"
+            )
+        return previous, run_raw
+
+    @staticmethod
+    async def _archive_report(report_dir: Path, run_raw: str) -> None:
+        await asyncio.to_thread(atomic_write_text, report_dir / f"run-{uuid4().hex}.json", run_raw)
+
+    @staticmethod
+    async def cancel_pending_plan(
+        output_dir: Path,
+        task_id: str,
+        store: ArtifactStore,
+        *,
+        expected_report: RunResult | None = None,
+        approval_token: str | None = None,
+    ) -> RunResult:
+        report_dir = Orchestrator.saved_report_dir(output_dir, task_id)
+        with _own_task(report_dir):
+            previous, run_raw = await Orchestrator._read_owned_checkpoint(
+                report_dir, expected_report
+            )
+            if previous.stop_kind == "plan_cancelled" and previous.status == "CANCELLED":
+                return previous
+            if (
+                previous.stop_kind != "plan_approval"
+                or (plan := await pending_plan(previous, store)) is None
+            ):
+                raise SavedRunChangedError(
+                    "Only a run awaiting plan approval can be cancelled here."
+                )
+            if approval_token is not None and plan.approval_token != approval_token:
+                raise SavedRunChangedError(
+                    "The saved plan has changed. Reopen it before cancelling."
+                )
+            cancelled = previous.model_copy(
+                update={
+                    "status": "CANCELLED",
+                    "stop_kind": "plan_cancelled",
+                    "reason": "Cancelled before running the plan.",
+                }
+            )
+            await Orchestrator._archive_report(report_dir, run_raw)
+            await _finish_cleanup(
+                asyncio.to_thread(
+                    atomic_write_text, report_dir / "run.json", cancelled.model_dump_json(indent=2)
+                )
+            )
+            return cancelled
+
+    @staticmethod
+    async def save_pending_plan(
+        output_dir: Path,
+        task_id: str,
+        store: ArtifactStore,
+        *,
+        approval_token: str,
+        specification: str,
+        fields_json: str,
+    ) -> RunResult:
+        report_dir = Orchestrator.saved_report_dir(output_dir, task_id)
+        with _own_task(report_dir):
+            previous, run_raw = await Orchestrator._read_owned_checkpoint(report_dir, None)
+            plan = await pending_plan(previous, store)
+            if (
+                previous.stop_kind != "plan_approval"
+                or plan is None
+                or plan.approval_token != approval_token
+            ):
+                raise SavedRunChangedError("The saved plan has changed. Reopen it with /resume.")
+
+            if not specification.strip():
+                raise ValueError("The specification cannot be empty.")
+            current = plan.spec.model_dump()
+            try:
+                fields = json.loads(fields_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Plan fields need valid JSON (line {exc.lineno}, column {exc.colno})."
+                ) from exc
+            if (
+                not isinstance(fields, dict)
+                or fields.keys() != editable_plan_fields(plan.spec).keys()
+            ):
+                raise ValueError("Keep all five plan fields and edit their values.")
+            revised = PlanSpec.model_validate(current | fields | {"content": specification})
+            if not revised.summary.strip():
+                raise ValueError("The summary cannot be empty.")
+            if revised == plan.spec:
+                return previous
+
+            async def publish() -> RunResult:
+                ref = await store.save(
+                    task_id,
+                    "spec",
+                    revised,
+                    produced_by=Provenance(agent="user"),
+                    inputs=(plan.ref,),
+                )
+                report = previous.model_copy(
+                    update={
+                        "artifacts": [*previous.artifacts, ref],
+                        "reason": "Edited plan saved. Approval is required before execution.",
+                    }
+                )
+                await Orchestrator._archive_report(report_dir, run_raw)
+                await asyncio.to_thread(
+                    atomic_write_text, report_dir / "run.json", report.model_dump_json(indent=2)
+                )
+                return report
+
+            return await _finish_cleanup(publish())
+
     async def continue_task(
         self,
         task_id: str,
@@ -609,23 +800,27 @@ class Orchestrator:
         image: str | None = None,
         clarification: str | None = None,
         expected_report: RunResult | None = None,
+        require_plan_approval: bool = False,
+        approval_token: str | None = None,
+        auto_approve_plan: bool = False,
+        network_disabled: bool | None = None,
     ) -> RunResult:
-        """Restore a finished invocation and retry its unfinished stage, without replanning."""
-        if UUID(task_id).hex != task_id:
-            raise ValueError("Expected the task ID printed by the orchestrator")
-        report_dir = self.output_dir / task_id
-        if not report_dir.is_dir():
-            raise FileNotFoundError(f"Saved run directory missing: {report_dir}")
-        # A fresh run creates its directory before it acquires ownership. Only a
-        # published checkpoint is eligible for continuation.
-        if not (report_dir / "run.json").is_file():
-            raise FileNotFoundError(f"Saved run report missing: {report_dir / 'run.json'}")
+        """Restore a finished invocation and retry its unfinished stage."""
+        if approval_token is not None and clarification is not None:
+            raise ValueError(
+                "Approve the saved plan or provide clarification in separate invocations."
+            )
+        report_dir = self.saved_report_dir(self.output_dir, task_id)
         with _own_task(report_dir):
             return await self._continue(
                 report_dir,
                 image=image,
                 clarification=clarification,
                 expected_report=expected_report,
+                require_plan_approval=require_plan_approval,
+                approval_token=approval_token,
+                auto_approve_plan=auto_approve_plan,
+                network_disabled=network_disabled,
             )
 
     async def _continue(
@@ -635,33 +830,46 @@ class Orchestrator:
         image: str | None,
         clarification: str | None,
         expected_report: RunResult | None,
+        require_plan_approval: bool,
+        approval_token: str | None,
+        auto_approve_plan: bool,
+        network_disabled: bool | None,
     ) -> RunResult:
         task_id = report_dir.name
-        previous, run_raw = await self._read_run(report_dir)
-        if expected_report is not None and previous != expected_report:
-            raise SavedRunChangedError("The saved run has changed. Reopen it before continuing.")
-        candidate_reports = await asyncio.to_thread(
-            lambda: [
-                *sorted(report_dir.glob("run-candidate-*.json")),
-                *(
-                    [self.output_dir / f"{task_id}.run-candidate.json"]
-                    if (self.output_dir / f"{task_id}.run-candidate.json").is_file()
-                    else []
-                ),
-            ]
+        previous, run_raw = await self._read_owned_checkpoint(report_dir, expected_report)
+        if previous.stop_kind == "plan_cancelled" and previous.status == "CANCELLED":
+            if approval_token is not None or clarification is not None:
+                raise SavedRunChangedError(
+                    "This plan was cancelled. Submit a new task to start again."
+                )
+            return previous
+        awaiting_approval = previous.stop_kind == "plan_approval" and previous.status == "STOPPED"
+        plan = (
+            await pending_plan(previous, self.store)
+            if awaiting_approval or require_plan_approval
+            else None
         )
-        if candidate_reports:
-            raise CheckpointRecoveryError(
-                f"Task {task_id} has unresolved recovery candidate(s) ({candidate_reports[0]}); "
-                "recover or remove them before continuing"
+        if approval_token is not None and (
+            not awaiting_approval or plan is None or plan.approval_token != approval_token
+        ):
+            raise SavedRunChangedError(
+                "The saved plan is no longer awaiting this approval. Reopen the run."
             )
         if previous.status == "SUCCEEDED":
             return previous
-        if previous.cleanup_errors:
-            raise ValueError("Recover the retained workspace/cleanup errors before continuing")
         data = await self.read_request(report_dir, previous)
         if previous.workspace_kind == "folder":
             await verify_folder_baseline(report_dir, data.base_commit)
+        if awaiting_approval:
+            if clarification is not None:
+                raise ValueError("This run is awaiting plan approval.")
+            if approval_token is None:
+                return previous
+        if require_plan_approval and not awaiting_approval:
+            if plan is not None and not clarification:
+                return previous
+            if plan is None and clarification is not None:
+                raise ValueError("This run has no pending planning questions.")
         latest_refs_by_name: dict[str, ArtifactRef] = {}
         for ref in previous.artifacts:
             latest_refs_by_name[ref.name] = ref
@@ -676,11 +884,7 @@ class Orchestrator:
                     f"Cannot recover saved '{name}' checkpoint (v{ref.version}) for task {task_id}: {exc}"
                 ) from exc
         # Keep the preceding outcome reviewable even after run.json is updated.
-        await asyncio.to_thread(
-            atomic_write_text,
-            report_dir / f"run-{uuid4().hex}.json",
-            run_raw,
-        )
+        await self._archive_report(report_dir, run_raw)
         # Explicit CLI or orchestrator image takes absolute precedence; otherwise use continue parameter
         effective_image = self.image if self.image is not None else image
         if effective_image is not None:
@@ -691,17 +895,44 @@ class Orchestrator:
             request = f"{data.request}\n\nClarification: {clarification.strip()}"
             previous = previous.model_copy(update={"resume_stage": "planner"})
 
-        return await self._run(request, report_dir, base_ref=data.base_commit, previous=previous)
+        if awaiting_approval:
+            previous = previous.model_copy(update={"resume_stage": "setup", "patch_path": ""})
+        if network_disabled is None:
+            network_disabled = (
+                previous.network_disabled
+                if require_plan_approval or awaiting_approval
+                else self.network_disabled
+            )
+        return await self._run(
+            request,
+            report_dir,
+            base_ref=data.base_commit,
+            previous=previous,
+            require_plan_approval=require_plan_approval and not auto_approve_plan,
+            approved_spec=plan.spec if awaiting_approval and plan is not None else None,
+            network_disabled=network_disabled,
+        )
 
     async def run(
-        self, request: str, *, base_ref: str | None = None, snapshot: Snapshot | None = None
+        self,
+        request: str,
+        *,
+        base_ref: str | None = None,
+        snapshot: Snapshot | None = None,
+        require_plan_approval: bool = False,
     ) -> RunResult:
         if not request.strip():
             raise ValueError("Task request must not be blank")
         report_dir = self.output_dir / uuid4().hex
         await asyncio.to_thread(report_dir.mkdir, parents=True)
         with _own_task(report_dir):
-            return await self._run(request, report_dir, base_ref=base_ref, snapshot=snapshot)
+            return await self._run(
+                request,
+                report_dir,
+                base_ref=base_ref,
+                snapshot=snapshot,
+                require_plan_approval=require_plan_approval,
+            )
 
     @staticmethod
     def _read_python_manifest_requirements(workspace_root: Path | None) -> list[str]:
@@ -964,10 +1195,15 @@ class Orchestrator:
         base_ref: str | None,
         snapshot: Snapshot | None = None,
         previous: RunResult | None = None,
+        require_plan_approval: bool = False,
+        approved_spec: PlanSpec | None = None,
+        network_disabled: bool | None = None,
     ) -> RunResult:
         if not request.strip():
             raise ValueError("Task request must not be blank")
         task_id = report_dir.name
+        if network_disabled is None:
+            network_disabled = self.network_disabled
         progress = RunProgress(task_id, interval=self.progress_interval)
         logger = structlog.get_logger()
         manager: WorktreeManager | None = None
@@ -991,6 +1227,7 @@ class Orchestrator:
         )
         status: Literal["SUCCEEDED", "STOPPED", "FAILED", "CANCELLED"] = "STOPPED"
         reason = ""
+        stop_kind: Literal["plan_approval", "clarification"] | None = None
         patch_path = previous.patch_path if previous else ""
         cleanup_errors: list[str] = []
         latest_tests: TestResults | None = None
@@ -1137,11 +1374,14 @@ class Orchestrator:
             deferred_runtime = _DeferredSandboxRuntime()
             stage = "planner"
             agents = self.agents(root, deferred_runtime, diff)
-            restored_spec = False
-            spec: PlanSpec | None = None
-            if previous and resume_stage not in {"workspace", "sandbox", "planner"}:
+            spec = approved_spec
+            if (
+                spec is None
+                and previous
+                and resume_stage not in {"workspace", "sandbox", "planner"}
+            ):
                 spec = await saved("spec", PlanSpec)
-                restored_spec = spec is not None
+            restored_spec = spec is not None
             if spec is None:
                 spec = await save(
                     "spec",
@@ -1158,7 +1398,11 @@ class Orchestrator:
                     PlanSpec,
                 )
             if spec.has_open_questions or spec.open_questions:
+                stop_kind = "clarification"
                 reason = "Unresolved planning questions: " + "; ".join(spec.open_questions)
+            elif require_plan_approval and not restored_spec:
+                stop_kind = "plan_approval"
+                reason = "Plan saved. Approval is required before execution."
             else:
                 stage = "sandbox"
                 if not image:
@@ -1181,7 +1425,7 @@ class Orchestrator:
                         task_id=task_id,
                         workspace_path=root,
                         image=image,
-                        network_disabled=self.network_disabled,
+                        network_disabled=network_disabled,
                         host_cache_mounts=host_cache_mounts,
                         report_dir=report_dir,
                     )
@@ -1483,9 +1727,10 @@ class Orchestrator:
                 repo_path=str(repo_path),
                 workspace_kind=workspace_kind,
                 image=image,
-                network_disabled=self.network_disabled,
+                network_disabled=network_disabled,
                 resume_stage=resume_stage if stage in {"workspace", "sandbox"} else stage,
                 findings=findings,
+                stop_kind=stop_kind if status == "STOPPED" else None,
             )
 
             async def _persist_report(res: RunResult) -> None:

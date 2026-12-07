@@ -260,7 +260,8 @@ class FileSystemArtifactStore:
     def _lineage_path(self, task_id: str, name: str) -> Path:
         return self._dir_for(task_id, name) / "_lineage.json"
 
-    def _file_path(self, ref: ArtifactRef) -> Path:
+    def path_for(self, ref: ArtifactRef) -> Path:
+        """Return the versioned file used to store a validated artifact reference."""
         return self._dir_for(ref.task_id, ref.name) / f"v{ref.version}_{ref.sha256[:12]}.json"
 
     def _read_lineage_sync(self, task_id: str, name: str) -> list[dict[str, object]]:
@@ -349,7 +350,7 @@ class FileSystemArtifactStore:
                 else None
             )
 
-            target_file = self._file_path(ref)
+            target_file = self.path_for(ref)
             atomic_write_text(target_file, payload, encoding="utf-8")
 
             entries.append(
@@ -367,7 +368,7 @@ class FileSystemArtifactStore:
 
     async def load[T: BaseModel](self, ref: ArtifactRef, model_cls: type[T]) -> T:
         def _load_sync() -> T:
-            target_file = self._file_path(ref)
+            target_file = self.path_for(ref)
             if not target_file.is_file():
                 raise ArtifactNotFoundError(
                     f"Artifact file not found for version {ref.version} ({ref.sha256[:8]}) at {target_file}"
