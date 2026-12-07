@@ -14,6 +14,11 @@ Screen {
     padding: 0 1;
 }
 
+#log > .execution-log--task {
+    background: $surface-lighten-1;
+    color: $text;
+}
+
 #log, #question-scroll, #task-input, #answer {
     overflow-y: auto;
     scrollbar-gutter: stable;

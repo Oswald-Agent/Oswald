@@ -392,14 +392,24 @@ async def test_transcript_keeps_tasks_and_logs_in_submission_order() -> None:
 
         transcript = _log(app)
         assert fake.requests == [first, "Second task"]
-        assert "You\nFirst task\n  Keep [markup] literal." in transcript
+        first_row = next(
+            i for i, line in enumerate(app.log_view.lines) if "→ First task" in line.text
+        )
+        task_line, continuation = app.log_view.lines[first_row : first_row + 2]
+        assert (
+            continuation.text.index("Keep [markup] literal.")
+            == task_line.text.index("First task") + 2
+        )
+        assert task_line.cell_length == app.log_view.scrollable_content_region.width
+        assert all(segment.style and segment.style.bgcolor for segment in task_line)
+        assert all(segment.style and segment.style.bgcolor for segment in continuation)
         assert long_line not in transcript
         assert long_line in " ".join(transcript.split())
         assert (
             transcript.index("First task")
             < transcript.index("first progress")
             < transcript.index("Succeeded")
-            < transcript.index("You\nSecond task")
+            < transcript.index("→ Second task")
             < transcript.index("second progress")
             < transcript.index("Could not complete the second task.")
         )
@@ -459,7 +469,7 @@ async def test_transcript_follows_only_at_bottom_and_keeps_cancelled_tasks() -> 
         await app.workers.wait_for_complete()
         assert log.scroll_y == before
         assert log.has_focus
-        assert "You\nWatch the live transcript." in _log(app)
+        assert "→ Watch the live transcript." in _log(app)
         assert _log(app).endswith("Cancelled")
 
 

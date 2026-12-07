@@ -1,8 +1,11 @@
 """Plain-text rendering and the session transcript."""
 
 from bisect import bisect_right
-from typing import Self
+from typing import ClassVar, Self
 
+from rich.console import RenderableType
+from rich.padding import Padding
+from rich.table import Column, Table
 from rich.text import Text
 from textual.events import Resize
 from textual.widgets import RichLog
@@ -33,9 +36,11 @@ def plain(value: str, *, multiline: bool = False, tabs: bool = False) -> str:
 
 
 class ExecutionLog(RichLog):
+    COMPONENT_CLASSES: ClassVar[set[str]] = {"execution-log--task"}
+
     def __init__(self) -> None:
         super().__init__(id="log", min_width=1, wrap=True, auto_scroll=False)
-        self._entries: list[Text] = []
+        self._entries: list[RenderableType] = []
         self._entry_rows: list[int] = []
         self._wrap_width = 0
 
@@ -88,11 +93,11 @@ class ExecutionLog(RichLog):
         self._entry_rows.clear()
         return super().clear()
 
-    def _write_entry(self, text: Text) -> None:
+    def _write_entry(self, text: RenderableType) -> None:
         self._entry_rows.append(len(self.lines))
         self.write(text, width=self._wrap_width)
 
-    def _append(self, text: Text) -> None:
+    def _append(self, text: RenderableType) -> None:
         self._entries.append(text)
         if self._wrap_width:
             if self._at_bottom():
@@ -101,10 +106,12 @@ class ExecutionLog(RichLog):
             self._write_entry(text)
 
     def append_task(self, request: str) -> None:
-        task = Text()
-        task.append("You", style="bold bright_cyan")
-        task.append("\n" + plain(request, multiline=True, tabs=True))
-        self._append(task)
+        task = Table.grid(Column(width=1), Column(ratio=1), padding=(0, 1), expand=True)
+        task.add_row(
+            Text("→", style="bold bright_cyan"), Text(plain(request, multiline=True, tabs=True))
+        )
+        style = self.get_component_rich_style("execution-log--task")
+        self._append(Padding(task, (1, 1), style=style))
 
     def append(self, event: LogEvent) -> None:
         line = Text()
