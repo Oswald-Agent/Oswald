@@ -34,6 +34,7 @@ from oswald.core.services.interactive import (
 from oswald.core.services.local import LocalExecution
 from oswald.core.services.progress import publish_progress
 from oswald.core.services.runtime import RuntimeOptions
+from oswald.core.vcs.folder import create_folder_baseline, private_git_env
 from oswald.core.vcs.worktree import WorktreeManager
 
 
@@ -316,18 +317,26 @@ async def _patch_report(
     edit: Callable[[Path], None],
     *,
     current_repo: Path | None = None,
+    folder: bool = False,
 ) -> tuple[LocalExecution, Path, Outcome]:
     run_id = uuid4().hex
-    manager = WorktreeManager(repo, worktree_base_dir=repo.parent / "worktrees")
+    output = repo / ".oswald" / "runs" if folder else repo.parent / "reports"
+    report = output / run_id
+    report.mkdir(parents=True)
+    baseline = repo
+    if folder:
+        baseline, _ = await create_folder_baseline(repo, output, report)
+    manager = WorktreeManager(
+        baseline,
+        worktree_base_dir=report / "workspace",
+        git_env=private_git_env() if folder else None,
+    )
     context = await manager.create_worktree(run_id)
     try:
         edit(context.worktree_path)
         diff = await manager.get_diff(run_id)
     finally:
         await manager.remove_worktree(run_id)
-    output = repo.parent / "reports"
-    report = output / run_id
-    report.mkdir(parents=True)
     artifact = report / "final.patch"
     artifact.write_text(diff.diff, encoding="utf-8")
     result = RunResult(
@@ -338,12 +347,64 @@ async def _patch_report(
         attempts=1,
         base_commit=context.base_ref,
         repo_path=str(repo),
+        workspace_kind="folder" if folder else "git",
         patch_path=str(artifact),
     )
     (report / "run.json").write_text(result.model_dump_json())
     execution = LocalExecution(RuntimeOptions(current_repo or repo, output))
     outcome = await execution.resume(run_id, lambda _: None)
     return execution, artifact, outcome
+
+
+async def test_saved_folder_run_can_review_and_apply_selected_files(tmp_path: Path) -> None:
+    folder = tmp_path / "demo"
+    folder.mkdir()
+    existing = folder / "existing.txt"
+    existing.write_bytes(b"original\r\n")
+
+    def edit(tree: Path) -> None:
+        (tree / "added.txt").write_text("accepted addition\n")
+        (tree / "existing.txt").write_bytes(b"generated\r\n")
+        (tree / "rejected.txt").write_text("rejected addition\n")
+
+    execution, artifact, outcome = await _patch_report(folder, edit, folder=True)
+    assert outcome.review is not None, outcome.review_error
+    baseline_index = artifact.parent / "baseline" / ".git" / "index"
+    index = baseline_index.read_bytes()
+    patch_data = artifact.read_bytes()
+
+    app = OswaldApp(execution)
+    async with app.run_test() as pilot:
+        app.composer.prompt.load_text("/resume")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert isinstance(app.screen, ReviewScreen)
+        screen = app.screen
+        await pilot.press("a", "down", "a", "down", "r")
+        existing.write_bytes(b"user edit\r\n")
+        await pilot.click("#review-apply")
+        await app.workers.wait_for_complete()
+        assert app.screen is screen
+        assert "Git preflight failed" in str(screen.error.content)
+        assert existing.read_bytes() == b"user edit\r\n"
+        assert not (folder / "added.txt").exists()
+        assert not (folder / "rejected.txt").exists()
+
+        existing.write_bytes(b"original\r\n")
+        await pilot.pause(0.25)
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.screen is not screen
+
+    assert existing.read_bytes() == b"generated\r\n"
+    assert (folder / "added.txt").read_text() == "accepted addition\n"
+    assert not (folder / "rejected.txt").exists()
+    assert not (folder / ".git").exists()
+    assert artifact.read_bytes() == patch_data
+    assert baseline_index.read_bytes() == index
 
 
 async def test_review_mixed_application_preserves_index_and_artifacts(checkout: Path) -> None:
@@ -413,7 +474,7 @@ async def test_review_conflict_leaves_every_file_unchanged_and_can_retry(checkou
         async with app.run_test() as pilot:
             app.composer.prompt.load_text("Generate changes")
             await pilot.press("enter")
-            await pilot.click(".patch-action")
+            await app.workers.wait_for_complete()
             assert isinstance(app.screen, ReviewScreen)
             screen = app.screen
             await pilot.press("a", "down", "a")
