@@ -875,10 +875,13 @@ class Orchestrator:
                     )
                 if root is not None and manager is not None and workspace_restored:
                     try:
-                        final_diff = await call(manager.get_diff(task_id))
                         target = report_dir / "final.patch"
-                        await asyncio.to_thread(
-                            target.write_text, final_diff.diff, encoding="utf-8"
+                        await call(
+                            manager.export_patch(
+                                task_id,
+                                target,
+                                base_ref=base_commit or None,
+                            )
                         )
                         patch_path = str(target)
                     except BaseException as exc:

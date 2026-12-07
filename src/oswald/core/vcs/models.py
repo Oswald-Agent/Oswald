@@ -32,6 +32,10 @@ class DiffResult(BaseModel):
 
     task_id: str = Field(description="Task identifier")
     diff: str = Field(description="Standard unified git diff text")
+    patch_bytes: bytes = Field(
+        default=b"",
+        description="Raw binary-safe git patch bytes",
+    )
     files_changed: list[str] = Field(
         default_factory=list,
         description="List of relative file paths modified, added, or deleted",

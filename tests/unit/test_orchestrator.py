@@ -346,14 +346,14 @@ async def test_partial_startup_still_stops(repo: Path, tmp_path: Path) -> None:
 
 async def test_failed_patch_preserves_workspace(repo: Path, tmp_path: Path) -> None:
     h = Harness(repo, tmp_path / "reports")
-    original = Path.write_text
+    original = Path.write_bytes
 
-    def fail_patch(path: Path, *args: Any, **kwargs: Any) -> int:
+    def fail_patch(path: Path, data: Any) -> int:
         if path.name == "final.patch":
             raise OSError("disk full")
-        return original(path, *args, **kwargs)
+        return original(path, data)
 
-    with patch.object(Path, "write_text", fail_patch):
+    with patch.object(Path, "write_bytes", fail_patch):
         result = await h.pipeline.run("Fix")
     assert result.status == "FAILED" and "disk full" in result.reason
     assert Path(result.workspace_root).exists()
@@ -1290,3 +1290,101 @@ async def test_orchestrator_dependency_setup_preserves_version_operators(
     assert "fastapi>=0.109.0" in pip_cmd
     assert "pytest==7.4.0" in pip_cmd
     assert "fastapi==>=0.109.0" not in pip_cmd
+
+
+async def test_orchestrator_binary_patch_roundtrip_on_base(repo: Path, tmp_path: Path) -> None:
+    """Orchestrator exports binary additions and edits that replay byte-for-byte on base."""
+    git = shutil.which("git") or "git"
+    initial_bin = b"\x89PNG\r\n\x1a\n\x00\x01\x02\x03"
+    (repo / "asset.bin").write_bytes(initial_bin)
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "add", "asset.bin"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "commit", "-m", "Add binary asset"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    h = Harness(repo, tmp_path / "reports")
+    updated_bin = b"\x89PNG\r\n\x1a\n" + bytes(reversed(range(64)))
+    added_bin = bytes(range(256)) + b"\x00\xff\xfe"
+
+    original_factory = h.factory
+
+    def binary_factory(root: Path, runtime: SandboxRuntime, diff: WorkspaceDiff) -> Agents:
+        agents = original_factory(root, runtime, diff)
+        orig_coder = agents.coder
+
+        class BinaryCoder:
+            async def run(self, data: CoderInput) -> CodeChanges:
+                res = await orig_coder.run(data)
+                (root / "asset.bin").write_bytes(updated_bin)
+                (root / "new.bin").write_bytes(added_bin)
+                return res.model_copy(
+                    update={
+                        "diff": await diff.diff_since_base(data.task_id),
+                        "files_changed": await diff.changed_files(data.task_id),
+                    }
+                )
+
+        return Agents(agents.planner, BinaryCoder(), agents.tester, agents.reviewer)
+
+    h.pipeline.agents = binary_factory
+    result = await h.pipeline.run("Update binary asset")
+    assert result.status == "SUCCEEDED"
+    assert Path(result.patch_path).exists()
+    assert not Path(result.workspace_root).exists()
+
+    replay_dir = tmp_path / "replay"
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "worktree", "add", "--detach", str(replay_dir), result.base_commit],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "apply", "--whitespace=nowarn", "--", result.patch_path],
+        cwd=replay_dir,
+        check=True,
+        capture_output=True,
+    )
+    assert (replay_dir / "asset.bin").read_bytes() == updated_bin
+    assert (replay_dir / "new.bin").read_bytes() == added_bin
+    await asyncio.to_thread(
+        subprocess.run,
+        [git, "worktree", "remove", "--force", str(replay_dir)],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+async def test_failed_export_or_unsupported_change_retains_worktree(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A failed inventory or unsupported export fails the run and retains the worktree."""
+    from oswald.core.vcs import UnsupportedChangeError, WorktreeManager
+
+    h = Harness(repo, tmp_path / "reports")
+
+    async def fail_export(
+        _self: WorktreeManager, _task_id: str, _output: Path, base_ref: str | None = None
+    ) -> Any:
+        raise UnsupportedChangeError("Unsupported submodule/gitlink change")
+
+    with patch.object(WorktreeManager, "export_patch", fail_export):
+        result = await h.pipeline.run("Fix")
+
+    assert result.status == "FAILED"
+    assert result.cleanup_errors
+    assert "Unsupported submodule/gitlink change" in result.reason
+    assert Path(result.workspace_root).exists()
