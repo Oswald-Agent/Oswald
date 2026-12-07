@@ -130,22 +130,38 @@ class WorktreeManager:
         working_dir: Path,
         wait_timeout: float = 5.0,
     ) -> bool:
-        """Terminate a git subprocess (and its process group on POSIX) and confirm exit."""
-        if proc.returncode is not None:
-            return True
-
+        """Terminate a git subprocess and its process group, confirming all processes exited."""
         if sys.platform != "win32":
             with suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
-        with suppress(ProcessLookupError, OSError):
-            proc.kill()
 
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=wait_timeout)
-            return proc.returncode is not None
-        except (TimeoutError, OSError):
-            self._unconfirmed_paths.add(working_dir)
-            return False
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=wait_timeout)
+            except (TimeoutError, OSError):
+                self._unconfirmed_paths.add(working_dir)
+                return False
+
+        if sys.platform != "win32":
+            deadline = time.monotonic() + wait_timeout
+            while True:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    self._unconfirmed_paths.add(working_dir)
+                    return False
+                if time.monotonic() >= deadline:
+                    self._unconfirmed_paths.add(working_dir)
+                    return False
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await asyncio.sleep(0.02)
+
+        return proc.returncode is not None
 
     def _validate_task_id(self, task_id: str) -> None:
         """Enforce strict safe naming for task IDs to prevent path traversal."""

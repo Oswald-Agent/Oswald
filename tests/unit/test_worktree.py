@@ -464,3 +464,34 @@ async def test_remove_worktree_blocked_when_termination_unconfirmed(
     manager._terminate_git_process = original_terminate  # type: ignore[method-assign]
     manager._timeout = 30.0
     await manager.remove_worktree(task_id)
+
+
+async def test_terminate_git_process_signals_group_even_when_parent_exited(
+    manager: WorktreeManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_terminate_git_process still signals the POSIX process group if proc.returncode is already set."""
+    import os
+    import signal
+    import sys
+    from unittest.mock import MagicMock
+
+    fake_proc = MagicMock(spec=asyncio.subprocess.Process)
+    fake_proc.pid = 424242
+    fake_proc.returncode = 0
+
+    killpg_calls: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append((pgid, sig))
+        if sig == 0:
+            raise ProcessLookupError()
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
+
+    confirmed = await manager._terminate_git_process(fake_proc, manager.repo_path)
+    assert confirmed is True
+    assert any(pgid == 424242 and sig != 0 for pgid, sig in killpg_calls)
+    assert (424242, 0) in killpg_calls
