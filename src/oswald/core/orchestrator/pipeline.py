@@ -1112,6 +1112,16 @@ class Orchestrator:
                     if changes.status == "ESCALATED":
                         reason = changes.escalation or changes.summary
                         break
+                    if runtime.status != SandboxStatus.RUNNING or not await call(
+                        runtime.is_running()
+                    ):
+                        resource = getattr(runtime, "container_name", task_id)
+                        status, reason = (
+                            "FAILED",
+                            f"Sandbox '{resource}' is not running (status={runtime.status.value}); "
+                            f"cannot resume verification on workspace '{root}'",
+                        )
+                        break
                     stage = "tester"
                     tests: TestResults | None = None
                     if (

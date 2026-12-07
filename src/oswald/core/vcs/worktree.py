@@ -9,13 +9,16 @@ import asyncio
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 import structlog
 
@@ -91,6 +94,74 @@ class WorktreeManager:
         self._timeout = command_timeout_seconds
         self._log = structlog.get_logger(component="vcs.worktree")
         self._active_contexts: dict[str, WorktreeContext] = {}
+        self._active_procs: dict[Path, set[asyncio.subprocess.Process]] = {}
+        self._unconfirmed_paths: set[Path] = set()
+
+    def _track_proc(self, working_dir: Path, proc: asyncio.subprocess.Process) -> None:
+        key = working_dir.resolve()
+        self._active_procs.setdefault(key, set()).add(proc)
+
+    def _untrack_proc(self, working_dir: Path, proc: asyncio.subprocess.Process) -> None:
+        key = working_dir.resolve()
+        procs = self._active_procs.get(key)
+        if procs is not None:
+            procs.discard(proc)
+            if not procs:
+                self._active_procs.pop(key, None)
+
+    def _assert_path_clean(self, path: Path, task_id: str = "") -> None:
+        resolved = path.resolve()
+        for candidate in (resolved, self.repo_path):
+            if candidate in self._unconfirmed_paths:
+                raise WorktreeError(
+                    f"Previous git operation did not confirm termination on '{candidate}'",
+                    task_id=task_id,
+                )
+        active = self._active_procs.get(resolved)
+        if active and any(p.returncode is None for p in active):
+            raise WorktreeError(
+                f"Git operation is still active on '{resolved}'",
+                task_id=task_id,
+            )
+
+    async def _terminate_git_process(
+        self,
+        proc: asyncio.subprocess.Process,
+        working_dir: Path,
+        wait_timeout: float = 5.0,
+    ) -> bool:
+        """Terminate a git subprocess and its process group, confirming all processes exited."""
+        if sys.platform != "win32":
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=wait_timeout)
+            except (TimeoutError, OSError):
+                self._unconfirmed_paths.add(working_dir)
+                return False
+
+        if sys.platform != "win32":
+            deadline = time.monotonic() + wait_timeout
+            while True:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    self._unconfirmed_paths.add(working_dir)
+                    return False
+                if time.monotonic() >= deadline:
+                    self._unconfirmed_paths.add(working_dir)
+                    return False
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await asyncio.sleep(0.02)
+
+        return proc.returncode is not None
 
     def _validate_task_id(self, task_id: str) -> None:
         """Enforce strict safe naming for task IDs to prevent path traversal."""
@@ -117,11 +188,16 @@ class WorktreeManager:
         env: dict[str, str] | None = None,
         input_bytes: bytes | None = None,
     ) -> tuple[int, bytes, str]:
-        """Execute a git command asynchronously and return raw stdout bytes."""
-        working_dir = cwd or self.repo_path
+        """Execute Git asynchronously, returning raw stdout and capturing errors."""
+        working_dir = (cwd or self.repo_path).resolve()
+        self._assert_path_clean(working_dir)
         cmd = ["git", *args]
+        proc: asyncio.subprocess.Process | None = None
 
         try:
+            spawn_kwargs: dict[str, Any] = {}
+            if os.name != "nt":
+                spawn_kwargs["start_new_session"] = True
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(working_dir),
@@ -129,20 +205,34 @@ class WorktreeManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                **spawn_kwargs,
             )
+            self._track_proc(working_dir, proc)
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(input=input_bytes),
                 timeout=self._timeout,
             )
         except TimeoutError as exc:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
+            confirmed = True
+            if proc is not None:
+                confirmed = await self._terminate_git_process(proc, working_dir)
+            if not confirmed:
+                raise WorktreeError(
+                    f"Git command timed out after {self._timeout}s and process termination "
+                    f"could not be confirmed for '{working_dir}': {' '.join(cmd)}"
+                ) from exc
             raise WorktreeError(
                 f"Git command timed out after {self._timeout}s: {' '.join(cmd)}"
             ) from exc
+        except asyncio.CancelledError:
+            if proc is not None:
+                await self._terminate_git_process(proc, working_dir)
+            raise
         except OSError as exc:
             raise WorktreeError(f"Failed to execute git process: {exc}") from exc
+        finally:
+            if proc is not None:
+                self._untrack_proc(working_dir, proc)
 
         stderr = stderr_bytes.decode("utf-8", errors="replace")
         exit_code = proc.returncode if proc.returncode is not None else 1
@@ -188,6 +278,7 @@ class WorktreeManager:
         """
         self._validate_task_id(task_id)
         worktree_path = self.get_worktree_path(task_id)
+        self._assert_path_clean(worktree_path, task_id=task_id)
         branch_name = self.get_branch_name(task_id)
 
         # Clean up any leftover previous run with the same task_id
@@ -489,6 +580,7 @@ class WorktreeManager:
         """
         self._validate_task_id(task_id)
         worktree_path = self.get_worktree_path(task_id)
+        self._assert_path_clean(worktree_path, task_id=task_id)
         branch_name = self.get_branch_name(task_id)
 
         self._active_contexts.pop(task_id, None)

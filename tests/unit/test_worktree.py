@@ -378,6 +378,126 @@ async def test_remove_worktree_fallback_handles_readonly_and_prunes(
     assert any(cmd[:2] == ["worktree", "prune"] for cmd in executed_git_commands)
 
 
+async def test_cancelled_git_operation_exits_before_teardown(
+    manager: WorktreeManager,
+) -> None:
+    """Cancelling an in-flight git operation kills and reaps the child before teardown runs."""
+    import sys
+    from typing import Any
+
+    task_id = "task-cancel-git"
+    ctx = await manager.create_worktree(task_id)
+
+    started = asyncio.Event()
+    captured_procs: list[asyncio.subprocess.Process] = []
+    original_create = asyncio.create_subprocess_exec
+
+    async def tracking_create_subprocess_exec(
+        *args: Any, **kwargs: Any
+    ) -> asyncio.subprocess.Process:
+        proc = await original_create(*args, **kwargs)
+        captured_procs.append(proc)
+        started.set()
+        return proc
+
+    delayed_file = ctx.worktree_path / "delayed_git.txt"
+    slow_cmd = (
+        f'! "{sys.executable}" -c "import pathlib, time; time.sleep(1.0); '
+        f"pathlib.Path(r'{delayed_file}').write_text('late')\""
+    )
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(asyncio, "create_subprocess_exec", tracking_create_subprocess_exec)
+        git_task = asyncio.create_task(
+            manager._run_git(["-c", f"alias.slow={slow_cmd}", "slow"], cwd=ctx.worktree_path)
+        )
+        await started.wait()
+        await asyncio.sleep(0.05)
+        git_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await git_task
+
+    assert captured_procs
+    assert all(p.returncode is not None for p in captured_procs)
+    assert not any(manager._active_procs.values())
+
+    await manager.remove_worktree(task_id)
+    assert not ctx.worktree_path.exists()
+    await asyncio.sleep(0.1)
+    assert not delayed_file.exists()
+
+
+async def test_remove_worktree_blocked_when_termination_unconfirmed(
+    manager: WorktreeManager,
+) -> None:
+    """Worktree teardown refuses to proceed if a prior git process could not be confirmed stopped."""
+    import sys
+
+    task_id = "task-unconfirmed-git"
+    ctx = await manager.create_worktree(task_id)
+
+    async def fake_terminate(
+        proc: asyncio.subprocess.Process,
+        working_dir: Path,
+        wait_timeout: float = 5.0,
+    ) -> bool:
+        proc.kill()
+        await proc.wait()
+        manager._unconfirmed_paths.add(ctx.worktree_path.resolve())
+        return False
+
+    original_terminate = manager._terminate_git_process
+    manager._terminate_git_process = fake_terminate  # type: ignore[method-assign]
+    manager._timeout = 0.05
+
+    hang_cmd = f'! "{sys.executable}" -c "import time; time.sleep(1)"'
+    with pytest.raises(WorktreeError, match="could not be confirmed"):
+        await manager._run_git(
+            ["-c", f"alias.hang={hang_cmd}", "hang"],
+            cwd=ctx.worktree_path,
+        )
+
+    with pytest.raises(WorktreeError, match="did not confirm termination"):
+        await manager.remove_worktree(task_id)
+
+    assert ctx.worktree_path.exists()
+    manager._unconfirmed_paths.clear()
+    manager._terminate_git_process = original_terminate  # type: ignore[method-assign]
+    manager._timeout = 30.0
+    await manager.remove_worktree(task_id)
+
+
+async def test_terminate_git_process_signals_group_even_when_parent_exited(
+    manager: WorktreeManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_terminate_git_process still signals the POSIX process group if proc.returncode is already set."""
+    import os
+    import signal
+    import sys
+    from unittest.mock import MagicMock
+
+    fake_proc = MagicMock(spec=asyncio.subprocess.Process)
+    fake_proc.pid = 424242
+    fake_proc.returncode = 0
+
+    killpg_calls: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append((pgid, sig))
+        if sig == 0:
+            raise ProcessLookupError()
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
+
+    confirmed = await manager._terminate_git_process(fake_proc, manager.repo_path)
+    assert confirmed is True
+    assert any(pgid == 424242 and sig != 0 for pgid, sig in killpg_calls)
+    assert (424242, 0) in killpg_calls
+
+
 async def test_export_patch_binary_and_text_roundtrip(
     manager: WorktreeManager, git_repo: Path, tmp_path: Path
 ) -> None:
