@@ -1313,12 +1313,13 @@ class Orchestrator:
                                 "reviewed candidate."
                             )
                         target = report_dir / "final.patch"
-                        patch_text = (
-                            approved_diff
-                            if status == "SUCCEEDED" and approved_diff is not None
-                            else final_diff.diff
+                        await call(
+                            manager.export_patch(
+                                task_id,
+                                target,
+                                base_ref=base_commit or None,
+                            )
                         )
-                        await asyncio.to_thread(atomic_write_text, target, patch_text)
                         patch_path = str(target)
                     except BaseException as exc:
                         cleanup_errors.append(f"patch: {exc}; worktree retained at {root}")
