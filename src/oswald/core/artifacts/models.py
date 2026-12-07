@@ -307,6 +307,79 @@ class ReviewProvenance(BaseModel):
     )
 
 
+CriterionOutcomeStatus = Literal["VERIFIED", "FAILED", "UNVERIFIED"]
+
+
+class CriterionCheckEvidence(BaseModel):
+    """Verification outcome and test evidence for a single acceptance criterion."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    criterion: str = Field(min_length=1, description="Acceptance criterion text")
+    outcome: CriterionOutcomeStatus = Field(
+        description="Verification outcome for this criterion",
+    )
+    checks: list[str] = Field(
+        default_factory=list,
+        description="Test checks (names, files, or commands) that exercised this criterion",
+    )
+    baseline_checks: list[str] = Field(
+        default_factory=list,
+        description="Existing baseline tests that exercised this criterion",
+    )
+    generated_checks: list[str] = Field(
+        default_factory=list,
+        description="Tester-generated tests that exercised this criterion",
+    )
+    evidence: str = Field(
+        default="",
+        description="Observed evidence and outcome summary for this criterion",
+    )
+    unverified_reason: str = Field(
+        default="",
+        description="Why the criterion remains unverified, if outcome is UNVERIFIED",
+    )
+    failure_cases: list[str] = Field(
+        default_factory=list,
+        description="Evidence for negative/failure cases exercised for this criterion",
+    )
+    boundary_cases: list[str] = Field(
+        default_factory=list,
+        description="Evidence for boundary/edge cases exercised for this criterion",
+    )
+    regression_cases: list[str] = Field(
+        default_factory=list,
+        description="Evidence for regression cases exercised for this criterion",
+    )
+    missing_case_gaps: list[str] = Field(
+        default_factory=list,
+        description="Explicit gaps for missing failure, boundary, or regression cases",
+    )
+
+
+class CriterionReviewFinding(BaseModel):
+    """Reviewer findings and associated checks for a single acceptance criterion."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    criterion: str = Field(min_length=1, description="Acceptance criterion text")
+    outcome: CriterionOutcomeStatus = Field(
+        description="Verification outcome for this criterion",
+    )
+    checks: list[str] = Field(
+        default_factory=list,
+        description="Test checks associated with this criterion",
+    )
+    findings: list[str] = Field(
+        default_factory=list,
+        description="Review findings associated with this criterion",
+    )
+    gaps: list[str] = Field(
+        default_factory=list,
+        description="Unverified reasons or missing case gaps for this criterion",
+    )
+
+
 class TestResults(BaseArtifact):
     """Tester Agent output artifact (test-results.md contract).
 
@@ -362,6 +435,10 @@ class TestResults(BaseArtifact):
         default=None,
         description="Candidate and environment provenance for test evidence",
     )
+    criterion_outcomes: list[CriterionCheckEvidence] = Field(
+        default_factory=list,
+        description="Per-criterion verification outcomes and test evidence",
+    )
 
 
 ReviewVerdictStatus = Literal["APPROVED", "CHANGES_REQUESTED", "REJECTED"]
@@ -395,4 +472,8 @@ class ReviewVerdict(BaseArtifact):
     provenance: ReviewProvenance | None = Field(
         default=None,
         description="Candidate and evidence provenance evaluated by Reviewer",
+    )
+    criterion_findings: list[CriterionReviewFinding] = Field(
+        default_factory=list,
+        description="Per-criterion review findings and associated checks",
     )

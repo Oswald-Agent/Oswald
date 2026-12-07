@@ -26,6 +26,7 @@ from oswald.core.agents.tool_runner import (
 )
 from oswald.core.artifacts.models import (
     CodeChanges,
+    CriterionReviewFinding,
     PlanSpec,
     ReviewVerdict,
     ReviewVerdictStatus,
@@ -65,6 +66,7 @@ class _ReviewResponse(BaseModel):
     summary: str = Field(min_length=1)
     blocking_issues: list[str]
     content: str = Field(min_length=1)
+    criterion_findings: list[CriterionReviewFinding] = Field(default_factory=list)
 
 
 class ReviewerAgent:
@@ -389,7 +391,23 @@ class ReviewerAgent:
         elif not review.blocking_issues:
             raise ValueError("Reviewer must explain blocking issues when changes are not approved")
 
-        verdict = ReviewVerdict(task_id=data.task_id, **review.model_dump())
+        criterion_findings = _resolve_criterion_findings(
+            spec.acceptance_criteria,
+            test_results,
+            review.criterion_findings,
+        )
+        content = review.content
+        if (review.criterion_findings or test_results.criterion_outcomes) and (
+            "## Acceptance Criteria" not in content
+        ):
+            content = (
+                content.rstrip() + "\n\n" + _render_criterion_findings_markdown(criterion_findings)
+            )
+
+        verdict_data = review.model_dump()
+        verdict_data["content"] = content
+        verdict_data["criterion_findings"] = criterion_findings
+        verdict = ReviewVerdict(task_id=data.task_id, **verdict_data)
         await self.event_sink.emit(
             RunEvent(
                 task_id=data.task_id,
@@ -400,3 +418,91 @@ class ReviewerAgent:
             )
         )
         return verdict
+
+
+def _resolve_criterion_findings(
+    acceptance_criteria: list[str],
+    test_results: TestResults,
+    reported: list[CriterionReviewFinding],
+) -> list[CriterionReviewFinding]:
+    """Ensure every acceptance criterion has review findings and associated checks."""
+    by_criterion: dict[str, CriterionReviewFinding] = {
+        item.criterion: item for item in reported if item.criterion
+    }
+    test_by_criterion = {
+        item.criterion: item for item in test_results.criterion_outcomes if item.criterion
+    }
+
+    ordered_criteria = list(acceptance_criteria)
+    for key in by_criterion:
+        if key not in ordered_criteria:
+            ordered_criteria.append(key)
+    for key in test_by_criterion:
+        if key not in ordered_criteria:
+            ordered_criteria.append(key)
+
+    resolved: list[CriterionReviewFinding] = []
+    seen: set[str] = set()
+    for criterion in ordered_criteria:
+        if not criterion or criterion in seen:
+            continue
+        seen.add(criterion)
+        existing = by_criterion.get(criterion)
+        test_evidence = test_by_criterion.get(criterion)
+        if existing is not None:
+            checks = list(existing.checks)
+            if not checks and test_evidence is not None:
+                checks = list(test_evidence.checks)
+            gaps = list(existing.gaps)
+            if not gaps and test_evidence is not None:
+                if test_evidence.unverified_reason:
+                    gaps.append(test_evidence.unverified_reason)
+                gaps.extend(test_evidence.missing_case_gaps)
+            resolved.append(
+                CriterionReviewFinding(
+                    criterion=criterion,
+                    outcome=existing.outcome,
+                    checks=checks,
+                    findings=list(existing.findings),
+                    gaps=gaps,
+                )
+            )
+        elif test_evidence is not None:
+            gaps = []
+            if test_evidence.unverified_reason:
+                gaps.append(test_evidence.unverified_reason)
+            gaps.extend(test_evidence.missing_case_gaps)
+            resolved.append(
+                CriterionReviewFinding(
+                    criterion=criterion,
+                    outcome=test_evidence.outcome,
+                    checks=list(test_evidence.checks),
+                    findings=[],
+                    gaps=gaps,
+                )
+            )
+        else:
+            resolved.append(
+                CriterionReviewFinding(
+                    criterion=criterion,
+                    outcome="UNVERIFIED",
+                    checks=[],
+                    findings=[],
+                    gaps=["Not exercised by any reported test check."],
+                )
+            )
+    return resolved
+
+
+def _render_criterion_findings_markdown(findings: list[CriterionReviewFinding]) -> str:
+    """Render per-criterion review findings and checks as a markdown section."""
+    lines = ["## Acceptance Criteria"]
+    for item in findings:
+        lines.append(f"- **{item.criterion}** — `{item.outcome}`")
+        if item.checks:
+            lines.append(f"  - Checks: {', '.join(item.checks)}")
+        if item.findings:
+            lines.append(f"  - Findings: {'; '.join(item.findings)}")
+        if item.gaps:
+            lines.append(f"  - Gaps: {'; '.join(item.gaps)}")
+    return "\n".join(lines)
