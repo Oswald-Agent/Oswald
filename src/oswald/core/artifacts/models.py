@@ -230,6 +230,83 @@ class Provenance(BaseModel):
     sandbox_image_digest: str = Field(default="", description="Digest of sandbox container image")
 
 
+class ResolvedEnvironment(BaseModel):
+    """Resolved sandbox execution environment metadata."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    image: str = Field(default="", description="Resolved container image name or tag")
+    image_digest: str = Field(default="", description="Resolved container image digest or ID")
+    network_disabled: bool = Field(
+        default=True,
+        description="Whether network access was disabled during execution",
+    )
+    setup_hash: str = Field(
+        default="",
+        description="Deterministic digest of dependency and environment setup inputs",
+    )
+
+
+class CommandEvidence(BaseModel):
+    """Immutable record of an authorized test command execution bound to a candidate."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    base_commit: str = Field(default="", description="Base commit SHA for the candidate")
+    candidate_hash: str = Field(description="Workspace state digest when command completed")
+    command: list[str] = Field(description="Authorized command argument list executed")
+    environment: ResolvedEnvironment = Field(
+        description="Resolved execution environment in which the command ran"
+    )
+    exit_code: int = Field(description="Process exit code")
+    duration_seconds: float = Field(
+        ge=0.0, default=0.0, description="Execution duration in seconds"
+    )
+    tests_run: int = Field(ge=0, default=0, description="Tests executed by this command")
+    tests_failed: int = Field(ge=0, default=0, description="Tests failed in this command")
+    execution_error: str | None = Field(
+        default=None,
+        description="Runtime or sandbox error if execution failed abnormally",
+    )
+    stale: bool = Field(
+        default=False,
+        description="True if workspace changed after this command ran",
+    )
+
+
+class TestProvenance(BaseModel):
+    """Candidate and environment provenance binding for TestResults."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    base_commit: str = Field(default="", description="Base commit SHA for the candidate")
+    candidate_hash: str = Field(description="Final workspace state digest after test execution")
+    environment: ResolvedEnvironment = Field(
+        description="Resolved execution environment used for testing"
+    )
+    evidence: list[CommandEvidence] = Field(
+        default_factory=list,
+        description="Recorded test command executions with per-run provenance",
+    )
+
+
+class ReviewProvenance(BaseModel):
+    """Candidate and evidence provenance binding for ReviewVerdict."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    base_commit: str = Field(default="", description="Base commit SHA for the reviewed candidate")
+    candidate_hash: str = Field(
+        default="",
+        description="Workspace state digest of the reviewed candidate",
+    )
+    diff_sha256: str = Field(description="SHA-256 digest of the reviewed unified diff")
+    test_results_sha256: str = Field(
+        default="",
+        description="SHA-256 digest of the TestResults artifact evaluated by Reviewer",
+    )
+
+
 class TestResults(BaseArtifact):
     """Tester Agent output artifact (test-results.md contract).
 
@@ -281,6 +358,10 @@ class TestResults(BaseArtifact):
         min_length=1,
         description="Full markdown report (test-results.md) for Reviewer",
     )
+    provenance: TestProvenance | None = Field(
+        default=None,
+        description="Candidate and environment provenance for test evidence",
+    )
 
 
 ReviewVerdictStatus = Literal["APPROVED", "CHANGES_REQUESTED", "REJECTED"]
@@ -310,4 +391,8 @@ class ReviewVerdict(BaseArtifact):
     content: str = Field(
         min_length=1,
         description="Full markdown evaluation report (review.md) for human technical sign-off",
+    )
+    provenance: ReviewProvenance | None = Field(
+        default=None,
+        description="Candidate and evidence provenance evaluated by Reviewer",
     )

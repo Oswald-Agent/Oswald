@@ -998,3 +998,39 @@ TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
         },
     ),
 ]
+
+
+def hash_workspace_state(
+    workspace_root: Path,
+    snapshot: WorkspaceSnapshot | None = None,
+) -> str:
+    """Return a deterministic SHA-256 digest of workspace files, modes, and symlinks."""
+    root = workspace_root.resolve()
+    snap = snapshot if snapshot is not None else WorkspaceSnapshot.capture(root)
+    entries: list[tuple[str, ...]] = [
+        ("file", rel_path, info.sha256, f"{info.mode:o}") for rel_path, info in snap.files.items()
+    ]
+    for current, dirs, names in os.walk(root):
+        kept_dirs: list[str] = []
+        for d in dirs:
+            if d in _EXCLUDED_DIRS:
+                continue
+            d_path = Path(current) / d
+            if d_path.is_symlink():
+                with contextlib.suppress(OSError):
+                    rel_posix = d_path.relative_to(root).as_posix()
+                    entries.append(("symlink", rel_posix, os.readlink(d_path)))
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for name in names:
+            if is_excluded_test_artifact(name):
+                continue
+            path = Path(current) / name
+            if path.is_symlink():
+                with contextlib.suppress(OSError):
+                    rel_posix = path.relative_to(root).as_posix()
+                    entries.append(("symlink", rel_posix, os.readlink(path)))
+
+    entries.sort()
+    return hashlib.sha256(json.dumps(entries).encode("utf-8")).hexdigest()
