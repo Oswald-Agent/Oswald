@@ -507,6 +507,7 @@ class TestResults(BaseArtifact):
         description="Infrastructure or agent failure; not a correctable test failure",
     )
     test_amendments: list[TestAmendmentEvidence] = Field(default_factory=list)
+    test_support_files: list[str] = Field(default_factory=list)
     test_files: list[str] = Field(
         default_factory=list,
         description="Test files created, updated, or executed",

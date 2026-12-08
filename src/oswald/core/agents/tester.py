@@ -1194,7 +1194,17 @@ class TesterAgent:
         all_workspace_tests = {
             path for path in current if classify_test_path(path, test_roots) == TestPath.CASE
         }
-        test_files = sorted(changed_test_files | executed_test_files)
+        task_test_files = changed_test_files | {
+            path
+            for path in current
+            if path not in baseline_paths and is_test_related_path(path, test_roots)
+        }
+        test_support_files = sorted(
+            path
+            for path in task_test_files
+            if classify_test_path(path, test_roots) != TestPath.CASE
+        )
+        test_files = sorted((task_test_files - set(test_support_files)) | executed_test_files)
         if not test_files and commands and all_workspace_tests:
             test_files = sorted(all_workspace_tests)
 
@@ -1424,6 +1434,7 @@ class TesterAgent:
             tests_run=tests_run,
             tests_failed=tests_failed,
             test_files=test_files,
+            test_support_files=test_support_files,
             test_amendments=amendment_evidence,
             test_roots=sorted(test_roots),
             output=output_text,
