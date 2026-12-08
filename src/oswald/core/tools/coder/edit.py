@@ -139,7 +139,9 @@ def edit_file(
         )
 
     # Guard 5: Reject any .git metadata path even if whitelisted
-    if any(part.casefold() == ".git" for part in PurePosixPath(clean_path.replace("\\", "/")).parts):
+    if any(
+        part.casefold() == ".git" for part in PurePosixPath(clean_path.replace("\\", "/")).parts
+    ):
         return EditResult(
             success=False,
             file_path=clean_path,
