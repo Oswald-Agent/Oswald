@@ -623,17 +623,23 @@ async def test_docker_stop_is_idempotent_when_container_absent(
 async def test_docker_sandbox_isolate_network_disconnects_all_networks(
     sample_config: SandboxConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """isolate_network disconnects active container networks to enforce air-gapped execution."""
+    """isolate_network disconnects active container networks and verifies none remain."""
     runtime = DockerSandboxRuntime(sample_config)
     runtime._status = SandboxStatus.RUNNING
 
     calls: list[list[str]] = []
+    attached = ["bridge", "custom_net"]
 
     async def mock_run_docker(args: object, **kwargs: object) -> tuple[int, str, str]:
         if isinstance(args, (list, tuple)):
-            calls.append(list(args))
-            if "inspect" in args:
-                return 0, "bridge custom_net \n", ""
+            arg_list = list(args)
+            calls.append(arg_list)
+            if "inspect" in arg_list:
+                return 0, " ".join(attached) + " \n", ""
+            if arg_list[:2] == ["network", "disconnect"]:
+                net = arg_list[2]
+                if net in attached:
+                    attached.remove(net)
         return 0, "", ""
 
     monkeypatch.setattr(runtime, "_run_docker", mock_run_docker)
@@ -644,6 +650,43 @@ async def test_docker_sandbox_isolate_network_disconnects_all_networks(
     assert len(disconnect_calls) == 2
     assert ["network", "disconnect", "bridge", runtime.container_name] in disconnect_calls
     assert ["network", "disconnect", "custom_net", runtime.container_name] in disconnect_calls
+
+
+async def test_docker_sandbox_isolate_network_raises_when_network_remains(
+    sample_config: SandboxConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """isolate_network must fail closed with SandboxError if a network remains after disconnect."""
+    runtime = DockerSandboxRuntime(sample_config)
+    runtime._status = SandboxStatus.RUNNING
+
+    async def mock_run_docker(args: object, **kwargs: object) -> tuple[int, str, str]:
+        if isinstance(args, (list, tuple)) and "inspect" in args:
+            return 0, "bridge \n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(runtime, "_run_docker", mock_run_docker)
+    with pytest.raises(SandboxError, match="retained active network"):
+        await runtime.isolate_network()
+
+
+async def test_docker_sandbox_isolate_network_raises_on_disconnect_failure(
+    sample_config: SandboxConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """isolate_network must raise SandboxError when docker network disconnect fails."""
+    runtime = DockerSandboxRuntime(sample_config)
+    runtime._status = SandboxStatus.RUNNING
+
+    async def mock_run_docker(args: object, **kwargs: object) -> tuple[int, str, str]:
+        if isinstance(args, (list, tuple)):
+            if "inspect" in args:
+                return 0, "bridge \n", ""
+            if list(args)[:2] == ["network", "disconnect"]:
+                return 1, "", "permission denied"
+        return 0, "", ""
+
+    monkeypatch.setattr(runtime, "_run_docker", mock_run_docker)
+    with pytest.raises(SandboxError, match="Failed to disconnect network"):
+        await runtime.isolate_network()
 
 
 async def test_fake_sandbox_isolate_network(sample_config: SandboxConfig) -> None:
