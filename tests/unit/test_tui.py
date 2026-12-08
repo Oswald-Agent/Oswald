@@ -1194,21 +1194,13 @@ async def test_model_panel_bottom_popup_multiple_keys_urls_and_per_agent_routing
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert fake.agent_assignments["planner"] == ("entry-2", "ollama/qwen3.5:9b")
-
-        # Save to disk via keyboard 's' then 'y' confirmation
-        await pilot.press("s")
-        await pilot.pause()
-        assert panel.persist_bar.display
         assert fake.persisted_count == 0
-        await pilot.press("y")
+
+        # Exiting /model automatically persists unsaved changes and preserves draft
+        await pilot.press("escape")
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert fake.persisted_count == 1
-        assert not panel.persist_bar.display
-
-        # Close panel preserves draft and updates status bar without leaking secrets
-        await pilot.press("escape")
-        await pilot.pause()
         assert not app.query(ModelPanel)
         assert app.composer.display
         assert app.composer.prompt.text == "Draft task in progress"
@@ -1228,6 +1220,7 @@ async def test_slash_model_and_api_commands_and_narrow_layout() -> None:
         await pilot.pause()
         assert panel.browse_box.display
         await pilot.press("escape")
+        await app.workers.wait_for_complete()
         await pilot.pause()
         assert not app.query(ModelPanel)
 
@@ -1253,5 +1246,6 @@ async def test_slash_model_and_api_commands_and_narrow_layout() -> None:
         await pilot.pause()
         assert panel.empty_label.display
         await pilot.click("#model-done")
+        await app.workers.wait_for_complete()
         await pilot.pause()
         assert not app.query(ModelPanel)
