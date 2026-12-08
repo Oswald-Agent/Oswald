@@ -17,10 +17,7 @@ from typing import Any
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
-import litellm
 import structlog
-from litellm.exceptions import APIError, RateLimitError, ServiceUnavailableError
-from litellm.exceptions import Timeout as LiteLLMTimeout
 
 from oswald.core.llm.adapters.providers import resolve_provider_profile
 from oswald.core.llm.exceptions import (
@@ -170,6 +167,8 @@ class LiteLLMAdapter:
         self._fixed_temp_models: dict[str, float] = {}
 
         # Suppress LiteLLM's verbose stdout logging in favor of structlog
+        import litellm
+
         litellm.suppress_debug_info = True
 
     async def _wait_for_request_slot(
@@ -219,6 +218,10 @@ class LiteLLMAdapter:
                 profile_name=profile.name,
                 min_interval_seconds=effective_interval,
             )
+            import litellm
+            from litellm.exceptions import APIError, RateLimitError, ServiceUnavailableError
+            from litellm.exceptions import Timeout as LiteLLMTimeout
+
             start = time.monotonic()
             try:
                 logger.debug(
