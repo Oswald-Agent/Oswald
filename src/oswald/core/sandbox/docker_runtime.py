@@ -436,7 +436,11 @@ class DockerSandboxRuntime:
             "--memory",
             self._config.memory_limit,
             "--cpus",
-            str(self._config.cpus),
+            str(
+                min(self._config.cpus, float(host_cpus))
+                if (host_cpus := os.cpu_count()) and host_cpus > 0
+                else self._config.cpus
+            ),
             "--pids-limit",
             str(self._config.pids_limit),
             "--cap-drop",
