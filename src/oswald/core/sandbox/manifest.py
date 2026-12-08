@@ -46,7 +46,17 @@ DEFAULT_ECOSYSTEMS: tuple[EcosystemConfig, ...] = (
     ),
     EcosystemConfig(
         name="python",
-        manifest_files=("pyproject.toml", "requirements.txt"),
+        manifest_files=(
+            "pyproject.toml",
+            "requirements.txt",
+            "requirements.lock",
+            ".python-version",
+            "setup.py",
+            "uv.lock",
+            "poetry.lock",
+            "Pipfile",
+            "Pipfile.lock",
+        ),
         base_image="python:3.12-slim",
         package_manager="pip",
         host_cache_path="~/.cache/pip",

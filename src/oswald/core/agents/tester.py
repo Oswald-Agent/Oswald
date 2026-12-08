@@ -364,6 +364,16 @@ class TesterAgent:
             parts.append(f"## Workspace Skeleton\n```\n{data.skeleton}\n```")
         if data.baseline_context.strip():
             parts.append(f"## Baseline Context\n{data.baseline_context}")
+        if data.environment and data.environment.python_runner:
+            runner = " ".join(
+                [
+                    data.environment.interpreter,
+                    "-m",
+                    data.environment.python_runner,
+                    *data.environment.discovery,
+                ]
+            )
+            parts.append(f"Use the resolved Python test runner: `{runner}`.")
 
         return [
             Message(role=Role.SYSTEM, content=prompt),
@@ -374,6 +384,7 @@ class TesterAgent:
         self,
         call: ToolCall,
         forbidden_paths: set[str],
+        environment: ResolvedEnvironment | None = None,
     ) -> tuple[str, bool, CommandResult | None]:
         args = call.arguments
         name = call.name
@@ -510,6 +521,39 @@ class TesterAgent:
                         False,
                         None,
                     )
+                if (
+                    name == "run_test_command"
+                    and environment
+                    and environment.python_runner
+                    and not python_inline
+                ):
+                    runner = environment.python_runner
+                    if executable in {runner, f"{runner}.exe"}:
+                        test_args = command[1:]
+                    elif (
+                        re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?)?", executable)
+                        and "-m" in command
+                        and command[command.index("-m") + 1 : command.index("-m") + 2] == [runner]
+                    ):
+                        test_args = command[command.index("-m") + 2 :]
+                    else:
+                        return f"PermissionDenied: use the resolved {runner} runner.", False, None
+                    if runner == "unittest":
+                        if all(arg.startswith("-") for arg in test_args):
+                            test_args = [*environment.discovery, *test_args]
+                        elif test_args[0] == "discover":
+                            options = test_args[1:]
+                            value_flags = {"-p", "--pattern", "-t", "--top-level-directory", "-k"}
+                            if not any(
+                                arg.startswith(("-s", "--start-directory"))
+                                or (
+                                    not arg.startswith("-")
+                                    and (i == 0 or options[i - 1] not in value_flags)
+                                )
+                                for i, arg in enumerate(options)
+                            ):
+                                test_args = [*environment.discovery, *options]
+                    command = [environment.interpreter, "-B", "-m", runner, *test_args]
                 timeout = float(args.get("timeout_seconds") or 120.0)
                 command_result = await execute_test_command(self.sandbox, command, timeout)
 
@@ -860,7 +904,7 @@ class TesterAgent:
                             command_result = None
                         else:
                             output, tool_success, command_result = await self._execute_tool(
-                                call, forbidden_paths
+                                call, forbidden_paths, data.environment
                             )
                         tool.success = tool_success
                     return output, tool_success, command_result, unchanged_success

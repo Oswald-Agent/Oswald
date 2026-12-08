@@ -35,6 +35,8 @@ def _options(args: argparse.Namespace) -> RuntimeOptions:
         image=args.image,
         network_disabled=bool(getattr(args, "disable_network", False))
         and not getattr(args, "allow_network", False),
+        wheelhouse=getattr(args, "wheelhouse", None),
+        python_runner=getattr(args, "python_runner", None),
         stage_timeout=args.stage_timeout,
         progress_interval=getattr(args, "progress_interval", 10),
         plan=args.plan,
@@ -250,15 +252,22 @@ def main() -> int:
         default=None,
         help="Prebuilt dependency image; new runs default to python:3.12-slim, continue reuses the saved image",
     )
-    parser.add_argument(
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument(
         "--allow-network",
         action="store_true",
         help="Allow outbound network access during dependency setup (default; container is isolated before coder/tester)",
     )
-    parser.add_argument(
+    network.add_argument(
         "--disable-network",
         action="store_true",
-        help="Disable outbound network access from container start (--network none)",
+        help="Use only local images and wheels; start the sandbox with --network none",
+    )
+    parser.add_argument(
+        "--wheelhouse", type=Path, help="Read-only directory of wheels for offline setup"
+    )
+    parser.add_argument(
+        "--python-runner", choices=("pytest", "unittest"), help="Override Python runner detection"
     )
     parser.add_argument("--stage-timeout", type=float, default=1800)
     parser.add_argument(
