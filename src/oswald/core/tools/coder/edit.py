@@ -1,6 +1,7 @@
 """Surgical file edit tool for Coder agent with strict whitelist, test-path, and protected-path guards."""
 
 import fnmatch
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -8,6 +9,7 @@ from oswald.core.tools.coder.read import (
     normalize_workspace_rel_path,
     validate_workspace_path,
 )
+from oswald.core.tools.test_paths import is_test_related_path as is_test_path
 
 PROTECTED_PATTERNS = [
     "pyproject.toml",
@@ -35,26 +37,6 @@ class EditResult:
     is_protected: bool = False
     is_new_file: bool = False
     is_deleted: bool = False
-
-
-def is_test_path(rel_path: str) -> bool:
-    """Return True if path is a test file or located within a tests directory."""
-    clean = rel_path.strip().replace("\\", "/")
-    while clean.startswith("./") or clean.startswith("/"):
-        if clean.startswith("./"):
-            clean = clean.removeprefix("./")
-        if clean.startswith("/"):
-            clean = clean.removeprefix("/")
-    p = Path(clean)
-    parts_folded = [part.casefold() for part in p.parts]
-    if "tests" in parts_folded or "test" in parts_folded:
-        return True
-    name_folded = p.name.casefold()
-    if name_folded in ("conftest.py", "tests.py"):
-        return True
-    return fnmatch.fnmatchcase(name_folded, "test_*.py") or fnmatch.fnmatchcase(
-        name_folded, "*_test.py"
-    )
 
 
 def is_protected_path(rel_path: str) -> bool:
@@ -87,6 +69,7 @@ def edit_file(
     target_files_whitelist: list[str] | None = None,
     *,
     delete: bool = False,
+    test_roots: Collection[str] = (),
 ) -> EditResult:
     """Surgically modify, create, or delete a file inside the task worktree.
 
@@ -122,7 +105,7 @@ def edit_file(
         )
 
     # Guard 2: Test path check
-    if is_test_path(clean_path):
+    if is_test_path(clean_path, test_roots):
         return EditResult(
             success=False,
             file_path=clean_path,
