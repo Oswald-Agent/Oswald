@@ -715,9 +715,7 @@ class DockerSandboxRuntime:
                 task_id=self._config.task_id,
             )
 
-        networks = [
-            net.strip() for net in stdout.split() if net.strip() and net.strip() != "none"
-        ]
+        networks = [net.strip() for net in stdout.split() if net.strip() and net.strip() != "none"]
         for net in networks:
             disc_code, _, disc_err = await self._run_docker(
                 ["network", "disconnect", net, self.container_name], check=False
