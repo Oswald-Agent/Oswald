@@ -31,6 +31,8 @@ from oswald.core.agents.tool_runner import (
 from oswald.core.artifacts.models import (
     CodeChanges,
     CommandEvidence,
+    CriterionCheckEvidence,
+    CriterionOutcomeStatus,
     PlanSpec,
     ResolvedEnvironment,
     TestProvenance,
@@ -1232,6 +1234,17 @@ class TesterAgent:
             evidence=evidence_entries,
         )
 
+        criterion_outcomes = _resolve_criterion_outcomes(
+            data.spec.acceptance_criteria,
+            final_draft.get("criterion_outcomes"),
+            passed=passed,
+            execution_error=execution_error,
+        )
+        if criterion_outcomes and "## Acceptance Criteria Verification" not in content:
+            content = (
+                content.rstrip() + "\n\n" + _render_criterion_outcomes_markdown(criterion_outcomes)
+            )
+
         result = TestResults(
             execution_error=execution_error,
             task_id=data.task_id,
@@ -1244,6 +1257,7 @@ class TesterAgent:
             output=output_text,
             content=content,
             provenance=provenance,
+            criterion_outcomes=criterion_outcomes,
         )
 
         await self.event_sink.emit(
@@ -1264,3 +1278,121 @@ class TesterAgent:
         )
 
         return result
+
+
+def _as_str_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _resolve_criterion_outcomes(
+    acceptance_criteria: list[str],
+    raw_outcomes: object,
+    *,
+    passed: bool,
+    execution_error: str | None,
+) -> list[CriterionCheckEvidence]:
+    """Normalize LLM-reported criterion outcomes and mark unexercised criteria UNVERIFIED."""
+    by_criterion: dict[str, dict[str, object]] = {}
+    if isinstance(raw_outcomes, list):
+        for entry in raw_outcomes:
+            if isinstance(entry, dict):
+                key = str(entry.get("criterion", "")).strip()
+                if key and key not in by_criterion:
+                    by_criterion[key] = entry
+
+    resolved: list[CriterionCheckEvidence] = []
+    seen: set[str] = set()
+    ordered_criteria = list(acceptance_criteria)
+    for key in by_criterion:
+        if key not in ordered_criteria:
+            ordered_criteria.append(key)
+
+    for criterion in ordered_criteria:
+        if not criterion or criterion in seen:
+            continue
+        seen.add(criterion)
+        raw = by_criterion.get(criterion)
+        if raw is None:
+            resolved.append(
+                CriterionCheckEvidence(
+                    criterion=criterion,
+                    outcome="UNVERIFIED",
+                    unverified_reason="Not exercised by any reported test check.",
+                )
+            )
+            continue
+
+        baseline_checks = _as_str_list(raw.get("baseline_checks"))
+        generated_checks = _as_str_list(raw.get("generated_checks"))
+        checks = _as_str_list(raw.get("checks"))
+        if not checks:
+            checks = [*baseline_checks, *generated_checks]
+        evidence = str(raw.get("evidence", "")).strip()
+        unverified_reason = str(raw.get("unverified_reason", "")).strip()
+        failure_cases = _as_str_list(raw.get("failure_cases"))
+        boundary_cases = _as_str_list(raw.get("boundary_cases"))
+        regression_cases = _as_str_list(raw.get("regression_cases"))
+        missing_case_gaps = _as_str_list(raw.get("missing_case_gaps"))
+
+        raw_outcome = str(raw.get("outcome", "")).strip().upper()
+        outcome: CriterionOutcomeStatus
+        if raw_outcome in ("VERIFIED", "FAILED", "UNVERIFIED"):
+            outcome = raw_outcome  # type: ignore[assignment]
+        else:
+            outcome = "VERIFIED" if checks else "UNVERIFIED"
+
+        if not checks and not evidence:
+            outcome = "UNVERIFIED"
+            if not unverified_reason:
+                unverified_reason = "Not exercised by any reported test check."
+        elif execution_error and outcome == "VERIFIED":
+            outcome = "UNVERIFIED"
+            if not unverified_reason:
+                unverified_reason = execution_error
+        elif not passed and outcome == "VERIFIED":
+            outcome = "FAILED"
+
+        resolved.append(
+            CriterionCheckEvidence(
+                criterion=criterion,
+                outcome=outcome,
+                checks=checks,
+                baseline_checks=baseline_checks,
+                generated_checks=generated_checks,
+                evidence=evidence,
+                unverified_reason=unverified_reason,
+                failure_cases=failure_cases,
+                boundary_cases=boundary_cases,
+                regression_cases=regression_cases,
+                missing_case_gaps=missing_case_gaps,
+            )
+        )
+    return resolved
+
+
+def _render_criterion_outcomes_markdown(outcomes: list[CriterionCheckEvidence]) -> str:
+    """Render per-criterion verification outcomes as a markdown section."""
+    lines = ["## Acceptance Criteria Verification"]
+    for item in outcomes:
+        lines.append(f"- **{item.criterion}** — `{item.outcome}`")
+        if item.baseline_checks:
+            lines.append(f"  - Baseline checks: {', '.join(item.baseline_checks)}")
+        if item.generated_checks:
+            lines.append(f"  - Generated checks: {', '.join(item.generated_checks)}")
+        if item.checks and not (item.baseline_checks or item.generated_checks):
+            lines.append(f"  - Checks: {', '.join(item.checks)}")
+        if item.evidence:
+            lines.append(f"  - Evidence: {item.evidence}")
+        if item.unverified_reason:
+            lines.append(f"  - Unverified reason: {item.unverified_reason}")
+        if item.failure_cases:
+            lines.append(f"  - Failure cases: {', '.join(item.failure_cases)}")
+        if item.boundary_cases:
+            lines.append(f"  - Boundary cases: {', '.join(item.boundary_cases)}")
+        if item.regression_cases:
+            lines.append(f"  - Regression cases: {', '.join(item.regression_cases)}")
+        if item.missing_case_gaps:
+            lines.append(f"  - Missing case gaps: {', '.join(item.missing_case_gaps)}")
+    return "\n".join(lines)

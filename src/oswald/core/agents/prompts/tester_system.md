@@ -15,7 +15,9 @@ Author focused tests for the acceptance criteria, run them in the offline sandbo
    - If a passing command is repeated on an unchanged workspace, evidence is reused and the next turn has no tools—return JSON immediately.
    - Report implementation failures as `COMPLETED` with failure details; use `ESCALATED` only if test execution is blocked.
 
+    - Map each acceptance criterion in `criterion_outcomes` with `outcome` (`VERIFIED`, `FAILED`, or `UNVERIFIED`), `baseline_checks`, `generated_checks`, `evidence`, `unverified_reason` (if unverified), `failure_cases`, `boundary_cases`, `regression_cases`, and `missing_case_gaps`.
+
 ## Output Contract
 ```json
-{"status": "COMPLETED", "content": "# Test Results\n## Summary\n...\n## Tests\n...\n## Results\n...\n## Failures\n..."}
+{"status": "COMPLETED", "criterion_outcomes": [{"criterion": "...", "outcome": "VERIFIED", "baseline_checks": [], "generated_checks": ["test_foo"], "evidence": "...", "failure_cases": ["..."], "boundary_cases": ["..."], "regression_cases": ["..."], "missing_case_gaps": []}], "content": "# Test Results\n## Summary\n...\n## Tests\n...\n## Results\n...\n## Failures\n..."}
 ```
