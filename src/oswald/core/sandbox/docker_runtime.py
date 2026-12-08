@@ -449,7 +449,8 @@ class DockerSandboxRuntime:
         await self._run_docker(["rm", "-f", self.container_name], check=False)
 
         # Workspace path for Docker volume mounting
-        workspace_mount = f"{self._workspace_path}:/workspace:rw"
+        workspace_access = "ro" if self._config.read_only_workspace else "rw"
+        workspace_mount = f"{self._workspace_path}:/workspace:{workspace_access}"
 
         # Build hardened security run arguments
         run_args: list[str] = [
@@ -480,7 +481,7 @@ class DockerSandboxRuntime:
             "no-new-privileges:true",
         ]
 
-        if self._config.network_disabled:
+        if self._config.network_disabled or self._config.read_only_workspace:
             run_args.extend(["--network", "none"])
 
         if self._config.read_only_root:
@@ -492,6 +493,36 @@ class DockerSandboxRuntime:
         for path, opts in self._config.tmpfs_mounts.items():
             if path != "/workspace/.git":
                 run_args.extend(["--tmpfs", f"{path}:{opts}"])
+
+        if self._config.dependency_cache is not None:
+            dependency_cache = self._config.dependency_cache
+            await asyncio.to_thread(dependency_cache.mkdir, parents=True, exist_ok=True)
+            if dependency_cache.is_symlink():
+                raise SandboxError("Dependency cache path must be a directory")
+            if os.geteuid() == 0 and ":" in self._config.user:
+                uid, gid = map(int, self._config.user.split(":", 1))
+                await asyncio.to_thread(os.chown, dependency_cache, uid, gid)
+            run_args.extend(
+                [
+                    "-v",
+                    f"{dependency_cache}:/oswald-cache:rw",
+                    "-e",
+                    "GOPATH=/oswald-cache/go",
+                    "-e",
+                    "CARGO_HOME=/oswald-cache/cargo",
+                    "-e",
+                    "ZIG_GLOBAL_CACHE_DIR=/oswald-cache/zig",
+                ]
+            )
+        if self._config.read_only_workspace:
+            run_args.extend(
+                [
+                    "-e",
+                    "CARGO_TARGET_DIR=/tmp/oswald-target",
+                    "-e",
+                    "ZIG_LOCAL_CACHE_DIR=/tmp/oswald-zig-local",
+                ]
+            )
 
         # Mount immutable read-only host package caches
         for host_dir, container_mount in self._config.host_cache_mounts.items():
@@ -730,6 +761,14 @@ class DockerSandboxRuntime:
                 task_id=self._config.task_id,
             )
         self._status = SandboxStatus.STOPPED
+
+    async def seal_workspace(self) -> None:
+        """Recreate the sandbox with a read-only workspace and networking disabled."""
+        if self._config.read_only_workspace:
+            return
+        await self.stop()
+        self._config = self._config.model_copy(update={"read_only_workspace": True})
+        await self.start()
 
     async def isolate_network(self) -> None:
         """Lock the running container to offline air-gapped networking (--network none)."""

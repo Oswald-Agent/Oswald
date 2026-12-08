@@ -39,6 +39,8 @@ class SandboxConfig(BaseModel):
         description="Unique task identifier associated with this container",
     )
     workspace_path: Path = Field(description="Host filesystem path to bind mount at /workspace")
+    read_only_workspace: bool = False
+    dependency_cache: Path | None = None
     image: str = Field(default="python:3.12-slim", description="Base Docker image name")
     memory_limit: str = Field(default="2g", description="Maximum container memory limit (e.g. 2g)")
     cpus: float = Field(default=2.0, ge=0.1, description="Maximum CPU allocation")

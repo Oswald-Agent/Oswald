@@ -48,6 +48,10 @@ class SandboxRuntime(Protocol):
         """Gracefully terminate and destroy the sandbox environment."""
         ...
 
+    async def seal_workspace(self) -> None:
+        """Switch the workspace mount to read-only after dependency setup."""
+        ...
+
     async def isolate_network(self) -> None:
         """Lock the container to offline air-gapped networking (--network none)."""
         ...

@@ -231,6 +231,9 @@ class _DeferredSandboxRuntime:
         if self._runtime is not None:
             await self._runtime.stop()
 
+    async def seal_workspace(self) -> None:
+        await self._require().seal_workspace()
+
     async def isolate_network(self) -> None:
         await self._require().isolate_network()
 
@@ -1115,7 +1118,7 @@ class Orchestrator:
 
             elif eco_name == "go":
                 go_env = {
-                    "GOPATH": "/tmp/go",  # noqa: S108
+                    "GOPATH": "/oswald-cache/go",
                     "GOCACHE": "/tmp/go-cache",  # noqa: S108
                 }
                 if workspace_root is not None and not (workspace_root / "go.mod").is_file():
@@ -1146,8 +1149,8 @@ class Orchestrator:
 
             elif eco_name == "rust":
                 cargo_env = {
-                    "CARGO_HOME": "/tmp/cargo",  # noqa: S108
-                    "CARGO_TARGET_DIR": "/workspace/target",
+                    "CARGO_HOME": "/oswald-cache/cargo",
+                    "CARGO_TARGET_DIR": "/tmp/oswald-target",  # noqa: S108
                 }
                 if workspace_root is not None and not (workspace_root / "Cargo.toml").is_file():
                     await _run_setup_attempts(
@@ -1176,8 +1179,8 @@ class Orchestrator:
 
             elif eco_name == "zig":
                 zig_env = {
-                    "ZIG_GLOBAL_CACHE_DIR": "/tmp/zig-cache",  # noqa: S108
-                    "ZIG_LOCAL_CACHE_DIR": "/workspace/.zig-cache",
+                    "ZIG_GLOBAL_CACHE_DIR": "/oswald-cache/zig",
+                    "ZIG_LOCAL_CACHE_DIR": "/tmp/oswald-zig-local",  # noqa: S108
                 }
                 fallback_env = {
                     **zig_env,
@@ -1445,30 +1448,39 @@ class Orchestrator:
 
                 host_cache_mounts = await asyncio.to_thread(_resolve_host_cache_mounts)
 
+                needs_setup = (
+                    spec.dependencies
+                    or (root / "pyproject.toml").is_file()
+                    or (root / "requirements.txt").is_file()
+                )
                 runtime = self.sandbox(
                     SandboxConfig(
                         task_id=task_id,
                         workspace_path=root,
                         image=image,
                         network_disabled=network_disabled,
+                        read_only_workspace=not needs_setup,
                         host_cache_mounts=host_cache_mounts,
                         report_dir=report_dir,
+                        dependency_cache=(
+                            report_dir / "dependency-cache"
+                            if any(
+                                dep.ecosystem in {"go", "rust", "zig"} for dep in spec.dependencies
+                            )
+                            else None
+                        ),
                     )
                 )
                 deferred_runtime.bind(runtime)
                 await call(runtime.start())
-                if (
-                    spec.dependencies
-                    or (root / "pyproject.toml").is_file()
-                    or (root / "requirements.txt").is_file()
-                ):
+                if needs_setup:
                     stage = "setup"
                     await invoke(
                         self._setup_workspace_dependencies(
                             runtime, spec.dependencies, workspace_root=root
                         )
                     )
-                # Air-gap execution: lock container to --network none for subsequent Coder edits and Tester loops
+                    await call(runtime.seal_workspace())
                 await runtime.isolate_network()
                 manifest_reqs = await asyncio.to_thread(
                     self._read_python_manifest_requirements, root
