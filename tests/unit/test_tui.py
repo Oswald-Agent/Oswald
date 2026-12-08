@@ -77,7 +77,7 @@ class FakeExecution:
                 model="gemini/gemini-2.0-flash",
                 provider="gemini",
                 base_url=None,
-                masked_key="••••1234",
+                masked_key="****1234",
                 has_key=True,
             )
         ]
@@ -216,7 +216,7 @@ class FakeExecution:
         else:
             key = entry.api_key.strip()
             has_key = bool(key)
-            masked = f"••••{key[-4:]}" if len(key) > 4 else ("••••" if key else "")
+            masked = f"****{key[-4:]}" if len(key) > 4 else ("****" if key else "")
         updated = ConfiguredModel(
             id=entry_id,
             label=entry.label.strip() or model,
@@ -1101,11 +1101,18 @@ async def test_clear_command_and_run_picker_empty_hints() -> None:
 async def test_missing_provider_blocks_submit_and_preserves_draft() -> None:
     fake = FakeExecution()
     fake.providers_ready = False
+    fake.model_entries = []
+    fake.agent_assignments = {
+        "planner": (None, ""),
+        "coder": (None, ""),
+        "tester": (None, ""),
+        "reviewer": (None, ""),
+    }
     app = OswaldApp(fake)
     async with app.run_test(size=(70, 20)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert "!" in str(app.status_line.content)
+        assert "no model !" in str(app.status_line.content)
         await _type_request(app, pilot, "Implement feature X")
         assert fake.requests == []
         assert app.composer.prompt.text == "Implement feature X"
@@ -1114,6 +1121,14 @@ async def test_missing_provider_blocks_submit_and_preserves_draft() -> None:
 
 async def test_model_panel_bottom_popup_multiple_keys_urls_and_per_agent_routing() -> None:
     fake = FakeExecution()
+    fake.model_entries = []
+    fake.agent_assignments = {
+        "planner": (None, ""),
+        "coder": (None, ""),
+        "tester": (None, ""),
+        "reviewer": (None, ""),
+    }
+    fake.providers_ready = False
     app = OswaldApp(fake)
     async with app.run_test(size=(72, 24)) as pilot:
         await app.workers.wait_for_complete()
@@ -1125,10 +1140,14 @@ async def test_model_panel_bottom_popup_multiple_keys_urls_and_per_agent_routing
         panel = app.query_one(ModelPanel)
         assert not app.composer.display
         assert app.log_view.display
+        # Empty state shows no placeholder provider rows
+        assert panel.empty_label.display
+        assert not panel.options.display
 
-        # Add first custom model with masked key and custom URL for Coder
-        await pilot.click("#model-target-coder")
-        await pilot.click("#model-add")
+        # Switch target with keyboard (1..5 / left / right) and press 'a' to add
+        await pilot.press("right", "right")
+        assert panel.target == "coder"
+        await pilot.press("a")
         await pilot.pause()
         assert panel.key_input.password is True
 
@@ -1140,15 +1159,19 @@ async def test_model_panel_bottom_popup_multiple_keys_urls_and_per_agent_routing
         await app.workers.wait_for_complete()
         await pilot.pause()
 
-        assert fake.agent_assignments["coder"] == ("entry-2", "openai/gpt-4o")
-        assert fake.agent_assignments["planner"] == ("gemini-flash", "gemini/gemini-2.0-flash")
+        assert not panel.empty_label.display
+        assert panel.options.display
+        assert panel.options.option_count == 1
+        assert fake.agent_assignments["coder"] == ("entry-1", "openai/gpt-4o")
         assert "sk-secret-openai-9999" not in _log(app)
-        assert "••••9999" in str(panel.options.get_option_at_index(1).prompt)
+        rendered = str(panel.options.get_option_at_index(0).prompt)
+        assert "****9999" in rendered
+        assert "\ufffd" not in rendered
 
         # Validation rejects invalid URL without closing form
-        await pilot.click("#model-target-reviewer")
-        await pilot.click("#model-add")
+        await pilot.press("5", "a")
         await pilot.pause()
+        assert panel.target == "reviewer"
         panel.model_input.value = "ollama/qwen3.5:9b"
         panel.url_input.value = "ftp://bad-url"
         await pilot.click("#entry-save")
@@ -1157,31 +1180,39 @@ async def test_model_panel_bottom_popup_multiple_keys_urls_and_per_agent_routing
         assert panel.form_container.display
         assert "http://" in str(panel.feedback.content)
 
-        # Fix URL, save local model without API key for Reviewer
+        # Fix URL, save local model via Enter on last input
         panel.url_input.value = "http://localhost:11434/v1"
-        await pilot.click("#entry-save")
+        panel.url_input.focus()
+        await pilot.press("enter")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert fake.agent_assignments["reviewer"] == ("entry-3", "ollama/qwen3.5:9b")
+        assert fake.agent_assignments["reviewer"] == ("entry-2", "ollama/qwen3.5:9b")
+        assert panel.options.option_count == 2
 
-        # Save to disk requires confirmation
-        await pilot.click("#model-save")
+        # Assign highlighted entry to Planner using keyboard (2, enter)
+        await pilot.press("2", "down", "enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert fake.agent_assignments["planner"] == ("entry-2", "ollama/qwen3.5:9b")
+
+        # Save to disk via keyboard 's' then 'y' confirmation
+        await pilot.press("s")
         await pilot.pause()
         assert panel.persist_bar.display
         assert fake.persisted_count == 0
-        await pilot.click("#model-persist-yes")
+        await pilot.press("y")
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert fake.persisted_count == 1
         assert not panel.persist_bar.display
 
-        # Close panel preserves draft and updates status bar to show multi-model count
+        # Close panel preserves draft and updates status bar without leaking secrets
         await pilot.press("escape")
         await pilot.pause()
         assert not app.query(ModelPanel)
         assert app.composer.display
         assert app.composer.prompt.text == "Draft task in progress"
-        assert "3 models" in str(app.status_line.content)
+        assert "2 models" in str(app.status_line.content)
         assert "sk-secret-openai-9999" not in str(app.status_line.content)
 
 
@@ -1207,18 +1238,20 @@ async def test_slash_model_and_api_commands_and_narrow_layout() -> None:
         for button in actions.query(Button):
             assert button.region.right <= actions.region.right
 
-        # Assign custom model string directly from filter input
-        panel.search.focus()
-        panel.search.value = "anthropic/claude-3-5-sonnet-20241022"
+        # Edit existing entry via 'e', then delete via 'd'
+        await pilot.press("e")
         await pilot.pause()
-        await pilot.press("enter")
+        assert panel.form_container.display
+        panel.label_input.value = "Updated Gemini"
+        await pilot.click("#entry-save")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert fake.agent_assignments["planner"] == (
-            None,
-            "anthropic/claude-3-5-sonnet-20241022",
-        )
+        assert "Updated Gemini" in str(panel.options.get_option_at_index(0).prompt)
 
+        await pilot.press("d")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert panel.empty_label.display
         await pilot.click("#model-done")
         await pilot.pause()
-        assert "claude-3-5-sonnet" in str(app.status_line.content)
+        assert not app.query(ModelPanel)

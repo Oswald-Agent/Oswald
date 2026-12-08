@@ -694,7 +694,7 @@ async def test_local_execution_model_crud_persistence_and_orchestrator_wiring(
     )
     assert after_first.has_unsaved_changes
     assert not after_first.providers_ready  # tester & reviewer still lack credentials
-    assert after_first.entries[0].masked_key == "••••1234"
+    assert after_first.entries[0].masked_key == "****1234"
     assert "sk-work-openai-1234" not in str(after_first)
 
     after_second = await execution.save_model_entry(
@@ -722,7 +722,7 @@ async def test_local_execution_model_crud_persistence_and_orchestrator_wiring(
         )
     )
     assert after_edit.entries[0].label == "Work OpenAI Renamed"
-    assert after_edit.entries[0].masked_key == "••••1234"
+    assert after_edit.entries[0].masked_key == "****1234"
 
     persisted = await execution.persist_models()
     assert not persisted.has_unsaved_changes

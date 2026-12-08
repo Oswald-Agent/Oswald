@@ -91,6 +91,6 @@ def test_user_model_config_persistence_and_secret_masking(
 
     reloaded = load_user_model_config()
     assert reloaded == cfg
-    assert mask_secret("sk-secret-value-1234") == "••••1234"
-    assert mask_secret("abcd") == "••••"
+    assert mask_secret("sk-secret-value-1234") == "****1234"
+    assert mask_secret("abcd") == "****"
     assert mask_secret(None) == ""
