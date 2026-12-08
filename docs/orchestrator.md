@@ -135,8 +135,8 @@ oswald continue "$task_id" --approve "$approval" --output "$demo_dir/.oswald/run
 ```
 
 This command makes real model API calls and runs Tester inside Docker. The automated
-unit tests do not require model credentials. For your own project, replace `--repo` with
-its absolute path and `--image` with a prebuilt image containing its test dependencies.
+unit tests do not require model credentials. Use your project's absolute path for
+`--repo`. See [Python setup](#python-setup) for dependency and image options.
 
 Oswald uses `HEAD` in a committed Git checkout. Pass `--base-ref` to select another
 commit, branch, or tag. Plain folders need no Git history. Task execution uses
@@ -145,13 +145,9 @@ Folder snapshots skip ignored files, common credential and dependency paths,
 symlinks, special files, and the configured output directory. Review and apply
 `final.patch` from the workspace root.
 
-By default (`--allow-network`), outbound network access is enabled **only** during
-dependency setup (`stage="setup"`, when `spec.dependencies`, `pyproject.toml`, or
-`requirements.txt` are present) and is then air-gapped (`--network none`) before Coder
-edits and Tester runs. Pass `--disable-network` to disable outbound network from
-container start; dependency setup then relies on prebuilt `--image` dependencies or
-mounted host caches (`/host-cache/<ecosystem>`). React/Node projects need a Node image
-with npm/Node installed; `python:3.12-slim` does not provide Node/npm.
+Setup can access the internet by default. The sandbox must pass a Docker
+isolation check before Coder or Tester runs. Use `--disable-network` to require
+local images and packages during setup as well.
 
 Model responses allow up to 16,384 output tokens by default so larger structured
 plans and file edits can complete. For low provider request quotas, set
@@ -347,8 +343,8 @@ when resuming, for example after preparing missing dependencies on the host.
 The command restores the saved patch on the original baseline and keeps the same
 task ID. For plain-folder runs, keep the report's `baseline` directory so resume
 can restore the original files after the source folder changes.
-A failed Tester resumes at Tester; a failed
-Reviewer reuses the saved passing/failing test report and resumes at Reviewer.
+A failed Tester resumes at Tester. A failed Reviewer reuses the saved test
+report only if the rebuilt environment and candidate match its evidence.
 Completed Planner and Coder outputs are reused. The unfinished agent starts a new
 agent call; its internal conversation/tool loop is not resumed.
 
@@ -451,18 +447,13 @@ inspection uses the supplied host diff; task Git metadata is not mounted into th
 container. For the standalone demo, Tester uses standard-library unittest. It parses
 unittest's real test counts and rejects zero-test discovery. Failed discovery
 attempts are diagnostic evidence, so correcting the directory and running a real
-suite can recover without stale failures. Inline Python probes also remain diagnostics. Existing projects still
-need an image containing their actual framework and dependencies.
+suite can recover without stale failures. Inline Python probes remain diagnostics.
+The selected framework comes from the Python lock or prepared image.
 
-Docker starts a task container using an already running Docker daemon. It does not
-start the daemon or install your project dependencies into the image itself. When
-`spec.dependencies`, `pyproject.toml`, or `requirements.txt` are present, `stage="setup"`
-installs Python wheels into `/workspace/.venv` before air-gapping the container with
-`--network none` for Coder and Tester. Pass `--disable-network` to enforce
-`--network none` from container start (relying on `--image` or `/host-cache/<ecosystem>`).
-The sandbox also mounts the workspace with a read-only root filesystem outside writable
-work paths. Native Windows execution has not been verified; the documented commands and
-integration checks target Bash/WSL/Linux.
+Docker must already be running. Oswald uses a read-only image filesystem and
+runs checks inside an isolated task workspace. The documented V1 Python
+environment targets Linux Docker, including Docker under WSL. Native Windows
+execution has not been verified.
 
 `LLM_ENABLE_THINKING` defaults to `True` in `Settings`, while DeepSeek requests
 (`deepseek/` models) force extended thinking off (`force_disable_thinking=True`) because
@@ -474,35 +465,70 @@ production tasks; Tester handles test tasks. Reviewer receives the cumulative di
 after Tester, so its instructions distinguish Tester additions from Coder's earlier
 source-only notes and whitelist.
 
+## Python setup
+
+The default image is `python:3.12-slim`. If the project specifies a Python
+version in `.python-version` or `pyproject.toml`, use an image whose
+interpreter satisfies both constraints. Test commands use that interpreter.
+A declared or configured pytest suite uses pytest. Otherwise Oswald uses
+standard-library unittest. Pass `--python-runner pytest` or
+`--python-runner unittest` to choose explicitly.
+
+For managed dependencies, commit a root `requirements.lock` with exact
+versions and SHA-256 hashes for the project's wheels, including test tools and
+transitive dependencies. Oswald checks the pins against the root
+`requirements.txt`, project dependencies, the `test` extra and the `test`
+dependency group. During online setup, Oswald installs the verified wheels from
+PyPI.
+
+```bash
+oswald 'Run and verify the parser tests' --repo /work/my-project
+```
+
+For offline setup, load the image into Docker first and provide a directory
+of compatible wheels. The directory is mounted read-only. Docker pulls and
+index access are disabled for this run.
+
+```bash
+oswald 'Run and verify the parser tests' --repo /work/my-project \
+  --disable-network --wheelhouse /work/wheels
+```
+
+For projects that use uv or Poetry locks, export a supported hashed
+`requirements.lock` or supply a prepared image. The image should expose
+`python3` on its PATH and contain the project's dependencies and test tools.
+Oswald runs the checked-out project from source.
+
+```bash
+oswald 'Run and verify the parser tests' --repo /work/my-project \
+  --disable-network --image my-project:test --python-runner pytest
+```
+
+Continuation normally inherits the setup options. Supply an override to
+recover a failed setup, for example after preparing a compatible local image.
+
+```bash
+oswald continue <task-id> --image my-project:test --disable-network --output <output-dir>
+```
+
+See the [V1 Python environment ADR](adr/0006-v1-python-environment.md) for
+precedence and evidence rules.
+
 ## Troubleshooting
 
 ### Dependency setup errors (`stage="setup"`)
 
-If `pyproject.toml`, `requirements.txt`, or `spec.dependencies` cannot be provisioned in
-the container, the run stops with exit code `1`, `stage: "setup"`, and a `SandboxError`
-such as:
+- **Incompatible Python or runner.** Check the actual Python version in the
+  image. Add the configured test runner to the lock or prepared image.
+- **Missing or conflicting pins.** Regenerate the hash-pinned lock from the
+  project's declarations, or use a prepared image when there is no managed lock.
+- **Offline image or wheel missing.** Preload the image and supply a compatible
+  wheelhouse. A host pip cache alone does not supply the offline wheelhouse.
+- **Isolation check failed.** Check the Docker error in the run report and
+  restore Docker's ability to inspect and detach the task container.
 
-```text
-SandboxError: Dependency setup failed during package installation for '<pkg>' (python) after 3 attempts (exit 1): ...
-```
-
-Common causes and fixes:
-
-- **Offline / `--disable-network` without cache:** Without outbound network during setup,
-  `pip` falls back to `/host-cache/python` (`--no-index --find-links`). Populate your
-  host pip cache, omit `--disable-network` so setup can download wheels before the
-  container is air-gapped, or supply a prebuilt `--image`.
-- **Source-only package (`sdist`):** Python setup passes `--only-binary :all:`. Packages
-  that do not publish a wheel for the container's Python/architecture must be baked into
-  a custom `--image`.
-- **Missing toolchain in base image:** `python:3.12-slim` does not contain Node/npm, Go,
-  or Rust. Pass an `--image` that includes the project's runtime and package manager.
-
-After preparing a suitable image, resume the failed run without re-running Planner:
-
-```bash
-oswald continue <task-id> --image my-project:test --output <output-dir>
-```
+These errors stop the run before Coder and Tester. Successful setup writes
+its environment identity to `run.json` and binds it to the test results.
 
 ### Cancellation outcomes
 
