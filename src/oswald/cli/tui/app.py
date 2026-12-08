@@ -121,8 +121,14 @@ class OswaldApp(App[None]):
         view = self._model_view
         if view is None or not view.agents:
             return ""
-        distinct = {agent.model for agent in view.agents}
-        base = next(iter(distinct)) if len(distinct) == 1 else f"{len(distinct)} models"
+        configured_models = {agent.model for agent in view.agents if agent.model}
+        if not configured_models:
+            return "no model !"
+        base = (
+            next(iter(configured_models))
+            if len(configured_models) == 1
+            else f"{len(configured_models)} models"
+        )
         return base if view.providers_ready else f"{base} !"
 
     def _refresh_status(self) -> None:
@@ -139,7 +145,9 @@ class OswaldApp(App[None]):
         elif self._execution_task is not None:
             hint = "Ctrl+C Cancel · Ctrl+Q Cancel and exit · Ctrl+L Log"
         elif self._model_panel is not None:
-            hint = "↑↓ Navigate · Enter Assign · Tab Move · Esc Close"
+            hint = (
+                "↑↓ Model · ←→ Agent · Enter Assign · A Add · E Edit · D Del · S Save · Esc Close"
+            )
         elif self._panel is not None:
             hint = "Tab Move between controls · Ctrl+L Log · Ctrl+Q Exit"
         else:
@@ -175,7 +183,9 @@ class OswaldApp(App[None]):
                 if len(missing) == len(view.agents):
                     message = "No LLM provider is set. Use /model (or Ctrl+M) to configure models and API keys."
                 else:
-                    details = ", ".join(f"{agent.role} ({agent.model})" for agent in missing)
+                    details = ", ".join(
+                        f"{agent.role} ({agent.model or 'unset'})" for agent in missing
+                    )
                     message = (
                         f"No LLM provider is set for {details}. "
                         "Use /model (or Ctrl+M) to configure."

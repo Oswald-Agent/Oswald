@@ -1,13 +1,12 @@
 """Bottom-docked model, API key, provider URL, and per-agent routing panel."""
 
-from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import ClassVar
 
 from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Key
 from textual.message import Message
 from textual.widgets import Button, Checkbox, Input, Label, OptionList
@@ -22,7 +21,6 @@ from oswald.core.services.interactive import (
     InteractiveExecution,
     ModelConfigView,
     ModelEntryInput,
-    ProviderInfo,
 )
 
 _AGENT_TARGETS: tuple[tuple[AgentTarget, str], ...] = (
@@ -35,15 +33,7 @@ _AGENT_TARGETS: tuple[tuple[AgentTarget, str], ...] = (
 _AGENT_NAMES: tuple[AgentName, ...] = ("planner", "coder", "tester", "reviewer")
 
 
-@dataclass(frozen=True, slots=True)
-class _ChoiceItem:
-    kind: Literal["entry", "add", "custom", "provider"]
-    entry: ConfiguredModel | None = None
-    provider: ProviderInfo | None = None
-    model_id: str = ""
-
-
-def _short_model(model: str, limit: int = 18) -> str:
+def _short_model(model: str, limit: int = 24) -> str:
     short = model.split("/", 1)[-1] if "/" in model else model
     return short if len(short) <= limit else short[: limit - 1] + "…"
 
@@ -53,6 +43,20 @@ class ModelPanel(Vertical):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close_or_cancel", show=False, priority=True),
+        Binding("a", "add_entry", show=False),
+        Binding("e", "edit_entry", show=False),
+        Binding("d", "delete_entry", show=False),
+        Binding("delete", "delete_entry", show=False),
+        Binding("s", "prompt_save", show=False),
+        Binding("y", "confirm_save", show=False),
+        Binding("n", "cancel_save", show=False),
+        Binding("left", "prev_target", show=False),
+        Binding("right", "next_target", show=False),
+        Binding("1", "select_target('all')", show=False),
+        Binding("2", "select_target('planner')", show=False),
+        Binding("3", "select_target('coder')", show=False),
+        Binding("4", "select_target('tester')", show=False),
+        Binding("5", "select_target('reviewer')", show=False),
     ]
 
     class Closed(Message):
@@ -75,10 +79,16 @@ class ModelPanel(Vertical):
         self._editing_id: str | None = None
         self._confirming_save = False
         self._busy = False
-        self._choices: list[_ChoiceItem] = []
+        self._visible_entries: list[ConfiguredModel] = []
 
-        self.heading = Label("Models & Providers", id="model-heading", markup=False)
+        self.heading = Label("Models", id="model-heading", markup=False)
+        self.status_badge = Label("", id="model-status-badge", markup=False)
         self.agent_summary = Label("", id="model-agent-summary", markup=False)
+        self.empty_label = Label(
+            "No models added yet. Press A to add a model, API key, and provider URL.",
+            id="model-empty",
+            markup=False,
+        )
         self.feedback = Label("", id="model-feedback", markup=False)
         self.agent_buttons: dict[AgentTarget, Button] = {
             target: Button(label, id=f"model-target-{target}", classes="model-target")
@@ -87,13 +97,9 @@ class ModelPanel(Vertical):
 
         # Browse / assign view widgets
         self.browse_box = Vertical(id="model-browse")
-        self.search = Input(
-            placeholder="Filter or type model ID (e.g. openai/gpt-4o)",
-            id="model-search",
-        )
         self.options = OptionList(id="model-options")
         self.assign_btn = Button("Assign", id="model-assign", variant="primary")
-        self.add_btn = Button("+ Add", id="model-add")
+        self.add_btn = Button("Add", id="model-add")
         self.edit_btn = Button("Edit", id="model-edit")
         self.delete_btn = Button("Delete", id="model-delete")
         self.save_btn = Button("Save", id="model-save")
@@ -102,24 +108,24 @@ class ModelPanel(Vertical):
         # Save-to-disk confirmation bar
         self.persist_bar = Horizontal(id="model-persist-confirm")
         self.persist_prompt = Label("", id="model-persist-label", markup=False)
-        self.persist_confirm_btn = Button("Confirm Save", id="model-persist-yes", variant="primary")
+        self.persist_confirm_btn = Button("Confirm", id="model-persist-yes", variant="primary")
         self.persist_cancel_btn = Button("Cancel", id="model-persist-no")
 
         # Add / Edit entry form widgets
         self.form_container = Vertical(id="model-form-container")
         self.form_box = VerticalScroll(id="model-form")
-        self.label_input = Input(placeholder="Display name (optional)", id="entry-label")
         self.model_input = Input(
             placeholder="LiteLLM model ID (e.g. openai/gpt-4o, ollama/qwen3.5:9b)",
             id="entry-model",
         )
+        self.label_input = Input(placeholder="Display name (optional)", id="entry-label")
         self.key_input = Input(
             placeholder="API key (optional for local endpoints)",
             password=True,
             id="entry-key",
         )
         self.url_input = Input(
-            placeholder="Provider base URL (optional, e.g. http://localhost:11434/v1)",
+            placeholder="Provider URL (optional, e.g. http://localhost:11434/v1)",
             id="entry-url",
         )
         self.role_checks: dict[AgentName, Checkbox] = {
@@ -130,19 +136,21 @@ class ModelPanel(Vertical):
         self.entry_cancel_btn = Button("Cancel", id="entry-cancel")
 
     def compose(self) -> ComposeResult:
-        yield self.heading
+        with Horizontal(id="model-header"):
+            yield self.heading
+            yield self.status_badge
         with Horizontal(id="model-agent-tabs"):
             for target, _ in _AGENT_TARGETS:
                 yield self.agent_buttons[target]
         yield self.agent_summary
         with self.browse_box:
-            yield self.search
+            yield self.empty_label
             yield self.options
             with self.persist_bar:
                 yield self.persist_prompt
                 yield self.persist_confirm_btn
                 yield self.persist_cancel_btn
-            with Grid(id="model-actions"):
+            with Horizontal(id="model-actions"):
                 yield self.assign_btn
                 yield self.add_btn
                 yield self.edit_btn
@@ -157,9 +165,9 @@ class ModelPanel(Vertical):
                 yield self.label_input
                 yield Label("API Key (masked)", classes="model-field-label")
                 yield self.key_input
-                yield Label("Provider Base URL", classes="model-field-label")
+                yield Label("Provider URL", classes="model-field-label")
                 yield self.url_input
-                yield Label("Assign to agents", classes="model-field-label")
+                yield Label("Assign to", classes="model-field-label")
                 with Horizontal(id="model-role-checks"):
                     for role in _AGENT_NAMES:
                         yield self.role_checks[role]
@@ -179,113 +187,113 @@ class ModelPanel(Vertical):
         else:
             self._show_browse()
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in {
+            "add_entry",
+            "edit_entry",
+            "delete_entry",
+            "prompt_save",
+            "prev_target",
+            "next_target",
+            "select_target",
+        }:
+            return self.browse_box.display and not self._confirming_save and not self._busy
+        if action in {"confirm_save", "cancel_save"}:
+            return self.browse_box.display and self._confirming_save and not self._busy
+        return super().check_action(action, parameters)
+
     def _set_feedback(self, message: str, *, is_error: bool = False) -> None:
         self.feedback.set_class(is_error, "error")
         self.feedback.update(plain(message))
         self.feedback.display = bool(message)
 
     def _sync_view(self) -> None:
-        state_tag = "unsaved changes" if self.view.has_unsaved_changes else "saved"
-        ready_tag = "ready" if self.view.providers_ready else "missing provider"
-        self.heading.update(f"Models & Providers · {ready_tag} · {state_tag}")
+        ready_tag = "ready" if self.view.providers_ready else "no provider"
+        save_tag = " · unsaved" if self.view.has_unsaved_changes else ""
+        self.status_badge.update(f"{ready_tag}{save_tag}")
 
         agents_by_role = {agent.role: agent for agent in self.view.agents}
         for target, title in _AGENT_TARGETS:
             btn = self.agent_buttons[target]
             btn.variant = "primary" if target == self.target else "default"
             if target == "all":
-                mark = "✓" if self.view.providers_ready else "!"
+                btn.label = title if self.view.providers_ready else f"{title} !"
             else:
-                mark = "✓" if agents_by_role[target].configured else "!"
-            btn.label = f"{title} {mark}"
+                btn.label = title if agents_by_role[target].configured else f"{title} !"
 
         if self.target == "all":
-            summary = " · ".join(
-                f"{a.role.title()}: {_short_model(a.model, 24)}" for a in self.view.agents
-            )
+            configured = [
+                f"{a.role.title()}: {_short_model(a.model)}" for a in self.view.agents if a.model
+            ]
+            summary = " · ".join(configured) if configured else "No models configured"
         else:
             agent = agents_by_role[self.target]
-            status_word = "ready" if agent.configured else "missing provider/key"
-            summary = f"{agent.role.title()}: {agent.model} ({status_word})"
+            if not agent.model:
+                summary = f"{agent.role.title()}: not set"
+            else:
+                state_text = "ready" if agent.configured else "missing key"
+                summary = f"{agent.role.title()}: {agent.model} ({state_text})"
         self.agent_summary.update(plain(summary))
 
         self._refresh_options()
 
     def _refresh_options(self) -> None:
-        query = self.search.value.strip()
-        words = query.casefold().split()
-        items: list[_ChoiceItem] = []
+        previous = self.options.highlighted
+        self._visible_entries = list(self.view.entries)
         options: list[Option] = []
+        for entry in self._visible_entries:
+            parts = [plain(entry.label)]
+            if entry.model != entry.label:
+                parts.append(plain(entry.model))
+            if entry.has_key:
+                parts.append(f"key {plain(entry.masked_key)}")
+            if entry.base_url:
+                parts.append(plain(entry.base_url))
+            line = Text(parts[0])
+            if len(parts) > 1:
+                line.append(" · " + " · ".join(parts[1:]), style="dim")
+            options.append(Option(line))
 
-        for entry in self.view.entries:
-            searchable = f"{entry.label} {entry.model} {entry.provider} {entry.base_url or ''}"
-            if all(word in searchable.casefold() for word in words):
-                items.append(_ChoiceItem(kind="entry", entry=entry))
-                key_text = f"key {entry.masked_key}" if entry.has_key else "no key"
-                url_text = f" · {plain(entry.base_url)}" if entry.base_url else ""
-                line = Text(plain(f"{entry.label} · {entry.model}"))
-                line.append(
-                    plain(f"\n{entry.provider} · {key_text}{url_text}"),
-                    style="dim",
-                )
-                options.append(Option(line))
-
-        if query and not any(ch.isspace() for ch in query):
-            items.append(_ChoiceItem(kind="custom", model_id=query))
-            options.append(
-                Option(
-                    Text(f"Assign custom model '{plain(query)}'").append(
-                        f"\nApplies to {self.target}", style="dim"
-                    )
-                )
-            )
-
-        items.append(
-            _ChoiceItem(
-                kind="add",
-                model_id=query if query and not any(ch.isspace() for ch in query) else "",
-            )
-        )
-        options.append(Option(Text("+ Add model / API key / provider URL", style="bold")))
-
-        for provider in self.view.providers:
-            prefixes = ", ".join(provider.prefixes)
-            searchable = f"{provider.name} {prefixes} {provider.api_key_env or ''}"
-            if all(word in searchable.casefold() for word in words):
-                items.append(_ChoiceItem(kind="provider", provider=provider))
-                env_desc = (
-                    f"{provider.api_key_env} ({'set' if provider.env_configured else 'unset'})"
-                    if provider.api_key_env
-                    else "no API key required"
-                )
-                line = Text(plain(f"Provider · {provider.name} ({prefixes})"))
-                line.append(plain(f"\n{env_desc} · Select to configure"), style="dim")
-                options.append(Option(line))
-
-        self._choices = items
+        has_entries = bool(options)
+        self.empty_label.display = not has_entries
+        self.options.display = has_entries
         self.options.set_options(options)
-        self.options.highlighted = 0 if options else None
+        if has_entries:
+            self.options.highlighted = (
+                min(previous, len(options) - 1) if previous is not None else 0
+            )
+        else:
+            self.options.highlighted = None
         self._update_entry_buttons()
 
-    def _selected_choice(self) -> _ChoiceItem | None:
+    def _selected_entry(self) -> ConfiguredModel | None:
         idx = self.options.highlighted
-        if idx is None or idx >= len(self._choices):
+        if idx is None or idx >= len(self._visible_entries):
             return None
-        return self._choices[idx]
+        return self._visible_entries[idx]
 
     def _update_entry_buttons(self) -> None:
-        choice = self._selected_choice()
-        has_entry = choice is not None and choice.kind == "entry"
+        has_entry = self._selected_entry() is not None
+        self.assign_btn.display = has_entry
+        self.edit_btn.display = has_entry
+        self.delete_btn.display = has_entry
+        self.assign_btn.disabled = not has_entry
         self.edit_btn.disabled = not has_entry
         self.delete_btn.disabled = not has_entry
-        self.assign_btn.disabled = choice is None
+
+    def _focus_browse_default(self) -> None:
+        if self._visible_entries:
+            self.options.focus()
+        else:
+            self.add_btn.focus()
 
     def _show_browse(self) -> None:
         self.form_container.display = False
         self.browse_box.display = True
-        self.search.focus()
+        self._update_entry_buttons()
+        self._focus_browse_default()
 
-    def _open_form(self, entry: ConfiguredModel | None, *, preset_model: str = "") -> None:
+    def _open_form(self, entry: ConfiguredModel | None) -> None:
         self._confirming_save = False
         self.persist_bar.display = False
         self._editing_id = entry.id if entry is not None else None
@@ -297,7 +305,7 @@ class ModelPanel(Vertical):
             self.model_input.value = entry.model
             self.key_input.value = ""
             self.key_input.placeholder = (
-                f"Unchanged ({entry.masked_key}) — enter new key to replace"
+                f"Unchanged ({entry.masked_key}) - enter new key to replace"
                 if entry.has_key
                 else "API key (optional for local endpoints)"
             )
@@ -307,7 +315,7 @@ class ModelPanel(Vertical):
                 self.role_checks[role].value = role in assigned
         else:
             self.label_input.value = ""
-            self.model_input.value = preset_model
+            self.model_input.value = ""
             self.key_input.value = ""
             self.key_input.placeholder = "API key (optional for local endpoints)"
             self.url_input.value = ""
@@ -317,35 +325,33 @@ class ModelPanel(Vertical):
         self._set_feedback("")
         self.model_input.focus()
 
-    @on(Input.Changed, "#model-search")
-    def _filter_changed(self) -> None:
-        self._refresh_options()
-
     @on(OptionList.OptionHighlighted, "#model-options")
     def _option_highlighted(self) -> None:
         self._update_entry_buttons()
 
-    @on(Input.Submitted, "#model-search")
     @on(OptionList.OptionSelected, "#model-options")
-    def _activate_option(self, event: Input.Submitted | OptionList.OptionSelected) -> None:
+    def _option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self._activate_current_choice()
+        self._assign_selected()
 
-    def _activate_current_choice(self) -> None:
+    @on(Input.Submitted)
+    def _form_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        if event.input is self.model_input:
+            self.label_input.focus()
+        elif event.input is self.label_input:
+            self.key_input.focus()
+        elif event.input is self.key_input:
+            self.url_input.focus()
+        elif event.input is self.url_input:
+            self._submit_entry()
+
+    def _assign_selected(self) -> None:
         if self._busy:
             return
-        choice = self._selected_choice()
-        if choice is None:
-            return
-        if choice.kind == "add":
-            self._open_form(None, preset_model=choice.model_id)
-        elif choice.kind == "provider" and choice.provider is not None:
-            prefix = choice.provider.prefixes[0] if choice.provider.prefixes else ""
-            self._open_form(None, preset_model=prefix)
-        elif choice.kind == "entry" and choice.entry is not None:
-            self._run_assign(entry_id=choice.entry.id, model=None)
-        elif choice.kind == "custom" and choice.model_id:
-            self._run_assign(entry_id=None, model=choice.model_id)
+        entry = self._selected_entry()
+        if entry is not None:
+            self._run_assign(entry_id=entry.id)
 
     @on(Button.Pressed)
     def _button_pressed(self, event: Button.Pressed) -> None:
@@ -357,33 +363,23 @@ class ModelPanel(Vertical):
             if btn is self.agent_buttons[target]:
                 self.target = target
                 self._sync_view()
+                self._focus_browse_default()
                 return
 
         if btn is self.assign_btn:
-            self._activate_current_choice()
+            self._assign_selected()
         elif btn is self.add_btn:
-            query = self.search.value.strip()
-            preset = query if query and not any(ch.isspace() for ch in query) else ""
-            self._open_form(None, preset_model=preset)
+            self.action_add_entry()
         elif btn is self.edit_btn:
-            choice = self._selected_choice()
-            if choice and choice.kind == "entry" and choice.entry is not None:
-                self._open_form(choice.entry)
+            self.action_edit_entry()
         elif btn is self.delete_btn:
-            choice = self._selected_choice()
-            if choice and choice.kind == "entry" and choice.entry is not None:
-                self._run_delete(choice.entry.id)
+            self.action_delete_entry()
         elif btn is self.save_btn:
-            self._confirming_save = True
-            self.persist_prompt.update(f"Save config to {plain(self.view.config_path)}?")
-            self.persist_bar.display = True
-            self.persist_confirm_btn.focus()
+            self.action_prompt_save()
         elif btn is self.persist_cancel_btn:
-            self._confirming_save = False
-            self.persist_bar.display = False
-            self.search.focus()
+            self.action_cancel_save()
         elif btn is self.persist_confirm_btn:
-            self._run_persist()
+            self.action_confirm_save()
         elif btn is self.done_btn:
             self.post_message(self.Closed(self.view))
         elif btn is self.entry_cancel_btn:
@@ -391,6 +387,51 @@ class ModelPanel(Vertical):
             self._show_browse()
         elif btn is self.entry_save_btn:
             self._submit_entry()
+
+    def action_add_entry(self) -> None:
+        self._open_form(None)
+
+    def action_edit_entry(self) -> None:
+        entry = self._selected_entry()
+        if entry is not None:
+            self._open_form(entry)
+
+    def action_delete_entry(self) -> None:
+        entry = self._selected_entry()
+        if entry is not None:
+            self._run_delete(entry.id)
+
+    def action_prompt_save(self) -> None:
+        self._confirming_save = True
+        self.persist_prompt.update(f"Save to {plain(self.view.config_path)}? (Y/N)")
+        self.persist_bar.display = True
+        self.persist_confirm_btn.focus()
+
+    def action_confirm_save(self) -> None:
+        if self._confirming_save:
+            self._run_persist()
+
+    def action_cancel_save(self) -> None:
+        if self._confirming_save:
+            self._confirming_save = False
+            self.persist_bar.display = False
+            self._focus_browse_default()
+
+    def action_select_target(self, target: AgentTarget) -> None:
+        self.target = target
+        self._sync_view()
+
+    def action_prev_target(self) -> None:
+        order = [t for t, _ in _AGENT_TARGETS]
+        idx = (order.index(self.target) - 1) % len(order)
+        self.target = order[idx]
+        self._sync_view()
+
+    def action_next_target(self) -> None:
+        order = [t for t, _ in _AGENT_TARGETS]
+        idx = (order.index(self.target) + 1) % len(order)
+        self.target = order[idx]
+        self._sync_view()
 
     def _submit_entry(self) -> None:
         selected_roles = tuple(role for role in _AGENT_NAMES if self.role_checks[role].value)
@@ -407,14 +448,12 @@ class ModelPanel(Vertical):
         self._run_save_entry(draft)
 
     @work(exclusive=True, exit_on_error=False)
-    async def _run_assign(self, *, entry_id: str | None, model: str | None) -> None:
+    async def _run_assign(self, *, entry_id: str) -> None:
         self._busy = True
         try:
-            self.view = await self.execution.select_agent_model(
-                self.target, entry_id=entry_id, model=model
-            )
+            self.view = await self.execution.select_agent_model(self.target, entry_id=entry_id)
             self._sync_view()
-            self._set_feedback(f"Updated {self.target} model.")
+            self._set_feedback(f"Assigned to {self.target}.")
         except ExecutionError as exc:
             self._set_feedback(str(exc), is_error=True)
         finally:
@@ -428,7 +467,7 @@ class ModelPanel(Vertical):
             self._editing_id = None
             self._sync_view()
             self._show_browse()
-            self._set_feedback("Saved model entry in session. Click Save to persist to disk.")
+            self._set_feedback("Added in session. Press S to save to disk.")
         except ExecutionError as exc:
             self._set_feedback(str(exc), is_error=True)
         finally:
@@ -440,6 +479,7 @@ class ModelPanel(Vertical):
         try:
             self.view = await self.execution.delete_model_entry(entry_id)
             self._sync_view()
+            self._focus_browse_default()
             self._set_feedback("Deleted model entry.")
         except ExecutionError as exc:
             self._set_feedback(str(exc), is_error=True)
@@ -454,8 +494,8 @@ class ModelPanel(Vertical):
             self._confirming_save = False
             self.persist_bar.display = False
             self._sync_view()
-            self._set_feedback(f"Saved configuration to {self.view.config_path}")
-            self.search.focus()
+            self._set_feedback(f"Saved to {self.view.config_path}")
+            self._focus_browse_default()
         except ExecutionError as exc:
             self._set_feedback(str(exc), is_error=True)
         finally:
@@ -469,17 +509,37 @@ class ModelPanel(Vertical):
             self._show_browse()
             return
         if self._confirming_save:
-            self._confirming_save = False
-            self.persist_bar.display = False
-            self.search.focus()
+            self.action_cancel_save()
             return
         self.post_message(self.Closed(self.view))
 
     def on_key(self, event: Key) -> None:
-        if self.search.has_focus and event.key in {"up", "down"}:
-            event.stop()
-            event.prevent_default()
-            if event.key == "up":
+        if self.browse_box.display and not self._confirming_save and self._visible_entries:
+            if event.key == "up" and not self.options.has_focus:
+                event.stop()
+                event.prevent_default()
+                self.options.focus()
                 self.options.action_cursor_up()
-            else:
+            elif event.key == "down" and not self.options.has_focus:
+                event.stop()
+                event.prevent_default()
+                self.options.focus()
                 self.options.action_cursor_down()
+        elif self.form_container.display and isinstance(self.screen.focused, Input):
+            fields = [self.model_input, self.label_input, self.key_input, self.url_input]
+            if event.key == "down" and self.screen.focused in fields:
+                idx = fields.index(self.screen.focused)
+                if idx + 1 < len(fields):
+                    event.stop()
+                    event.prevent_default()
+                    fields[idx + 1].focus()
+                else:
+                    event.stop()
+                    event.prevent_default()
+                    self.role_checks["planner"].focus()
+            elif event.key == "up" and self.screen.focused in fields:
+                idx = fields.index(self.screen.focused)
+                if idx > 0:
+                    event.stop()
+                    event.prevent_default()
+                    fields[idx - 1].focus()
