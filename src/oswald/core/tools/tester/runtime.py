@@ -289,7 +289,7 @@ def write_test_file(
     try:
         clean = normalize_workspace_rel_path(workspace_root, file_path)
         target = validate_workspace_path(workspace_root, clean)
-    except (OSError, PermissionError) as exc:
+    except (OSError, PermissionError, ValueError) as exc:
         logger.warning("test_tool.security_error", file_path=file_path, error=str(exc))
         return TestEditResult(False, file_path, f"SecurityError: {exc}")
 
