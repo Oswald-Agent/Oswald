@@ -595,6 +595,7 @@ class Orchestrator:
         network_disabled: bool = False,
         stage_timeout: float = 1800,
         progress_interval: float = 10,
+        preflight: Callable[[], None] | None = None,
     ) -> None:
         if stage_timeout <= 0:
             raise ValueError("stage_timeout must be positive")
@@ -609,6 +610,7 @@ class Orchestrator:
         # Validate before allocating a workspace or starting a run.
         RunProgress("", interval=progress_interval)
         self.progress_interval = progress_interval
+        self._preflight = preflight
 
     @staticmethod
     async def read_run(report_dir: Path) -> RunResult:
@@ -907,6 +909,8 @@ class Orchestrator:
                 if require_plan_approval or awaiting_approval
                 else self.network_disabled
             )
+        if self._preflight is not None:
+            await asyncio.to_thread(self._preflight)
         return await self._run(
             request,
             report_dir,
@@ -930,6 +934,8 @@ class Orchestrator:
         report_dir = self.output_dir / uuid4().hex
         await asyncio.to_thread(report_dir.mkdir, parents=True)
         with _own_task(report_dir):
+            if self._preflight is not None:
+                await asyncio.to_thread(self._preflight)
             return await self._run(
                 request,
                 report_dir,

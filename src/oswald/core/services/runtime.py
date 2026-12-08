@@ -89,12 +89,8 @@ def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
     from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
 
     settings = Settings()
-    preflight_check(
-        settings,
-        options,
-        check_llm=isinstance(LiteLLMAdapter, type),
-        check_docker=isinstance(DockerSandboxRuntime, type),
-    )
+    check_llm = isinstance(LiteLLMAdapter, type)
+    check_docker = isinstance(DockerSandboxRuntime, type)
     budget_guard = TokenAndCostBudgetGuard.from_settings(settings)
     client = LiteLLMAdapter(
         api_key=settings.llm_provider_key,
@@ -176,4 +172,10 @@ def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
         network_disabled=options.network_disabled,
         stage_timeout=options.stage_timeout,
         progress_interval=options.progress_interval,
+        preflight=lambda: preflight_check(
+            settings,
+            options,
+            check_llm=check_llm,
+            check_docker=check_docker,
+        ),
     )
