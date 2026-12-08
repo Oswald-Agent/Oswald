@@ -76,3 +76,29 @@ async def test_real_docker_sandbox_lifecycle(tmp_path: Path) -> None:
 
     # Ensure container is purged after context exit
     assert not await runtime.is_running()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not has_docker, reason="Live Docker daemon is not available")
+async def test_sealed_workspace_allows_host_edits_and_scratch(tmp_path: Path) -> None:
+    """The runner sees host edits on a read-only mount and can use scratch files."""
+    source = tmp_path / "test_sample.py"
+    source.write_text("initial")
+    config = SandboxConfig(
+        task_id="int-sealed-workspace",
+        workspace_path=tmp_path,
+        image="python:3.12-slim",
+    )
+    async with DockerSandboxRuntime(config) as runtime:
+        await runtime.seal_workspace()
+        source.write_text("updated by host")
+        result = await runtime.exec_command(
+            ["python", "-c", "from pathlib import Path; print(Path('test_sample.py').read_text())"]
+        )
+        assert result.exit_code == 0
+        assert result.stdout.strip() == "updated by host"
+        denied = await runtime.exec_command(["touch", "test_sample.py"])
+        assert denied.exit_code != 0
+        assert "Read-only file system" in denied.stderr
+        scratch = await runtime.exec_command(["touch", "/tmp/test-cache"])  # noqa: S108
+        assert scratch.exit_code == 0

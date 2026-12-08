@@ -99,6 +99,35 @@ class DependencySpec(BaseModel):
     version: str | None = Field(default=None, description="Optional version constraint")
 
 
+def _canonical_plan_path(value: str) -> str:
+    return PurePosixPath(value.replace("\\", "/")).as_posix()
+
+
+CanonicalPlanPath = Annotated[PlanFilePath, AfterValidator(_canonical_plan_path)]
+
+
+TestOperation = Literal["add", "modify", "delete"]
+
+
+class TestAmendmentApproval(BaseModel):
+    """A human-approved change to verification inputs."""
+
+    __test__ = False
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    path: CanonicalPlanPath
+    operation: TestOperation
+    baseline_sha256: str = Field(pattern=r"^(?:[0-9a-f]{64})?$")
+    reason: str = Field(min_length=1)
+    criterion: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_baseline(self) -> Self:
+        if bool(self.baseline_sha256) == (self.operation == "add"):
+            raise ValueError("A baseline digest is required for modifications and deletions")
+        return self
+
+
 class PlanSpec(BaseArtifact):
     """Planner Agent output artifact (spec.md contract).
 
@@ -118,6 +147,9 @@ class PlanSpec(BaseArtifact):
         default_factory=list,
         description="List of file paths authorized for creation, modification, or deletion",
     )
+    runner_manifest_paths: list[CanonicalPlanPath] = Field(default_factory=list)
+    test_roots: list[CanonicalPlanPath] = Field(default_factory=list)
+    test_amendments: list[TestAmendmentApproval] = Field(default_factory=list)
     tasks: list[TaskItem] = Field(
         default_factory=list,
         description="Ordered sequence of implementation sub-tasks",
@@ -144,6 +176,12 @@ class PlanSpec(BaseArtifact):
     )
 
     def model_post_init(self, __context: object) -> None:
+        paths = [approval.path for approval in self.test_amendments]
+        if len(paths) != len(set(paths)):
+            raise ValueError("Each test amendment needs a unique path")
+        for approval in self.test_amendments:
+            if approval.criterion not in self.acceptance_criteria:
+                raise ValueError("Test amendments must reference a plan acceptance criterion")
         if self.target_files and self.tasks:
             allowed = set(self.target_files)
             for t in self.tasks:
@@ -421,6 +459,18 @@ class CriterionReviewFinding(BaseModel):
     )
 
 
+class TestAmendmentEvidence(BaseModel):
+    """Host-observed change and the comparable original and amended executions."""
+
+    __test__ = False
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    approval: TestAmendmentApproval
+    amended_sha256: str | None
+    original: CommandEvidence | None = None
+    amended: CommandEvidence | None = None
+
+
 class TestResults(BaseArtifact):
     """Tester Agent output artifact (test-results.md contract).
 
@@ -456,6 +506,8 @@ class TestResults(BaseArtifact):
         default=None,
         description="Infrastructure or agent failure; not a correctable test failure",
     )
+    test_amendments: list[TestAmendmentEvidence] = Field(default_factory=list)
+    test_support_files: list[str] = Field(default_factory=list)
     test_files: list[str] = Field(
         default_factory=list,
         description="Test files created, updated, or executed",
