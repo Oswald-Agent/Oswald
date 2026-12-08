@@ -22,6 +22,7 @@
 
 ## Table of Contents
 
+- [Current Repository State](#current-repository-state)
 - [Pipeline Lifecycle](#pipeline-lifecycle)
 - [Tech Stack](#tech-stack)
 - [Quickstart](#quickstart)
@@ -31,6 +32,21 @@
 - [Documentation](#documentation)
 - [Community](#community)
 - [Contributing](#contributing)
+
+---
+
+## Current Repository State
+
+OSWALD is currently focused on the **local CLI and interactive Textual TUI** (`oswald`), running the four-stage **Planner → Coder → Tester → Reviewer** pipeline in an isolated Git worktree with Docker-sandboxed execution.
+
+- **Working today:**
+  - Interactive TUI (`oswald`) and headless CLI (`oswald "Your request"` + `oswald continue <task-id> --approve <approval-token>`).
+  - Plan approval checkpoints before execution (**Approve and run**, **Review later**, **Cancel run**, and `/resume`).
+  - Task-wide token/cost budget enforcement across continuations.
+  - Per-criterion verification outcomes and structured review findings.
+  - OpenTelemetry instrumentation and structured logging.
+- **In progress / planned:**
+  - The FastAPI + Taskiq + PostgreSQL + Redis service layer (`docs/architecture.md`) is scaffolded in `docker-compose.yml`, but is **not required** for local CLI runs.
 
 ---
 
@@ -78,12 +94,34 @@ For the local async agent pipeline and verification commands, see [Running the m
 - [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
 - Docker & Docker Compose
 
-### 1. Clone & Setup
+### 1. Clone & Global Install
 
 ```bash
 git clone https://github.com/Oswald-Agent/Oswald.git
 cd Oswald
+```
 
+Run the global installer to install `oswald` on your `PATH`, initialize `.env` from `.env.example` (if missing), and verify Docker:
+
+**Windows (PowerShell):**
+
+```powershell
+.\scripts\install.ps1
+# Or for editable development install:
+.\scripts\install.ps1 -Editable
+```
+
+**Linux / macOS (Bash):**
+
+```bash
+./scripts/install.sh
+# Or for editable development install:
+./scripts/install.sh --editable
+```
+
+For local-only development without global install:
+
+```bash
 # Copy environment template
 cp .env.example .env
 
