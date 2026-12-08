@@ -8,7 +8,12 @@ import litellm
 import pytest
 from litellm.exceptions import APIError, RateLimitError
 
-from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
+from oswald.core.llm.adapters.litellm_adapter import (
+    LiteLLMAdapter,
+    ModelEndpoint,
+    RetryConfig,
+    redact_secrets,
+)
 from oswald.core.llm.exceptions import LLMProviderError, LLMRateLimitError
 from oswald.core.llm.types import (
     LLMRequest,
@@ -792,3 +797,67 @@ async def test_litellm_adapter_retries_on_400_temperature_error_and_caches(
     resp2 = await adapter.complete(req)
     assert resp2.content == "recovered"
     assert calls == [0.2, 1.0, 1.0]
+
+
+async def test_litellm_adapter_per_model_and_scoped_endpoints_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify per-model endpoints, scoped clients, and secret redaction on errors."""
+    mock_acompletion = AsyncMock(return_value=_make_dummy_response())
+    monkeypatch.setattr(litellm, "acompletion", mock_acompletion)
+
+    adapter = LiteLLMAdapter(
+        api_key="your-llm-provider-key-here",
+        api_base=None,
+        model_endpoints={
+            "openai/gpt-4o": ModelEndpoint(
+                api_key="sk-gpt4o-secret",
+                api_base="https://openai-proxy.local/v1",
+            ),
+            "ollama/qwen3.5:9b": ModelEndpoint(
+                api_key=None,
+                api_base="http://localhost:11434",
+            ),
+        },
+        retry_config=RetryConfig(max_retries=0),
+    )
+
+    await adapter.complete(
+        LLMRequest(model="openai/gpt-4o", messages=[Message(role=Role.USER, content="Hi")])
+    )
+    assert mock_acompletion.call_args.kwargs["api_key"] == "sk-gpt4o-secret"
+    assert mock_acompletion.call_args.kwargs["api_base"] == "https://openai-proxy.local/v1"
+
+    await adapter.complete(
+        LLMRequest(model="ollama/qwen3.5:9b", messages=[Message(role=Role.USER, content="Hi")])
+    )
+    assert "api_key" not in mock_acompletion.call_args.kwargs
+    assert mock_acompletion.call_args.kwargs["api_base"] == "http://localhost:11434"
+
+    scoped = adapter.for_endpoint(
+        ModelEndpoint(api_key="sk-scoped-secret", api_base="https://scoped.local/v1")
+    )
+    await scoped.complete(
+        LLMRequest(model="openai/gpt-4o", messages=[Message(role=Role.USER, content="Hi")])
+    )
+    assert mock_acompletion.call_args.kwargs["api_key"] == "sk-scoped-secret"
+    assert mock_acompletion.call_args.kwargs["api_base"] == "https://scoped.local/v1"
+
+    async def failing_acompletion(**kwargs: Any) -> SimpleNamespace:
+        raise APIError(
+            message="Auth failed for key sk-scoped-secret",
+            llm_provider="openai",
+            model=kwargs["model"],
+            status_code=401,
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", failing_acompletion)
+    with pytest.raises(LLMProviderError) as exc_info:
+        await scoped.complete(
+            LLMRequest(model="openai/gpt-4o", messages=[Message(role=Role.USER, content="Hi")])
+        )
+    assert "sk-scoped-secret" not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+    assert (
+        redact_secrets("leak sk-a and sk-b", ["sk-a", "sk-b"]) == "leak [REDACTED] and [REDACTED]"
+    )

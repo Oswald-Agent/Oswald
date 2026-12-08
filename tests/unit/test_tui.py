@@ -11,21 +11,29 @@ from textual.widgets import Button, Input, Static
 
 from oswald.cli.tui.app import OswaldApp
 from oswald.cli.tui.clarification import QuestionPanel
+from oswald.cli.tui.models import ModelPanel
 from oswald.cli.tui.plan import PlanReviewScreen
 from oswald.cli.tui.resume import RunPicker
 from oswald.cli.tui.review import ReviewScreen
 from oswald.core.services.interactive import (
+    AgentModelState,
+    AgentName,
+    AgentTarget,
     Answer,
     AttemptProgress,
     Clarification,
+    ConfiguredModel,
     ExecutionError,
     LogEvent,
+    ModelConfigView,
+    ModelEntryInput,
     Outcome,
     PatchReview,
     PlanReview,
     PlanStep,
     ProgressSink,
     Project,
+    ProviderInfo,
     ReviewFile,
     RunState,
     SavedRun,
@@ -58,6 +66,27 @@ class FakeExecution:
         self.run_logs: tuple[LogEvent, ...] = ()
         self.outcome = Outcome("Succeeded", "report.json", "final.patch")
         self.resume_outcome = Outcome("Awaiting clarification", clarification=QUESTIONS)
+        self.providers_ready = True
+        self.has_unsaved_models = False
+        self.persisted_count = 0
+        self.saved_entry_inputs: list[ModelEntryInput] = []
+        self.model_entries: list[ConfiguredModel] = [
+            ConfiguredModel(
+                id="gemini-flash",
+                label="Gemini Flash",
+                model="gemini/gemini-2.0-flash",
+                provider="gemini",
+                base_url=None,
+                masked_key="••••1234",
+                has_key=True,
+            )
+        ]
+        self.agent_assignments: dict[AgentName, tuple[str | None, str]] = {
+            "planner": ("gemini-flash", "gemini/gemini-2.0-flash"),
+            "coder": ("gemini-flash", "gemini/gemini-2.0-flash"),
+            "tester": ("gemini-flash", "gemini/gemini-2.0-flash"),
+            "reviewer": ("gemini-flash", "gemini/gemini-2.0-flash"),
+        }
         self.saved_runs: tuple[SavedRun, ...] = (
             SavedRun(
                 "internal",
@@ -145,6 +174,108 @@ class FakeExecution:
     async def complete_review(self, run_id: str, decisions: tuple[bool, ...]) -> None:
         self.review_calls.append((run_id, decisions))
         await self.review_release.wait()
+
+    def _view(self) -> ModelConfigView:
+        return ModelConfigView(
+            entries=tuple(self.model_entries),
+            providers=(
+                ProviderInfo("gemini", ("gemini/",), "GEMINI_API_KEY", True),
+                ProviderInfo("openai", ("openai/", "gpt-"), "OPENAI_API_KEY", False),
+                ProviderInfo("ollama", ("ollama/",), None, False),
+            ),
+            agents=tuple(
+                AgentModelState(
+                    role=role,
+                    entry_id=self.agent_assignments[role][0],
+                    model=self.agent_assignments[role][1],
+                    configured=self.providers_ready,
+                )
+                for role in ("planner", "coder", "tester", "reviewer")
+            ),
+            providers_ready=self.providers_ready,
+            config_path="~/.config/oswald/models.json",
+            has_unsaved_changes=self.has_unsaved_models,
+        )
+
+    async def model_state(self) -> ModelConfigView:
+        return self._view()
+
+    async def save_model_entry(self, entry: ModelEntryInput) -> ModelConfigView:
+        self.saved_entry_inputs.append(entry)
+        model = entry.model.strip()
+        if not model:
+            raise ExecutionError("Model identifier must not be empty.")
+        base_url = (entry.base_url or "").strip() or None
+        if base_url and not base_url.startswith(("http://", "https://")):
+            raise ExecutionError("Provider URL must be a valid http:// or https:// URL.")
+        entry_id = entry.id or f"entry-{len(self.model_entries) + 1}"
+        existing = next((item for item in self.model_entries if item.id == entry_id), None)
+        if entry.api_key is None:
+            has_key = existing.has_key if existing else False
+            masked = existing.masked_key if existing else ""
+        else:
+            key = entry.api_key.strip()
+            has_key = bool(key)
+            masked = f"••••{key[-4:]}" if len(key) > 4 else ("••••" if key else "")
+        updated = ConfiguredModel(
+            id=entry_id,
+            label=entry.label.strip() or model,
+            model=model,
+            provider=model.split("/", 1)[0] if "/" in model else "default",
+            base_url=base_url,
+            masked_key=masked,
+            has_key=has_key,
+        )
+        self.model_entries = [
+            updated if item.id == entry_id else item for item in self.model_entries
+        ]
+        if existing is None:
+            self.model_entries.append(updated)
+        roles: tuple[AgentName, ...] = (
+            ("planner", "coder", "tester", "reviewer")
+            if "all" in entry.targets
+            else tuple(t for t in entry.targets if t != "all")
+        )
+        for role in roles:
+            self.agent_assignments[role] = (entry_id, model)
+        self.has_unsaved_models = True
+        self.providers_ready = True
+        return self._view()
+
+    async def delete_model_entry(self, entry_id: str) -> ModelConfigView:
+        self.model_entries = [item for item in self.model_entries if item.id != entry_id]
+        for role, (bound_id, model) in list(self.agent_assignments.items()):
+            if bound_id == entry_id:
+                self.agent_assignments[role] = (None, model)
+        self.has_unsaved_models = True
+        return self._view()
+
+    async def select_agent_model(
+        self,
+        target: AgentTarget,
+        *,
+        entry_id: str | None = None,
+        model: str | None = None,
+    ) -> ModelConfigView:
+        roles: tuple[AgentName, ...] = (
+            ("planner", "coder", "tester", "reviewer") if target == "all" else (target,)
+        )
+        if entry_id is not None:
+            found = next((item for item in self.model_entries if item.id == entry_id), None)
+            if found is None:
+                raise ExecutionError("Missing entry")
+            for role in roles:
+                self.agent_assignments[role] = (found.id, found.model)
+        elif model is not None:
+            for role in roles:
+                self.agent_assignments[role] = (None, model.strip())
+        self.has_unsaved_models = True
+        return self._view()
+
+    async def persist_models(self) -> ModelConfigView:
+        self.persisted_count += 1
+        self.has_unsaved_models = False
+        return self._view()
 
 
 async def _type_request(app: OswaldApp, pilot: Pilot[None], request: str) -> None:
@@ -359,7 +490,7 @@ async def test_slash_picker_keyboard_and_search() -> None:
     app = OswaldApp(fake)
     async with app.run_test() as pilot:
         await pilot.press("slash")
-        assert app.composer.suggestions.option_count == 4
+        assert app.composer.suggestions.option_count == 6
         await pilot.press("down", "enter")
         assert app.composer.prompt.text == "/help"
         await pilot.press("enter")
@@ -965,3 +1096,129 @@ async def test_clear_command_and_run_picker_empty_hints() -> None:
         await pilot.pause()
         assert isinstance(app.screen, RunPicker)
         assert "No saved runs found" in str(app.screen.detail.content)
+
+
+async def test_missing_provider_blocks_submit_and_preserves_draft() -> None:
+    fake = FakeExecution()
+    fake.providers_ready = False
+    app = OswaldApp(fake)
+    async with app.run_test(size=(70, 20)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "!" in str(app.status_line.content)
+        await _type_request(app, pilot, "Implement feature X")
+        assert fake.requests == []
+        assert app.composer.prompt.text == "Implement feature X"
+        assert "No LLM provider is set" in _log(app)
+
+
+async def test_model_panel_bottom_popup_multiple_keys_urls_and_per_agent_routing() -> None:
+    fake = FakeExecution()
+    app = OswaldApp(fake)
+    async with app.run_test(size=(72, 24)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        app.composer.prompt.load_text("Draft task in progress")
+        await pilot.press("ctrl+m")
+        await pilot.pause()
+
+        panel = app.query_one(ModelPanel)
+        assert not app.composer.display
+        assert app.log_view.display
+
+        # Add first custom model with masked key and custom URL for Coder
+        await pilot.click("#model-target-coder")
+        await pilot.click("#model-add")
+        await pilot.pause()
+        assert panel.key_input.password is True
+
+        panel.model_input.value = "openai/gpt-4o"
+        panel.label_input.value = "Work OpenAI"
+        panel.key_input.value = "sk-secret-openai-9999"
+        panel.url_input.value = "https://proxy.example.com/v1"
+        await pilot.click("#entry-save")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert fake.agent_assignments["coder"] == ("entry-2", "openai/gpt-4o")
+        assert fake.agent_assignments["planner"] == ("gemini-flash", "gemini/gemini-2.0-flash")
+        assert "sk-secret-openai-9999" not in _log(app)
+        assert "••••9999" in str(panel.options.get_option_at_index(1).prompt)
+
+        # Validation rejects invalid URL without closing form
+        await pilot.click("#model-target-reviewer")
+        await pilot.click("#model-add")
+        await pilot.pause()
+        panel.model_input.value = "ollama/qwen3.5:9b"
+        panel.url_input.value = "ftp://bad-url"
+        await pilot.click("#entry-save")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert panel.form_container.display
+        assert "http://" in str(panel.feedback.content)
+
+        # Fix URL, save local model without API key for Reviewer
+        panel.url_input.value = "http://localhost:11434/v1"
+        await pilot.click("#entry-save")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert fake.agent_assignments["reviewer"] == ("entry-3", "ollama/qwen3.5:9b")
+
+        # Save to disk requires confirmation
+        await pilot.click("#model-save")
+        await pilot.pause()
+        assert panel.persist_bar.display
+        assert fake.persisted_count == 0
+        await pilot.click("#model-persist-yes")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert fake.persisted_count == 1
+        assert not panel.persist_bar.display
+
+        # Close panel preserves draft and updates status bar to show multi-model count
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.query(ModelPanel)
+        assert app.composer.display
+        assert app.composer.prompt.text == "Draft task in progress"
+        assert "3 models" in str(app.status_line.content)
+        assert "sk-secret-openai-9999" not in str(app.status_line.content)
+
+
+async def test_slash_model_and_api_commands_and_narrow_layout() -> None:
+    fake = FakeExecution()
+    app = OswaldApp(fake)
+    async with app.run_test(size=(48, 17)) as pilot:
+        await app.workers.wait_for_complete()
+        await _type_request(app, pilot, "/api")
+        panel = app.query_one(ModelPanel)
+        assert panel.form_container.display
+        await pilot.press("escape")
+        await pilot.pause()
+        assert panel.browse_box.display
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.query(ModelPanel)
+
+        await _type_request(app, pilot, "/model")
+        panel = app.query_one(ModelPanel)
+        assert panel.browse_box.display
+        actions = panel.query_one("#model-actions")
+        for button in actions.query(Button):
+            assert button.region.right <= actions.region.right
+
+        # Assign custom model string directly from filter input
+        panel.search.focus()
+        panel.search.value = "anthropic/claude-3-5-sonnet-20241022"
+        await pilot.pause()
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert fake.agent_assignments["planner"] == (
+            None,
+            "anthropic/claude-3-5-sonnet-20241022",
+        )
+
+        await pilot.click("#model-done")
+        await pilot.pause()
+        assert "claude-3-5-sonnet" in str(app.status_line.content)

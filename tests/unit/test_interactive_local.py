@@ -9,16 +9,21 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from typing import Never
+from typing import Any, Never, cast
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 import structlog
 from filelock import FileLock
+from pydantic_settings import SettingsConfigDict
 
 from oswald.cli.tui.app import OswaldApp
 from oswald.cli.tui.review import ReviewScreen
+from oswald.config import Settings
+from oswald.core.agents.coder import CoderAgent
+from oswald.core.agents.reviewer import ReviewerAgent
+from oswald.core.agents.tester import TesterAgent
 from oswald.core.artifacts.models import PlanSpec
 from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.llm.types import LLMRequest, LLMResponse
@@ -28,12 +33,13 @@ from oswald.core.services.interactive import (
     AttemptProgress,
     ExecutionError,
     LogEvent,
+    ModelEntryInput,
     Outcome,
     Project,
 )
 from oswald.core.services.local import LocalExecution
 from oswald.core.services.progress import publish_progress
-from oswald.core.services.runtime import RuntimeOptions
+from oswald.core.services.runtime import RuntimeOptions, build_orchestrator
 from oswald.core.vcs.folder import create_folder_baseline, private_git_env
 from oswald.core.vcs.worktree import WorktreeManager
 
@@ -457,7 +463,10 @@ async def test_review_mixed_application_preserves_index_and_artifacts(checkout: 
         await execution.complete_review(review.run_id, (True, False, True, False))
 
 
-async def test_review_conflict_leaves_every_file_unchanged_and_can_retry(checkout: Path) -> None:
+async def test_review_conflict_leaves_every_file_unchanged_and_can_retry(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER_KEY", "test-key")
     for name in ("a.py", "b.py"):
         (checkout / name).write_text("original\n")
     git(checkout, "add", ".")
@@ -635,3 +644,121 @@ async def test_review_reports_structural_dependencies_and_allows_rejecting_every
     assert artifact.read_bytes() == patch
     with pytest.raises(ExecutionError, match="already complete"):
         await execution.complete_review(outcome.review.run_id, (False, False))
+
+
+async def test_local_execution_model_crud_persistence_and_orchestrator_wiring(
+    checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify LocalExecution manages multiple model keys/URLs, masks secrets, and wires agents."""
+    for env in (
+        "LLM_PROVIDER_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "NVIDIA_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "SUBQ_API_KEY",
+        "LLM_BASE_URL",
+    ):
+        monkeypatch.delenv(env, raising=False)
+
+    monkeypatch.setattr(Settings, "model_config", SettingsConfigDict(env_file=None, extra="ignore"))
+    models_file = tmp_path / "config" / "models.json"
+    execution = LocalExecution(
+        RuntimeOptions(checkout, tmp_path / "runs"),
+        settings=Settings(),
+        models_path=models_file,
+    )
+
+    initial = await execution.model_state()
+    assert not initial.providers_ready
+    assert not initial.has_unsaved_changes
+
+    with pytest.raises(ExecutionError, match="Model identifier"):
+        await execution.save_model_entry(ModelEntryInput(None, "Bad", "   ", "sk-1", None))
+    with pytest.raises(ExecutionError, match="http://"):
+        await execution.save_model_entry(
+            ModelEntryInput(None, "Bad URL", "openai/gpt-4o", "sk-1", "ftp://invalid")
+        )
+
+    after_first = await execution.save_model_entry(
+        ModelEntryInput(
+            id=None,
+            label="Work OpenAI",
+            model="openai/gpt-4o",
+            api_key="sk-work-openai-1234",
+            base_url="https://proxy.example.com/v1",
+            targets=("planner", "coder"),
+        )
+    )
+    assert after_first.has_unsaved_changes
+    assert not after_first.providers_ready  # tester & reviewer still lack credentials
+    assert after_first.entries[0].masked_key == "••••1234"
+    assert "sk-work-openai-1234" not in str(after_first)
+
+    after_second = await execution.save_model_entry(
+        ModelEntryInput(
+            id=None,
+            label="Local Ollama",
+            model="ollama/qwen3.5:9b",
+            api_key="",
+            base_url="http://localhost:11434",
+            targets=("tester", "reviewer"),
+        )
+    )
+    assert after_second.providers_ready
+
+    # Edit preserves key when api_key=None
+    first_id = after_second.entries[0].id
+    after_edit = await execution.save_model_entry(
+        ModelEntryInput(
+            id=first_id,
+            label="Work OpenAI Renamed",
+            model="openai/gpt-4o",
+            api_key=None,
+            base_url="https://proxy.example.com/v1",
+            targets=("planner", "coder"),
+        )
+    )
+    assert after_edit.entries[0].label == "Work OpenAI Renamed"
+    assert after_edit.entries[0].masked_key == "••••1234"
+
+    persisted = await execution.persist_models()
+    assert not persisted.has_unsaved_changes
+    assert models_file.is_file()
+
+    # Build orchestrator with persisted config and verify per-agent model wiring
+    reloaded = LocalExecution(
+        RuntimeOptions(checkout, tmp_path / "runs"),
+        settings=Settings(),
+        models_path=models_file,
+    )
+    reloaded_state = await reloaded.model_state()
+    assert reloaded_state.providers_ready
+    assert {a.role: a.model for a in reloaded_state.agents} == {
+        "planner": "openai/gpt-4o",
+        "coder": "openai/gpt-4o",
+        "tester": "ollama/qwen3.5:9b",
+        "reviewer": "ollama/qwen3.5:9b",
+    }
+
+    orch = build_orchestrator(
+        RuntimeOptions(
+            checkout,
+            tmp_path / "runs",
+            settings=reloaded._settings,
+            user_models=reloaded._user_models,
+        )
+    )
+    agents = orch.agents(checkout, cast(Any, object()), cast(Any, object()))
+    assert isinstance(agents.coder, CoderAgent)
+    assert isinstance(agents.tester, TesterAgent)
+    assert isinstance(agents.reviewer, ReviewerAgent)
+    assert agents.coder.model == "openai/gpt-4o"
+    assert agents.tester.model == "ollama/qwen3.5:9b"
+    assert agents.reviewer.model == "ollama/qwen3.5:9b"
+
+    # Deleting an entry unbinds its agents
+    after_delete = await reloaded.delete_model_entry(first_id)
+    assert not after_delete.providers_ready
