@@ -3,6 +3,8 @@
 import asyncio
 import importlib
 import json
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -18,7 +20,9 @@ from oswald.core.artifacts.storage import FileSystemArtifactStore
 from oswald.core.orchestrator.pipeline import Agent, Agents, Orchestrator, PlannerInput
 from oswald.core.orchestrator.planner import PlannerAdapter
 from oswald.core.sandbox import DockerSandboxRuntime
+from oswald.core.sandbox.exceptions import SandboxError
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.services.interactive import ExecutionError
 from oswald.core.vcs.workspace import WorkspaceDiff
 
 
@@ -52,10 +56,54 @@ class RuntimeOptions:
     planner: str | None = None
 
 
+def preflight_check(settings: Settings, options: RuntimeOptions) -> None:
+    """Validate LLM credentials and Docker daemon availability before running any agent."""
+    models = (
+        settings.planner_model,
+        settings.coder_model,
+        settings.tester_model,
+        settings.reviewer_model,
+    )
+    uses_local_model = bool(settings.llm_base_url) or all(
+        m.startswith("ollama") for m in models
+    )
+    if not (options.plan or options.planner or uses_local_model):
+        has_provider_key = any(
+            bool(v and v.strip()) for v in settings.provider_api_keys().values()
+        )
+        default_key = settings.llm_provider_key.strip()
+        if not has_provider_key and default_key in {"", "your-llm-provider-key-here"}:
+            raise ExecutionError(
+                "No LLM API key configured (LLM_PROVIDER_KEY is still the default placeholder). "
+                "Set LLM_PROVIDER_KEY or a provider-specific key (e.g. GEMINI_API_KEY, "
+                "OPENAI_API_KEY, ANTHROPIC_API_KEY, GROQ_API_KEY, DEEPSEEK_API_KEY, NVIDIA_API_KEY)."
+            )
+
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise SandboxError(
+            "Docker CLI ('docker') not found on PATH. Install and start Docker before running Oswald."
+        )
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [docker_bin, "info"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SandboxError(f"Failed to check Docker daemon availability: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raise SandboxError(f"Docker daemon is not reachable: {detail}")
+
+
 def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
     from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
 
     settings = Settings()
+    preflight_check(settings, options)
     budget_guard = TokenAndCostBudgetGuard.from_settings(settings)
     client = LiteLLMAdapter(
         api_key=settings.llm_provider_key,

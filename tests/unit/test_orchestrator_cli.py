@@ -19,6 +19,12 @@ from oswald.core.services.runtime import SavedPlanPlanner
 from oswald.core.vcs.workspace import FakeWorkspaceDiff
 
 
+@pytest.fixture(autouse=True)
+def _bypass_preflight_in_cli_unit_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub preflight_check in CLI composition tests that run without Docker or API keys."""
+    monkeypatch.setattr("oswald.core.services.runtime.preflight_check", lambda *a, **kw: None)
+
+
 def test_cli_defaults_to_real_planner(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["oswald", "Do something"])
     with patch("oswald.cli.__main__.run", new_callable=AsyncMock, return_value=0) as execute:
