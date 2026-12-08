@@ -1246,6 +1246,13 @@ async def test_slash_model_and_api_commands_and_narrow_layout() -> None:
         await pilot.pause()
         assert panel.empty_label.display
         await pilot.click("#model-done")
-        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not app.query(ModelPanel)
+        assert fake.persisted_count == 1
+
+        # Focusing Done and pressing Enter also closes immediately
+        await _type_request(app, pilot, "/model")
+        app.query_one(ModelPanel).done_btn.focus()
+        await pilot.press("enter")
         await pilot.pause()
         assert not app.query(ModelPanel)
