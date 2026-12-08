@@ -13,6 +13,7 @@ from typing import Any, Never
 from pydantic import ValidationError
 from structlog.typing import EventDict
 
+from oswald.config import load_user_model_config
 from oswald.core.artifacts.storage import FileSystemArtifactStore
 from oswald.core.orchestrator.pipeline import (
     CheckpointRecoveryError,
@@ -41,6 +42,9 @@ def _options(args: argparse.Namespace) -> RuntimeOptions:
         progress_interval=getattr(args, "progress_interval", 10),
         plan=args.plan,
         planner=args.planner,
+        user_models=load_user_model_config()
+        if getattr(args, "request", None) is not None
+        else None,
     )
 
 

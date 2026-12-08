@@ -1,12 +1,18 @@
 """Application configuration settings."""
 
+import os
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 if TYPE_CHECKING:
     from oswald.core.llm.adapters.providers import ProviderProfile
+
+DEFAULT_PLACEHOLDER_KEY = "your-llm-provider-key-here"
+AGENT_ROLES: tuple[str, ...] = ("planner", "coder", "tester", "reviewer")
 
 
 class Settings(BaseSettings):
@@ -14,16 +20,22 @@ class Settings(BaseSettings):
 
     # LLM provider configuration
     llm_provider_key: str = Field(
-        default="your-llm-provider-key-here",
+        default=DEFAULT_PLACEHOLDER_KEY,
         validation_alias="LLM_PROVIDER_KEY",
         description="API key for the configured LLM provider",
+        repr=False,
     )
-    gemini_api_key: str | None = Field(default=None, validation_alias="GEMINI_API_KEY")
-    groq_api_key: str | None = Field(default=None, validation_alias="GROQ_API_KEY")
-    nvidia_api_key: str | None = Field(default=None, validation_alias="NVIDIA_API_KEY")
-    deepseek_api_key: str | None = Field(default=None, validation_alias="DEEPSEEK_API_KEY")
-    openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY")
-    anthropic_api_key: str | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
+    gemini_api_key: str | None = Field(default=None, validation_alias="GEMINI_API_KEY", repr=False)
+    groq_api_key: str | None = Field(default=None, validation_alias="GROQ_API_KEY", repr=False)
+    nvidia_api_key: str | None = Field(default=None, validation_alias="NVIDIA_API_KEY", repr=False)
+    deepseek_api_key: str | None = Field(
+        default=None, validation_alias="DEEPSEEK_API_KEY", repr=False
+    )
+    openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY", repr=False)
+    anthropic_api_key: str | None = Field(
+        default=None, validation_alias="ANTHROPIC_API_KEY", repr=False
+    )
+    subq_api_key: str | None = Field(default=None, validation_alias="SUBQ_API_KEY", repr=False)
     llm_base_url: str | None = Field(
         default=None,
         validation_alias="LLM_BASE_URL",
@@ -228,5 +240,89 @@ class Settings(BaseSettings):
             "DEEPSEEK_API_KEY": self.deepseek_api_key,
             "OPENAI_API_KEY": self.openai_api_key,
             "ANTHROPIC_API_KEY": self.anthropic_api_key,
+            "SUBQ_API_KEY": self.subq_api_key,
         }
         return {k: v for k, v in mapping.items() if v}
+
+    def known_secrets(self, user_models: "UserModelConfig | None" = None) -> tuple[str, ...]:
+        """Collect all configured non-placeholder secrets for error redaction."""
+        secrets = [
+            value
+            for value in (self.llm_provider_key, *self.provider_api_keys().values())
+            if value and value != DEFAULT_PLACEHOLDER_KEY
+        ]
+        if user_models is not None:
+            secrets.extend(entry.api_key for entry in user_models.entries if entry.api_key)
+        return tuple(dict.fromkeys(secrets))
+
+
+class ModelEndpointConfig(BaseModel):
+    """A user-configured model entry with optional API key and provider base URL."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1)
+    label: str = ""
+    model: str = Field(min_length=1)
+    api_key: str | None = Field(default=None, repr=False)
+    base_url: str | None = None
+
+
+class UserModelConfig(BaseModel):
+    """Persisted user catalog of model endpoints and per-agent assignments."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entries: list[ModelEndpointConfig] = Field(default_factory=list)
+    agent_entries: dict[str, str] = Field(default_factory=dict)
+    agent_models: dict[str, str] = Field(default_factory=dict)
+
+
+def mask_secret(value: str | None) -> str:
+    """Return a masked display representation of an API key."""
+    if not value:
+        return ""
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    if len(stripped) <= 4:
+        return "****"
+    return f"****{stripped[-4:]}"
+
+
+def user_models_config_path() -> Path:
+    """Return the path to the persisted user model configuration JSON file."""
+    override = os.getenv("OSWALD_MODELS_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.getenv("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "oswald" / "models.json"
+
+
+def load_user_model_config(path: Path | None = None) -> UserModelConfig:
+    """Load persisted user model configuration, or return an empty config if absent."""
+    target = path or user_models_config_path()
+    if not target.is_file():
+        return UserModelConfig()
+    raw = target.read_text(encoding="utf-8")
+    return UserModelConfig.model_validate_json(raw)
+
+
+def save_user_model_config(config: UserModelConfig, path: Path | None = None) -> Path:
+    """Atomically write user model configuration with owner-only permissions."""
+    target = path or user_models_config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = config.model_dump_json(indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".models.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        if os.name == "posix":
+            tmp_path.chmod(0o600)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target

@@ -1,6 +1,7 @@
 """Root pytest configuration and shared fixtures."""
 
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
@@ -15,7 +16,7 @@ def sample_fixture() -> str:
 
 
 @pytest.fixture(autouse=True)
-def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+def isolated_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep repository checks independent of a developer's live API configuration."""
     from oswald.config import Settings
 
@@ -23,6 +24,7 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     for field in Settings.model_fields.values():
         if isinstance(field.validation_alias, str):
             monkeypatch.delenv(field.validation_alias, raising=False)
+    monkeypatch.setenv("OSWALD_MODELS_CONFIG", str(tmp_path / "oswald-models.json"))
 
 
 @pytest.fixture(autouse=True)

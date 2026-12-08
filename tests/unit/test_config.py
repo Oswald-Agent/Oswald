@@ -1,9 +1,20 @@
 """Unit tests for configuration and settings."""
 
+import os
+from pathlib import Path
+
 import pytest
 from pydantic_settings import SettingsConfigDict
 
-from oswald.config import Settings
+from oswald.config import (
+    ModelEndpointConfig,
+    Settings,
+    UserModelConfig,
+    load_user_model_config,
+    mask_secret,
+    save_user_model_config,
+    user_models_config_path,
+)
 
 
 def test_default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -48,3 +59,38 @@ def test_settings_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.database_url == "postgresql+asyncpg://user:pass@db:5432/testdb"
     assert settings.redis_url == "redis://queue:6379/1"
     assert settings.log_level == "DEBUG"
+
+
+def test_user_model_config_persistence_and_secret_masking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify UserModelConfig round-trip persistence, 0o600 permissions, and secret masking."""
+    config_file = tmp_path / "oswald" / "models.json"
+    monkeypatch.setenv("OSWALD_MODELS_CONFIG", str(config_file))
+    assert user_models_config_path() == config_file
+    assert load_user_model_config() == UserModelConfig()
+
+    cfg = UserModelConfig(
+        entries=[
+            ModelEndpointConfig(
+                id="work-openai",
+                label="Work OpenAI",
+                model="openai/gpt-4o",
+                api_key="sk-secret-value-1234",
+                base_url="https://proxy.example.com/v1",
+            )
+        ],
+        agent_entries={"coder": "work-openai"},
+        agent_models={"planner": "anthropic/claude-3-5-sonnet-20241022"},
+    )
+    assert "sk-secret-value-1234" not in repr(cfg)
+    saved_path = save_user_model_config(cfg)
+    assert saved_path == config_file
+    if os.name == "posix":
+        assert (saved_path.stat().st_mode & 0o777) == 0o600
+
+    reloaded = load_user_model_config()
+    assert reloaded == cfg
+    assert mask_secret("sk-secret-value-1234") == "****1234"
+    assert mask_secret("abcd") == "****"
+    assert mask_secret(None) == ""

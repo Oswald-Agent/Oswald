@@ -8,7 +8,12 @@ Forbidden imports:
 """
 
 from oswald.config import Settings
-from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
+from oswald.core.llm.adapters.litellm_adapter import (
+    LiteLLMAdapter,
+    ModelEndpoint,
+    RetryConfig,
+    redact_secrets,
+)
 from oswald.core.llm.exceptions import (
     LLMError,
     LLMProviderError,
@@ -57,10 +62,12 @@ __all__ = [
     "LLMRequest",
     "LLMResponse",
     "Message",
+    "ModelEndpoint",
     "Role",
     "StopReason",
     "TokenUsage",
     "ToolCall",
     "ToolDefinition",
     "create_llm_client",
+    "redact_secrets",
 ]

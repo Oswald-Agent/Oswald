@@ -3,19 +3,33 @@
 import asyncio
 import hashlib
 import json
+import os
 import re
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
-from uuid import UUID
+from typing import Literal, cast
+from urllib.parse import urlparse
+from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 from structlog.typing import EventDict
 
+from oswald.config import (
+    AGENT_ROLES,
+    ModelEndpointConfig,
+    Settings,
+    UserModelConfig,
+    load_user_model_config,
+    mask_secret,
+    save_user_model_config,
+    user_models_config_path,
+)
 from oswald.core.artifacts.storage import FileSystemArtifactStore
+from oswald.core.llm.adapters import redact_secrets
+from oswald.core.llm.adapters.providers import list_provider_profiles, resolve_provider_profile
 from oswald.core.orchestrator.pipeline import (
     CheckpointRecoveryError,
     Orchestrator,
@@ -27,22 +41,29 @@ from oswald.core.orchestrator.pipeline import (
     pending_plan,
 )
 from oswald.core.services.interactive import (
+    AgentModelState,
+    AgentName,
+    AgentTarget,
     Answer,
     Clarification,
+    ConfiguredModel,
     ExecutionError,
+    ModelConfigView,
+    ModelEntryInput,
     Outcome,
     PatchReview,
     PlanReview,
     PlanStep,
     ProgressSink,
     Project,
+    ProviderInfo,
     ReviewFile,
     RunState,
     SavedRun,
     Workspace,
 )
 from oswald.core.services.progress import publish_progress
-from oswald.core.services.runtime import RuntimeOptions, build_orchestrator
+from oswald.core.services.runtime import RuntimeOptions, build_orchestrator, resolve_agent_configs
 from oswald.core.vcs.exceptions import GitUnavailableError, WorktreeError
 from oswald.core.vcs.folder import folder_baseline, folder_paths
 from oswald.core.vcs.patch import FilePatch, PatchError, apply_selected, parse_patch, validate_patch
@@ -73,17 +94,250 @@ class _PreparedReview:
     digest: bytes
 
 
+def _validate_model_id(raw: str) -> str:
+    model = raw.strip()
+    if not model:
+        raise ExecutionError("Model identifier must not be empty.")
+    if any(ch.isspace() or ord(ch) < 32 for ch in model):
+        raise ExecutionError("Model identifier must not contain spaces or control characters.")
+    return model
+
+
+def _validate_base_url(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    url = raw.strip()
+    if not url:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ExecutionError("Provider URL must not contain spaces or control characters.")
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ExecutionError("Provider URL must be a valid http:// or https:// URL.")
+    return url
+
+
+def _validate_api_key(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    key = raw.strip()
+    if not key:
+        return None
+    if any(ord(ch) < 32 or ch in "\r\n" for ch in key):
+        raise ExecutionError("API key contains invalid control characters.")
+    return key
+
+
 class LocalExecution:
-    def __init__(self, options: RuntimeOptions, *, verbose: bool = False) -> None:
+    def __init__(
+        self,
+        options: RuntimeOptions,
+        *,
+        verbose: bool = False,
+        settings: Settings | None = None,
+        models_path: Path | None = None,
+    ) -> None:
         self.options = replace(options, output=options.output.resolve())
         self.verbose = verbose
         self.store = FileSystemArtifactStore(self.options.output)
+        self._settings = settings or options.settings or Settings()
+        self._models_path = models_path or user_models_config_path()
+        self._model_load_error = ""
+        if options.user_models is not None:
+            self._user_models = options.user_models.model_copy(deep=True)
+        else:
+            try:
+                self._user_models = load_user_model_config(self._models_path)
+            except (OSError, ValueError) as exc:
+                self._user_models = UserModelConfig()
+                self._model_load_error = f"Could not load saved models ({type(exc).__name__})."
+        self._has_unsaved_changes = False
         self._snapshot: Snapshot | None = None
         self._workspace: Workspace | None = None
         self._running = False
         self._reviews: dict[str, _PreparedReview] = {}
         self._completed_reviews: set[str] = set()
         self._applying_review = False
+
+    def _safe_error(self, message: str) -> ExecutionError:
+        return ExecutionError(
+            redact_secrets(message, self._settings.known_secrets(self._user_models))
+        )
+
+    def _build_model_view(self) -> ModelConfigView:
+        env_keys = self._settings.provider_api_keys()
+        providers = tuple(
+            ProviderInfo(
+                name=profile.name,
+                prefixes=profile.prefixes,
+                api_key_env=profile.api_key_env,
+                env_configured=bool(
+                    profile.api_key_env
+                    and (env_keys.get(profile.api_key_env) or os.getenv(profile.api_key_env))
+                ),
+            )
+            for profile in list_provider_profiles()
+        )
+        entries = tuple(
+            ConfiguredModel(
+                id=entry.id,
+                label=entry.label or entry.model,
+                model=entry.model,
+                provider=resolve_provider_profile(entry.model).name,
+                base_url=entry.base_url,
+                masked_key=mask_secret(entry.api_key),
+                has_key=bool(entry.api_key),
+            )
+            for entry in self._user_models.entries
+        )
+        resolved = resolve_agent_configs(self._settings, self._user_models)
+        agents = tuple(
+            AgentModelState(
+                role=cast(AgentName, role),
+                entry_id=resolved[role].entry_id,
+                model=(
+                    resolved[role].model
+                    if (
+                        resolved[role].configured
+                        or resolved[role].entry_id is not None
+                        or role in self._user_models.agent_models
+                        or f"{role}_model" in self._settings.model_fields_set
+                        or "default_model" in self._settings.model_fields_set
+                    )
+                    else ""
+                ),
+                configured=resolved[role].configured,
+            )
+            for role in AGENT_ROLES
+        )
+        return ModelConfigView(
+            entries=entries,
+            providers=providers,
+            agents=agents,
+            providers_ready=all(agent.configured for agent in agents),
+            config_path=str(self._models_path),
+            has_unsaved_changes=self._has_unsaved_changes,
+            warning=self._model_load_error,
+        )
+
+    def _new_entry_id(self, model: str) -> str:
+        existing = {entry.id for entry in self._user_models.entries}
+        slug = re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")[:28] or "model"
+        candidate = slug
+        while candidate in existing:
+            candidate = f"{slug}-{uuid4().hex[:6]}"
+        return candidate
+
+    async def model_state(self) -> ModelConfigView:
+        return self._build_model_view()
+
+    async def save_model_entry(self, entry: ModelEntryInput) -> ModelConfigView:
+        model = _validate_model_id(entry.model)
+        label = entry.label.strip() or model
+        base_url = _validate_base_url(entry.base_url)
+
+        entries = list(self._user_models.entries)
+        existing_index = (
+            next((i for i, item in enumerate(entries) if item.id == entry.id), None)
+            if entry.id is not None
+            else None
+        )
+        if entry.id is not None and existing_index is None:
+            raise ExecutionError("The selected model entry no longer exists.")
+
+        if entry.api_key is None:
+            api_key = entries[existing_index].api_key if existing_index is not None else None
+        else:
+            api_key = _validate_api_key(entry.api_key)
+
+        entry_id = entry.id if entry.id is not None else self._new_entry_id(model)
+        updated = ModelEndpointConfig(
+            id=entry_id,
+            label=label,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+        )
+        if existing_index is not None:
+            entries[existing_index] = updated
+        else:
+            entries.append(updated)
+
+        agent_entries = dict(self._user_models.agent_entries)
+        agent_models = dict(self._user_models.agent_models)
+        target_roles: set[str] = set()
+        for target in entry.targets:
+            if target == "all":
+                target_roles.update(AGENT_ROLES)
+            else:
+                target_roles.add(target)
+        for role in target_roles:
+            agent_entries[role] = entry_id
+            agent_models.pop(role, None)
+
+        self._user_models = UserModelConfig(
+            entries=entries,
+            agent_entries=agent_entries,
+            agent_models=agent_models,
+        )
+        self._has_unsaved_changes = True
+        return self._build_model_view()
+
+    async def delete_model_entry(self, entry_id: str) -> ModelConfigView:
+        entries = [entry for entry in self._user_models.entries if entry.id != entry_id]
+        if len(entries) == len(self._user_models.entries):
+            raise ExecutionError("The selected model entry no longer exists.")
+        agent_entries = {
+            role: eid for role, eid in self._user_models.agent_entries.items() if eid != entry_id
+        }
+        self._user_models = UserModelConfig(
+            entries=entries,
+            agent_entries=agent_entries,
+            agent_models=dict(self._user_models.agent_models),
+        )
+        self._has_unsaved_changes = True
+        return self._build_model_view()
+
+    async def select_agent_model(
+        self,
+        target: AgentTarget,
+        *,
+        entry_id: str | None = None,
+        model: str | None = None,
+    ) -> ModelConfigView:
+        roles = AGENT_ROLES if target == "all" else (target,)
+        agent_entries = dict(self._user_models.agent_entries)
+        agent_models = dict(self._user_models.agent_models)
+
+        if entry_id is not None:
+            if not any(entry.id == entry_id for entry in self._user_models.entries):
+                raise ExecutionError("The selected model entry no longer exists.")
+            for role in roles:
+                agent_entries[role] = entry_id
+                agent_models.pop(role, None)
+        elif model is not None:
+            validated_model = _validate_model_id(model)
+            for role in roles:
+                agent_models[role] = validated_model
+                agent_entries.pop(role, None)
+        else:
+            raise ExecutionError("Choose a configured entry or enter a model identifier.")
+
+        self._user_models = UserModelConfig(
+            entries=list(self._user_models.entries),
+            agent_entries=agent_entries,
+            agent_models=agent_models,
+        )
+        self._has_unsaved_changes = True
+        return self._build_model_view()
+
+    async def persist_models(self) -> ModelConfigView:
+        try:
+            await asyncio.to_thread(save_user_model_config, self._user_models, self._models_path)
+        except OSError as exc:
+            raise self._safe_error(f"Could not save model configuration: {exc}") from exc
+        self._has_unsaved_changes = False
+        return self._build_model_view()
 
     async def _project_snapshot(self) -> Snapshot:
         if self._snapshot is None:
@@ -261,7 +515,12 @@ class LocalExecution:
             snapshot = await self._project_snapshot()
         except WorktreeError as exc:
             raise ExecutionError(str(exc)) from exc
-        options = replace(self.options, repo=snapshot.root)
+        options = replace(
+            self.options,
+            repo=snapshot.root,
+            settings=self._settings,
+            user_models=self._user_models.model_copy(deep=True),
+        )
         progress(Project(snapshot.root.name, snapshot.reference))
         return await self._execute(
             options,
@@ -352,6 +611,8 @@ class LocalExecution:
             repo=repo,
             image=None,  # The pipeline restores the saved execution image.
             network_disabled=previous.network_disabled,
+            settings=self._settings,
+            user_models=self._user_models.model_copy(deep=True),
         )
         return await self._execute(
             options,
@@ -445,7 +706,7 @@ class LocalExecution:
             except (OSError, ValueError) as exc:
                 raise ExecutionError("Cancelled. The final report could not be read.") from exc
         except (RunInUseError, SavedRunChangedError, CheckpointRecoveryError, WorktreeError) as exc:
-            raise ExecutionError(str(exc)) from exc
+            raise self._safe_error(str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise ExecutionError(
                 f"Execution could not start ({type(exc).__name__}). Check the runtime settings and saved logs."

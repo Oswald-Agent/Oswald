@@ -11,7 +11,7 @@ import math
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +24,7 @@ from oswald.core.llm.exceptions import (
     LLMProviderError,
     LLMRateLimitError,
 )
+from oswald.core.llm.protocol import LLMClient
 from oswald.core.llm.types import (
     LLMRequest,
     LLMResponse,
@@ -44,6 +45,39 @@ _STOP_REASON_MAP: dict[str, StopReason] = {
     "length": StopReason.MAX_TOKENS,
     "content_filter": StopReason.CONTENT_FILTER,
 }
+
+
+_DEFAULT_PLACEHOLDER_KEY = "your-llm-provider-key-here"
+
+
+@dataclass(frozen=True, slots=True)
+class ModelEndpoint:
+    """Optional API key and provider base URL override for a model or agent binding."""
+
+    api_key: str | None = None
+    api_base: str | None = None
+
+
+def redact_secrets(text: str, secrets: Iterable[str]) -> str:
+    """Scrub any non-empty secret tokens from error or log messages."""
+    redacted = text
+    for secret in sorted(
+        {s for s in secrets if s and s != _DEFAULT_PLACEHOLDER_KEY}, key=len, reverse=True
+    ):
+        if secret in redacted:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+class _ScopedLLMClient:
+    """Thin LLMClient wrapper binding an explicit ModelEndpoint to a shared LiteLLMAdapter."""
+
+    def __init__(self, adapter: "LiteLLMAdapter", endpoint: ModelEndpoint) -> None:
+        self._adapter = adapter
+        self._endpoint = endpoint
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        return await self._adapter._complete(request, endpoint_override=self._endpoint)
 
 
 @dataclass(frozen=True)
@@ -126,6 +160,7 @@ class LiteLLMAdapter:
         enable_thinking: bool | None = None,
         default_max_tokens: int | None = None,
         provider_api_keys: dict[str, str] | None = None,
+        model_endpoints: dict[str, ModelEndpoint] | None = None,
         use_profile_timeout: bool = False,
         use_profile_interval: bool = False,
     ) -> None:
@@ -156,6 +191,7 @@ class LiteLLMAdapter:
         )
         self._default_max_tokens = default_max_tokens
         self._provider_api_keys = dict(provider_api_keys or {})
+        self._model_endpoints = dict(model_endpoints or {})
         self._request_lock = asyncio.Lock()
         self._last_request_started: float | None = None
         self._provider_locks: dict[str, asyncio.Lock] = {}
@@ -170,6 +206,19 @@ class LiteLLMAdapter:
         import litellm
 
         litellm.suppress_debug_info = True
+
+    def for_endpoint(self, endpoint: ModelEndpoint) -> LLMClient:
+        """Return an LLMClient bound to a specific endpoint while sharing rate limits."""
+        return _ScopedLLMClient(self, endpoint)
+
+    def _active_secrets(self, endpoint_override: ModelEndpoint | None = None) -> tuple[str, ...]:
+        secrets: list[str] = [self._api_key, *self._provider_api_keys.values()]
+        for ep in self._model_endpoints.values():
+            if ep.api_key:
+                secrets.append(ep.api_key)
+        if endpoint_override and endpoint_override.api_key:
+            secrets.append(endpoint_override.api_key)
+        return tuple(secrets)
 
     async def _wait_for_request_slot(
         self,
@@ -202,6 +251,14 @@ class LiteLLMAdapter:
             self._last_request_started = time.monotonic()
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
+        return await self._complete(request)
+
+    async def _complete(
+        self,
+        request: LLMRequest,
+        *,
+        endpoint_override: ModelEndpoint | None = None,
+    ) -> LLMResponse:
         profile = resolve_provider_profile(request.model)
         effective_timeout = (
             profile.default_timeout_seconds if self._use_profile_timeout else self._timeout_seconds
@@ -211,7 +268,12 @@ class LiteLLMAdapter:
             if self._use_profile_interval
             else self._min_request_interval_seconds
         )
-        kwargs = self._build_litellm_kwargs(request, timeout_seconds=effective_timeout)
+        kwargs = self._build_litellm_kwargs(
+            request,
+            timeout_seconds=effective_timeout,
+            endpoint_override=endpoint_override,
+        )
+        secrets = self._active_secrets(endpoint_override)
 
         async def _attempt_once() -> LLMResponse:
             await self._wait_for_request_slot(
@@ -267,7 +329,7 @@ class LiteLLMAdapter:
                         retry_after = None
 
                 raise LLMRateLimitError(
-                    str(exc),
+                    redact_secrets(str(exc), secrets),
                     model=request.model,
                     retry_after_seconds=retry_after,
                 ) from exc
@@ -276,7 +338,7 @@ class LiteLLMAdapter:
                 status = raw_status if isinstance(raw_status, int) else None
                 is_retryable = status in (500, 502, 503, 529) if status is not None else False
                 raise LLMProviderError(
-                    str(exc),
+                    redact_secrets(str(exc), secrets),
                     model=request.model,
                     status_code=status,
                     is_retryable=is_retryable,
@@ -314,8 +376,10 @@ class LiteLLMAdapter:
         request: LLMRequest,
         *,
         timeout_seconds: float | None = None,
+        endpoint_override: ModelEndpoint | None = None,
     ) -> dict[str, Any]:
         profile = resolve_provider_profile(request.model)
+        endpoint = endpoint_override or self._model_endpoints.get(request.model)
         effective_timeout = (
             timeout_seconds
             if timeout_seconds is not None
@@ -336,11 +400,22 @@ class LiteLLMAdapter:
             else min(request.max_tokens, profile.default_max_tokens)
         )
 
-        api_key = (
+        endpoint_key = endpoint.api_key.strip() if endpoint and endpoint.api_key else None
+        endpoint_base = endpoint.api_base.strip() if endpoint and endpoint.api_base else None
+        provider_key = (
             (self._provider_api_keys.get(profile.api_key_env) or os.getenv(profile.api_key_env))
             if profile.api_key_env
             else None
-        ) or self._api_key
+        )
+        effective_base = endpoint_base or self._api_base
+        if endpoint_key:
+            api_key: str | None = endpoint_key
+        elif provider_key:
+            api_key = provider_key
+        elif effective_base and self._api_key == _DEFAULT_PLACEHOLDER_KEY:
+            api_key = None
+        else:
+            api_key = self._api_key
 
         temperature = self._fixed_temp_models.get(
             request.model,
@@ -352,11 +427,12 @@ class LiteLLMAdapter:
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "api_key": api_key,
             "timeout": effective_timeout,
             "num_retries": 0,
             "drop_params": True,
         }
+        if api_key is not None:
+            kwargs["api_key"] = api_key
 
         if request.stream or self._default_stream:
             kwargs["stream"] = True
@@ -366,8 +442,8 @@ class LiteLLMAdapter:
         if extra_body is not None:
             kwargs["extra_body"] = extra_body
 
-        if self._api_base:
-            kwargs["api_base"] = self._api_base
+        if effective_base:
+            kwargs["api_base"] = effective_base
 
         if request.tools:
             kwargs["tools"] = [self._translate_tool_def(t) for t in request.tools]

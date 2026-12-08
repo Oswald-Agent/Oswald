@@ -76,6 +76,9 @@ Screen {
 
 #status {
     dock: bottom;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
     background: $boost;
 }
 
@@ -318,4 +321,153 @@ PlanReviewScreen {
 #plan-confirm-actions Button:first-child,
 #plan-edit-actions Button:first-child {
     margin-left: 0;
+}
+
+#model-panel {
+    height: auto;
+    max-height: 85vh;
+    overflow-y: auto;
+    border-top: solid $accent;
+    background: $surface;
+    padding: 0 1;
+}
+
+#model-header {
+    height: 1;
+    width: 100%;
+}
+
+#model-heading {
+    width: auto;
+    color: $accent;
+    text-style: bold;
+    margin-right: 1;
+}
+
+#model-status-badge {
+    width: 1fr;
+    color: $text-muted;
+    text-align: right;
+}
+
+#model-agent-tabs {
+    height: 1;
+    width: 100%;
+}
+
+#model-agent-summary {
+    color: $text-muted;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+.model-target {
+    width: auto;
+    min-width: 0;
+    height: 1;
+    border: none;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#model-empty {
+    color: $text-muted;
+    height: auto;
+    padding: 0 0 1 0;
+}
+
+#model-browse {
+    height: auto;
+}
+
+#model-form Input {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: $surface-lighten-1;
+}
+
+#model-form Input:focus {
+    background: $surface-lighten-2;
+}
+
+#model-options {
+    height: auto;
+    max-height: 5;
+    min-height: 2;
+    border: none;
+    padding: 0;
+    scrollbar-size: 1 1;
+    scrollbar-color: $primary;
+}
+
+#model-actions {
+    height: 1;
+    width: 100%;
+}
+
+#model-actions Button {
+    width: auto;
+    min-width: 0;
+    height: 1;
+    border: none;
+    padding: 0;
+    margin-right: 1;
+}
+
+#model-actions Button:last-child {
+    margin-right: 0;
+}
+
+#model-form-container {
+    height: auto;
+}
+
+#model-form {
+    height: auto;
+    max-height: 7;
+    scrollbar-size: 1 1;
+    scrollbar-color: $primary;
+}
+
+.model-field-label {
+    color: $text-muted;
+    height: auto;
+}
+
+#model-role-checks {
+    height: auto;
+    width: 100%;
+}
+
+.entry-role {
+    width: auto;
+    min-width: 0;
+    border: none;
+    padding: 0 1 0 0;
+}
+
+#model-form-actions {
+    height: 1;
+    width: 100%;
+}
+
+#model-form-actions Button {
+    width: auto;
+    min-width: 8;
+    height: 1;
+    border: none;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#model-feedback {
+    width: 100%;
+    height: auto;
+    color: $text-muted;
+}
+
+#model-feedback.error {
+    color: $error;
 }

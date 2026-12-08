@@ -154,9 +154,11 @@ execution. Coder changes production files; Tester authors and runs tests; Review
 assesses the cumulative diff and test evidence. No API server, PostgreSQL, Redis,
 Taskiq worker, or `make up` is required for this local flow.
 
-Run `uv run oswald` to open the TUI. Each task pauses at **Review plan** before
-Coder starts. Choose **Approve and run**, **Review later**, or **Cancel run**.
-Use `/resume` to reopen a deferred plan.
+Run `uv run oswald` to open the TUI. Use `/model` (or `Ctrl+M`) or `/api` to
+configure models, per-model API keys, custom provider URLs, and per-agent model
+assignments (optionally saved to `~/.config/oswald/models.json`). Each task pauses
+at **Review plan** before Coder starts. Choose **Approve and run**, **Review later**,
+or **Cancel run**. Use `/resume` to reopen a deferred plan.
 
 To use the installed command outside the checkout, build the wheel with
 `uv build --wheel`, then install it in a Python 3.12+ environment with

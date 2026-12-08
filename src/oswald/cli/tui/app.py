@@ -14,6 +14,7 @@ from textual.widgets import Button, Label
 from oswald.cli.tui.clarification import Draft, QuestionPanel
 from oswald.cli.tui.composer import COMMANDS, Composer
 from oswald.cli.tui.display import ExecutionLog, plain, status
+from oswald.cli.tui.models import ModelPanel
 from oswald.cli.tui.plan import PlanDecision, PlanReviewScreen
 from oswald.cli.tui.resume import RunPicker
 from oswald.cli.tui.review import ReviewScreen, ReviewSession
@@ -23,6 +24,7 @@ from oswald.core.services.interactive import (
     InteractiveExecution,
     LogEvent,
     LogLevel,
+    ModelConfigView,
     Outcome,
     PlanReview,
     Project,
@@ -30,6 +32,7 @@ from oswald.core.services.interactive import (
 
 _HELP = (
     "Enter submits a task. Shift+Enter adds a line.",
+    "Use /model or Ctrl+M to configure models, API keys, provider URLs, and per-agent routing.",
     "In suggestions, ↑/↓ navigate, Tab or Enter selects, and Esc dismisses.",
     "Tab moves between controls. Focus the log to scroll with Page Up and Page Down.",
     "Ctrl+C cancels a run. Ctrl+Q exits after cleanup. Ctrl+L focuses the log.",
@@ -44,6 +47,7 @@ class OswaldApp(App[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "cancel_run", show=False, priority=True),
         Binding("ctrl+l", "focus_log", show=False, priority=True),
+        Binding("ctrl+m", "open_models", show=False, priority=True),
     ]
 
     def __init__(self, execution: InteractiveExecution) -> None:
@@ -61,6 +65,8 @@ class OswaldApp(App[None]):
         self._confirm_discard = False
         self._drafts: dict[str, Draft] = {}
         self._panel: QuestionPanel | None = None
+        self._model_panel: ModelPanel | None = None
+        self._model_view: ModelConfigView | None = None
         self._reviews: dict[str, tuple[ReviewSession, Button]] = {}
         self._review_actions = VerticalScroll(id="review-results", can_focus=False)
         self._review_actions.display = False
@@ -78,6 +84,19 @@ class OswaldApp(App[None]):
         self._refresh_status()
         self.composer.prompt.focus()
         self._load_workspace()
+        self._load_model_state()
+
+    @work(group="models", exclusive=True, exit_on_error=False)
+    async def _load_model_state(self) -> None:
+        try:
+            view = await self.execution.model_state()
+        except ExecutionError as exc:
+            self.log_view.append(LogEvent(str(exc), "warning"))
+            return
+        self._model_view = view
+        if view.warning:
+            self.log_view.append(LogEvent(view.warning, "warning"))
+        self._refresh_status()
 
     @work(group="workspace", exclusive=True, exit_on_error=False)
     async def _load_workspace(self) -> None:
@@ -98,17 +117,39 @@ class OswaldApp(App[None]):
         if self.project.reference == "Folder" and self._execution_task is None:
             self._load_workspace()
 
+    def _model_label(self) -> str:
+        view = self._model_view
+        if view is None or not view.agents:
+            return ""
+        configured_models = {agent.model for agent in view.agents if agent.model}
+        if not configured_models:
+            return "no model !"
+        base = (
+            next(iter(configured_models))
+            if len(configured_models) == 1
+            else f"{len(configured_models)} models"
+        )
+        return base if view.providers_ready else f"{base} !"
+
     def _refresh_status(self) -> None:
-        self.status_line.update(status(self.project, self.state, self.attempt))
-        self._review_actions.disabled = self._execution_task is not None or self._panel is not None
+        self.status_line.update(
+            status(self.project, self.state, self.attempt, model_label=self._model_label())
+        )
+        self._review_actions.disabled = (
+            self._execution_task is not None
+            or self._panel is not None
+            or self._model_panel is not None
+        )
         if self._confirm_discard:
             hint = "Ctrl+Q again to discard draft answers and exit"
         elif self._execution_task is not None:
             hint = "Ctrl+C Cancel · Ctrl+Q Cancel and exit · Ctrl+L Log"
+        elif self._model_panel is not None:
+            hint = "↑↓ Model · ←→ Agent · Enter Assign · A Add · E Edit · D Del · Esc Done"
         elif self._panel is not None:
             hint = "Tab Move between controls · Ctrl+L Log · Ctrl+Q Exit"
         else:
-            hint = "Enter Send · @ Paths · / Commands · Ctrl+L Log · Ctrl+Q Exit"
+            hint = "Enter Send · @ Paths · / Cmds · ^M Models · ^L Log · ^Q Exit"
         self.hints.update(hint)
 
     def _progress(self, event: Project | AttemptProgress | LogEvent) -> None:
@@ -125,18 +166,44 @@ class OswaldApp(App[None]):
 
     @on(Composer.Submitted)
     async def _submit(self, event: Composer.Submitted) -> None:
-        if self._execution_task is not None or self._panel is not None:
+        if (
+            self._execution_task is not None
+            or self._panel is not None
+            or self._model_panel is not None
+        ):
             return
-        self.composer.prompt.load_text("")
         if event.request != "/exit":
             self._confirm_discard = False
         if not event.is_command:
+            view = self._model_view
+            if view is not None and not view.providers_ready:
+                missing = [agent for agent in view.agents if not agent.configured]
+                if len(missing) == len(view.agents):
+                    message = "No LLM provider is set. Use /model (or Ctrl+M) to configure models and API keys."
+                else:
+                    details = ", ".join(
+                        f"{agent.role} ({agent.model or 'unset'})" for agent in missing
+                    )
+                    message = (
+                        f"No LLM provider is set for {details}. "
+                        "Use /model (or Ctrl+M) to configure."
+                    )
+                self.log_view.append(LogEvent(message, "warning"))
+                return
+            self.composer.prompt.load_text("")
             self.log_view.append_task(event.request)
             self._start(self.execution.submit(event.request, self._progress))
-        elif event.request == "/exit":
+            return
+
+        self.composer.prompt.load_text("")
+        if event.request == "/exit":
             await self.action_quit()
         elif event.request == "/clear":
             self.log_view.clear()
+        elif event.request == "/model":
+            await self._open_model_panel(start_in_form=False)
+        elif event.request == "/api":
+            await self._open_model_panel(start_in_form=True)
         elif event.request == "/resume":
             self._open_picker()
         elif event.request == "/help":
@@ -148,6 +215,41 @@ class OswaldApp(App[None]):
             self.log_view.append(
                 LogEvent("Unknown command. Use /help for available commands.", "warning")
             )
+
+    async def _open_model_panel(self, *, start_in_form: bool = False) -> None:
+        if (
+            self._execution_task is not None
+            or self._panel is not None
+            or self._model_panel is not None
+        ):
+            return
+        try:
+            view = await self.execution.model_state()
+        except ExecutionError as exc:
+            self.log_view.append(LogEvent(str(exc), "error"))
+            return
+        self._model_view = view
+        self._model_panel = ModelPanel(self.execution, view, start_in_form=start_in_form)
+        self.composer.display = False
+        await self.query_one("#input-area", Vertical).mount(self._model_panel)
+        self._refresh_status()
+
+    @on(ModelPanel.Closed)
+    async def _close_model_panel(self, event: ModelPanel.Closed) -> None:
+        self._model_view = event.view
+        if self._model_panel is not None:
+            panel, self._model_panel = self._model_panel, None
+            await panel.remove()
+        self.composer.display = True
+        self.composer.prompt.focus()
+        self._refresh_status()
+        if event.view.has_unsaved_changes:
+            try:
+                self._model_view = await self.execution.persist_models()
+            except ExecutionError as exc:
+                self.log_view.append(LogEvent(str(exc), "warning"))
+            else:
+                self._refresh_status()
 
     @work(exclusive=True, exit_on_error=False)
     async def _open_picker(self) -> None:
@@ -212,6 +314,7 @@ class OswaldApp(App[None]):
                 self.exit()
             elif (
                 self._panel is None
+                and self._model_panel is None
                 and not isinstance(self.screen, (ReviewScreen, PlanReviewScreen))
                 and (restore_composer or not self.log_view.has_focus)
             ):
@@ -286,6 +389,7 @@ class OswaldApp(App[None]):
             and run_id in self._reviews
             and self._execution_task is None
             and self._panel is None
+            and self._model_panel is None
         ):
             self._open_review(run_id)
 
@@ -345,9 +449,19 @@ class OswaldApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "cancel_run":
             return self._execution_task is not None
+        if action == "open_models":
+            return (
+                self._execution_task is None
+                and self._panel is None
+                and self._model_panel is None
+                and not isinstance(self.screen, (RunPicker, PlanReviewScreen, ReviewScreen))
+            )
         if action == "focus_log" and isinstance(self.screen, (ReviewScreen, PlanReviewScreen)):
             return False
         return super().check_action(action, parameters)
+
+    async def action_open_models(self) -> None:
+        await self._open_model_panel(start_in_form=False)
 
     def action_focus_log(self) -> None:
         if isinstance(self.screen, RunPicker):
