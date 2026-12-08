@@ -7,14 +7,27 @@ from unittest.mock import patch
 
 import pytest
 
-from oswald.core.artifacts.models import PlanSpec
+from oswald.core.agents.coder import CoderInput
+from oswald.core.agents.reviewer import ReviewerInput
+from oswald.core.agents.tester import TesterInput
+from oswald.core.artifacts.models import CodeChanges, PlanSpec, ReviewVerdict, TestResults
 from oswald.core.artifacts.storage import FileSystemArtifactStore
 from oswald.core.orchestrator.pipeline import Agents, Orchestrator, PlannerInput
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 
 
-class _DummyAgent:
-    async def run(self, data: object) -> object:
+class _DummyCoder:
+    async def run(self, data: CoderInput) -> CodeChanges:
+        raise RuntimeError("unused")
+
+
+class _DummyTester:
+    async def run(self, data: TesterInput) -> TestResults:
+        raise RuntimeError("unused")
+
+
+class _DummyReviewer:
+    async def run(self, data: ReviewerInput) -> ReviewVerdict:
         raise RuntimeError("unused")
 
 
@@ -55,9 +68,9 @@ async def test_failed_run_with_no_edits_does_not_write_empty_final_patch(
         store=store,
         agents=lambda root, sb, diff: Agents(
             planner=_DummyPlanner(),
-            coder=_DummyAgent(),
-            tester=_DummyAgent(),
-            reviewer=_DummyAgent(),
+            coder=_DummyCoder(),
+            tester=_DummyTester(),
+            reviewer=_DummyReviewer(),
         ),
         sandbox=lambda cfg: FakeSandboxRuntime(cfg),
     )
