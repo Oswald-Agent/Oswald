@@ -309,6 +309,15 @@ def write_test_file(
             f"PermissionDenied: Tester cannot edit protected project file or manifest '{clean}'.",
         )
 
+    # Guard 1b: Reject any .git metadata path
+    if any(part.casefold() == ".git" for part in clean.replace("\\", "/").split("/")):
+        logger.warning("test_tool.git_path_blocked", file_path=clean)
+        return TestEditResult(
+            False,
+            clean,
+            f"SecurityError: Access to '.git' metadata is forbidden ('{clean}').",
+        )
+
     # Guard 2: Source files modified or targeted by implementation are strictly forbidden
     if clean in forbidden_set:
         logger.warning("test_tool.source_file_blocked", file_path=clean)

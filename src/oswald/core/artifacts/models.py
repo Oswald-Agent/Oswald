@@ -39,7 +39,8 @@ class BaseArtifact(BaseModel):
 
 
 def _validate_plan_file_path(value: str) -> str:
-    path = PurePosixPath(value)
+    normalized = value.replace("\\", "/")
+    path = PurePosixPath(normalized)
     if (
         not path.name
         or path.is_absolute()
@@ -49,6 +50,8 @@ def _validate_plan_file_path(value: str) -> str:
         or value.endswith("/")
     ):
         raise ValueError("Expected a workspace-relative file path")
+    if any(part.casefold() == ".git" for part in path.parts):
+        raise ValueError("Paths targeting .git metadata are forbidden")
     return value
 
 
