@@ -23,6 +23,8 @@ COMMANDS = {
     "/help": "Show commands and shortcuts",
     "/exit": "Exit Oswald",
     "/clear": "Clear the transcript",
+    "/model": "Configure models, API keys, and agent routing",
+    "/api": "Add or edit model API keys and provider URLs",
 }
 _MENTION = re.compile(r'(?<!\S)@(?:"(?:[^"\\]|\\.)*(?:"|$)|[^\s"]*)')
 

@@ -131,7 +131,13 @@ class ExecutionLog(RichLog):
         self._append(line)
 
 
-def status(project: Project, state: str, attempt: AttemptProgress | None) -> Text:
+def status(
+    project: Project,
+    state: str,
+    attempt: AttemptProgress | None,
+    *,
+    model_label: str = "",
+) -> Text:
     result = Text()
     result.append(plain(project.name), style="bold bright_cyan")
     result.append(" | ", style="dim")
@@ -150,4 +156,7 @@ def status(project: Project, state: str, attempt: AttemptProgress | None) -> Tex
     result.append(f"↑ {incoming}", style="bright_blue")
     result.append(" | ", style="dim")
     result.append(f"↓ {outgoing}", style="bright_green")
+    if model_label:
+        result.append(" | ", style="dim")
+        result.append(plain(model_label), style="cyan")
     return result
