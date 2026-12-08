@@ -701,26 +701,51 @@ class DockerSandboxRuntime:
         if self._status != SandboxStatus.RUNNING:
             return
 
-        exit_code, stdout, _ = await self._run_docker(
-            [
-                "inspect",
-                "-f",
-                "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
-                self.container_name,
-            ],
-            check=False,
-        )
-        if exit_code == 0:
-            networks = [
-                net.strip() for net in stdout.split() if net.strip() and net.strip() != "none"
-            ]
-            for net in networks:
-                await self._run_docker(
-                    ["network", "disconnect", net, self.container_name], check=False
+        inspect_args = [
+            "inspect",
+            "-f",
+            "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+            self.container_name,
+        ]
+        exit_code, stdout, stderr = await self._run_docker(inspect_args, check=False)
+        if exit_code != 0:
+            raise SandboxError(
+                f"Failed to inspect container '{self.container_name}' networks for isolation: "
+                f"{stderr.strip() or f'exit code {exit_code}'}",
+                task_id=self._config.task_id,
+            )
+
+        networks = [net.strip() for net in stdout.split() if net.strip() and net.strip() != "none"]
+        for net in networks:
+            disc_code, _, disc_err = await self._run_docker(
+                ["network", "disconnect", net, self.container_name], check=False
+            )
+            if disc_code != 0:
+                raise SandboxError(
+                    f"Failed to disconnect network '{net}' from container '{self.container_name}': "
+                    f"{disc_err.strip() or f'exit code {disc_code}'}",
+                    task_id=self._config.task_id,
                 )
-        else:
-            await self._run_docker(
-                ["network", "disconnect", "bridge", self.container_name], check=False
+
+        # Re-inspect to guarantee no non-'none' networks remain attached (fail closed)
+        verify_code, verify_stdout, verify_stderr = await self._run_docker(
+            inspect_args, check=False
+        )
+        if verify_code != 0:
+            raise SandboxError(
+                f"Failed to verify network isolation on container '{self.container_name}': "
+                f"{verify_stderr.strip() or f'exit code {verify_code}'}",
+                task_id=self._config.task_id,
+            )
+
+        remaining = [
+            net.strip() for net in verify_stdout.split() if net.strip() and net.strip() != "none"
+        ]
+        if remaining:
+            raise SandboxError(
+                f"Container '{self.container_name}' retained active network(s) after isolation: "
+                f"{', '.join(remaining)}",
+                task_id=self._config.task_id,
             )
 
     async def is_running(self) -> bool:
