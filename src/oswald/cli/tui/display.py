@@ -1,6 +1,7 @@
 """Plain-text rendering and the session transcript."""
 
 from bisect import bisect_right
+from collections import deque
 from typing import ClassVar, Self
 
 from rich.console import RenderableType
@@ -39,9 +40,10 @@ def plain(value: str, *, multiline: bool = False, tabs: bool = False) -> str:
 class ExecutionLog(RichLog):
     COMPONENT_CLASSES: ClassVar[set[str]] = {"execution-log--task"}
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_entries: int = 5000) -> None:
         super().__init__(id="log", min_width=1, wrap=True, auto_scroll=False)
-        self._entries: list[RenderableType] = []
+        self._max_entries = max_entries
+        self._entries: deque[RenderableType] = deque(maxlen=max_entries)
         self._entry_rows: list[int] = []
         self._wrap_width = 0
 
@@ -55,7 +57,10 @@ class ExecutionLog(RichLog):
 
     def on_resize(self, event: Resize) -> None:
         if event.size.width:
-            self.call_after_refresh(self._rewrap)
+            if self.scrollable_content_region.width:
+                self._rewrap()
+            else:
+                self.call_after_refresh(self._rewrap)
 
     def _at_bottom(self) -> bool:
         bottom = self.max_scroll_y

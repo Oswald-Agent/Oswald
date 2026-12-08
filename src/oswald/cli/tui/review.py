@@ -34,13 +34,14 @@ class ReviewSession:
 class DiffView(TextArea):
     def get_line(self, line_index: int) -> Text:
         line = super().get_line(line_index)
-        if line.plain.startswith("diff --git "):
+        plain_line = line.plain
+        if plain_line.startswith(("diff --git ", "+++ ", "--- ")):
             line.stylize("bold")
-        elif line.plain.startswith("@@"):
+        elif plain_line.startswith("@@"):
             line.stylize("cyan")
-        elif line.plain.startswith("+"):
+        elif plain_line.startswith("+"):
             line.stylize("green")
-        elif line.plain.startswith("-"):
+        elif plain_line.startswith("-"):
             line.stylize("red")
         return line
 
@@ -53,6 +54,10 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
         Binding("a", "decide('accept')", show=False),
         Binding("r", "decide('reject')", show=False),
         Binding("u", "decide('reset')", show=False),
+        Binding("shift+a", "decide_remaining('accept')", show=False),
+        Binding("shift+r", "decide_remaining('reject')", show=False),
+        Binding("n", "jump_hunk(1)", show=False),
+        Binding("p", "jump_hunk(-1)", show=False),
         Binding("escape", "back", show=False),
     ]
 
@@ -98,7 +103,7 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
             yield self.back_button
             yield self.apply_button
         yield Label(
-            "Ctrl+H Files · Ctrl+L Diff · ↑↓ Navigate · PgUp/PgDn Diff · A/R/U Decide · Esc Back",
+            "Ctrl+H Files · Ctrl+L Diff · N/P Hunk · A/R/U Decide · Shift+A/R Rest · Esc Back",
             id="hints",
         )
 
@@ -172,6 +177,35 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
         self.error_scroll.display = False
         self._refresh_controls()
 
+    def action_decide_remaining(self, action: str) -> None:
+        if self.busy:
+            return
+        value = action == "accept"
+        changed = False
+        for index, current in enumerate(self.session.decisions):
+            if current is None:
+                self.session.decisions[index] = value
+                self.files.replace_option_prompt_at_index(index, self._option(index))
+                changed = True
+        if changed:
+            self.error_scroll.display = False
+            self._refresh_controls()
+
+    def action_jump_hunk(self, direction: int) -> None:
+        lines = self.diff.document.lines
+        if not lines:
+            return
+        hunks = [idx for idx, line in enumerate(lines) if line.startswith("@@")]
+        if not hunks:
+            return
+        cursor_row = self.diff.cursor_location[0]
+        if direction > 0:
+            target = next((row for row in hunks if row > cursor_row), hunks[0])
+        else:
+            target = next((row for row in reversed(hunks) if row < cursor_row), hunks[-1])
+        self.diff.move_cursor((target, 0))
+        self.diff.scroll_cursor_visible(animate=False)
+
     def action_back(self) -> None:
         if not self.busy:
             self.dismiss(None)
@@ -195,11 +229,16 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
         try:
             await self.execution.complete_review(self.session.review.run_id, decisions)
         except ExecutionError as exc:
-            self.error.update(plain(str(exc), multiline=True))
-            self.error_scroll.display = True
-            self.error_scroll.scroll_home(animate=False)
-            self.busy = False
-            self._refresh_controls()
-            self.apply_button.focus()
+            self._show_review_error(plain(str(exc), multiline=True))
+        except Exception as exc:
+            self._show_review_error(f"Unexpected review error ({type(exc).__name__}).")
         else:
             self.dismiss((decisions.count(True), decisions.count(False)))
+
+    def _show_review_error(self, message: str) -> None:
+        self.error.update(message)
+        self.error_scroll.display = True
+        self.error_scroll.scroll_home(animate=False)
+        self.busy = False
+        self._refresh_controls()
+        self.apply_button.focus()

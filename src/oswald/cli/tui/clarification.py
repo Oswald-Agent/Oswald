@@ -1,10 +1,12 @@
 """In-session question navigation and explicit review of free-text answers."""
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
 from textual.containers import Grid, Vertical, VerticalScroll
 from textual.message import Message
 from textual.widgets import Button, Label, Static
@@ -21,6 +23,11 @@ class Draft:
 
 
 class QuestionPanel(Vertical):
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "later", show=False),
+        Binding("ctrl+enter", "advance", show=False, priority=True),
+    ]
+
     class Later(Message):
         pass
 
@@ -68,8 +75,18 @@ class QuestionPanel(Vertical):
                 self.draft.answers.pop(self.index, None)
 
     def _show_question(self) -> None:
-        self.review = False
         questions = self.draft.clarification.questions
+        if not questions:
+            self.review = True
+            self.heading.update("Clarification required")
+            self.question.update("No questions to answer.")
+            self.answer.display = False
+            self.skip.display = False
+            self.back.disabled = True
+            self.next.label = "Keep stopped"
+            self.next.focus()
+            return
+        self.review = False
         self.heading.update(
             f"Clarification required · Question {self.index + 1} of {len(questions)}"
         )
@@ -103,6 +120,12 @@ class QuestionPanel(Vertical):
         self.next.label = "Submit answers" if self.draft.answers else "Keep stopped"
         self.next.focus()
         self.query_one(VerticalScroll).scroll_home(animate=False)
+
+    def action_later(self) -> None:
+        self.later.press()
+
+    def action_advance(self) -> None:
+        self.next.press()
 
     @on(Button.Pressed)
     def _navigate(self, event: Button.Pressed) -> None:

@@ -135,6 +135,8 @@ class OswaldApp(App[None]):
             self._start(self.execution.submit(event.request, self._progress))
         elif event.request == "/exit":
             await self.action_quit()
+        elif event.request == "/clear":
+            self.log_view.clear()
         elif event.request == "/resume":
             self._open_picker()
         elif event.request == "/help":
@@ -306,6 +308,7 @@ class OswaldApp(App[None]):
             )
             self.log_view.append(LogEvent(message))
             self.composer.prompt.focus()
+            self._refresh_status()
 
         self.push_screen(ReviewScreen(session, self.execution), reviewed)
 
@@ -321,6 +324,7 @@ class OswaldApp(App[None]):
         if self._panel is None:
             return
         has_draft = bool(self._panel.draft.answers)
+        self._confirm_discard = False
         await self._close_questions()
         message = "Run saved. Reopen it with /resume."
         if has_draft:
@@ -368,6 +372,11 @@ class OswaldApp(App[None]):
         if not self._confirm_discard and any(draft.answers for draft in self._drafts.values()):
             self._confirm_discard = True
             self._refresh_status()
+            if isinstance(self.screen, (RunPicker, PlanReviewScreen, ReviewScreen)):
+                self.notify(
+                    "Press Ctrl+Q again to discard draft answers and exit.",
+                    severity="warning",
+                )
             return
         if self._execution_task is None:
             self.exit()

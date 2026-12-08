@@ -77,7 +77,19 @@ class PlanReviewScreen(ModalScreen[PlanDecision]):
         section("Files in scope", tuple(f"• {path}" for path in plan.files))
         section("Dependencies", tuple(f"• {item}" for item in plan.dependencies))
         section("Acceptance criteria", tuple(f"• {item}" for item in plan.acceptance_criteria))
-        section("Full specification", (plan.specification,))
+        if plan.specification:
+            text.append("\n\nFull specification\n", style="bold")
+            spec_lines = plain(plan.specification, multiline=True, tabs=True).splitlines(
+                keepends=True
+            )
+            for spec_line in spec_lines:
+                stripped = spec_line.lstrip()
+                if stripped.startswith("#"):
+                    text.append(spec_line, style="bold cyan")
+                elif stripped.startswith("```"):
+                    text.append(spec_line, style="dim")
+                else:
+                    text.append(spec_line)
         return text
 
     def compose(self) -> ComposeResult:
@@ -106,6 +118,8 @@ class PlanReviewScreen(ModalScreen[PlanDecision]):
                 yield Button("Confirm cancellation", id="plan-confirm", variant="error")
 
     def on_mount(self) -> None:
+        for button in self.query(Button):
+            button.active_effect_duration = 0
         self.error.display = False
         self.editor.display = False
         self.query_one("#plan-edit-actions").display = False
@@ -130,13 +144,19 @@ class PlanReviewScreen(ModalScreen[PlanDecision]):
             else:
                 self.focus_previous()
 
+    def _plain_spec(self) -> str:
+        return plain(self.plan.specification, multiline=True, tabs=True)
+
+    def _plain_fields(self) -> str:
+        return plain(self.plan.fields_json, multiline=True, tabs=True)
+
     def action_edit(self) -> None:
         if not self.check_action("edit", ()):
             return
         self.editing = True
         self.discard_pending = None
-        self.specification.load_text(plain(self.plan.specification, multiline=True, tabs=True))
-        self.fields.load_text(self.plan.fields_json)
+        self.specification.load_text(self._plain_spec())
+        self.fields.load_text(self._plain_fields())
         self._show_editor(fields=False)
 
     def _show_editor(self, *, fields: bool) -> None:
@@ -179,18 +199,24 @@ class PlanReviewScreen(ModalScreen[PlanDecision]):
 
     @work(exit_on_error=False)
     async def _save(self) -> None:
-        # Preserve the original specification bytes when only the structured fields change.
+        # Preserve the original bytes when a field is unchanged.
         specification = self.specification.text
-        if specification == plain(self.plan.specification, multiline=True, tabs=True):
+        if specification == self._plain_spec():
             specification = self.plan.specification
+        fields_json = self.fields.text
+        if fields_json == self._plain_fields():
+            fields_json = self.plan.fields_json
         try:
             self.plan = await self.execution.save_plan(
                 self.plan,
                 specification=specification,
-                fields_json=self.fields.text,
+                fields_json=fields_json,
             )
         except ExecutionError as exc:
             self.error.update(plain(str(exc), multiline=True))
+            self.error.display = True
+        except Exception as exc:
+            self.error.update(f"Unexpected save error ({type(exc).__name__}).")
             self.error.display = True
         else:
             self.editing = False
@@ -224,8 +250,8 @@ class PlanReviewScreen(ModalScreen[PlanDecision]):
             self._confirm(False)
         elif self.editing:
             dirty = (
-                self.specification.text != plain(self.plan.specification, multiline=True, tabs=True)
-                or self.fields.text != self.plan.fields_json
+                self.specification.text != self._plain_spec()
+                or self.fields.text != self._plain_fields()
             )
             draft = (self.specification.text, self.fields.text)
             if dirty and draft != self.discard_pending:
@@ -272,6 +298,13 @@ class PlanReviewScreen(ModalScreen[PlanDecision]):
         except ExecutionError as exc:
             self._confirm(False)
             self.error.update(plain(f"{exc} Use Review later to close this plan.", multiline=True))
+            self.error.display = True
+            self.query_one("#plan-later").focus()
+        except Exception as exc:
+            self._confirm(False)
+            self.error.update(
+                f"Unexpected cancellation error ({type(exc).__name__}). Use Review later to close this plan."
+            )
             self.error.display = True
             self.query_one("#plan-later").focus()
         else:
