@@ -39,7 +39,7 @@ def test_preflight_rejects_missing_docker_cli(
 ) -> None:
     """preflight_check raises SandboxError when docker binary is absent."""
     monkeypatch.setenv("LLM_PROVIDER_KEY", "sk-real-key")
-    monkeypatch.setattr("oswald.core.services.runtime.shutil.which", lambda _: None)
+    monkeypatch.setattr("oswald.core.sandbox.docker_runtime.shutil.which", lambda _: None)
 
     settings = Settings()
     options = RuntimeOptions(repo=tmp_path, output=tmp_path / "out")
@@ -53,9 +53,11 @@ def test_preflight_rejects_unreachable_docker_daemon(
 ) -> None:
     """preflight_check raises SandboxError when docker info exits non-zero."""
     monkeypatch.setenv("LLM_PROVIDER_KEY", "sk-real-key")
-    monkeypatch.setattr("oswald.core.services.runtime.shutil.which", lambda _: "/usr/bin/docker")
     monkeypatch.setattr(
-        "oswald.core.services.runtime.subprocess.run",
+        "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
+    )
+    monkeypatch.setattr(
+        "oswald.core.sandbox.docker_runtime.subprocess.run",
         lambda *a, **kw: SimpleNamespace(
             returncode=1, stderr="Cannot connect to the Docker daemon"
         ),
@@ -73,9 +75,11 @@ def test_preflight_passes_with_key_and_healthy_docker(
 ) -> None:
     """preflight_check succeeds when an API key is configured and docker info returns 0."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
-    monkeypatch.setattr("oswald.core.services.runtime.shutil.which", lambda _: "/usr/bin/docker")
     monkeypatch.setattr(
-        "oswald.core.services.runtime.subprocess.run",
+        "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
+    )
+    monkeypatch.setattr(
+        "oswald.core.sandbox.docker_runtime.subprocess.run",
         lambda *a, **kw: SimpleNamespace(returncode=0, stderr=""),
     )
 

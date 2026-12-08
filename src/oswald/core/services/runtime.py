@@ -3,8 +3,6 @@
 import asyncio
 import importlib
 import json
-import shutil
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -20,7 +18,7 @@ from oswald.core.artifacts.storage import FileSystemArtifactStore
 from oswald.core.orchestrator.pipeline import Agent, Agents, Orchestrator, PlannerInput
 from oswald.core.orchestrator.planner import PlannerAdapter
 from oswald.core.sandbox import DockerSandboxRuntime
-from oswald.core.sandbox.exceptions import SandboxError
+from oswald.core.sandbox.docker_runtime import check_docker_available
 from oswald.core.sandbox.protocol import SandboxRuntime
 from oswald.core.services.interactive import ExecutionError
 from oswald.core.vcs.workspace import WorkspaceDiff
@@ -84,24 +82,7 @@ def preflight_check(
     if not check_docker:
         return
 
-    docker_bin = shutil.which("docker")
-    if not docker_bin:
-        raise SandboxError(
-            "Docker CLI ('docker') not found on PATH. Install and start Docker before running Oswald."
-        )
-    try:
-        proc = subprocess.run(  # noqa: S603
-            [docker_bin, "info"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise SandboxError(f"Failed to check Docker daemon availability: {exc}") from exc
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
-        raise SandboxError(f"Docker daemon is not reachable: {detail}")
+    check_docker_available()
 
 
 def build_orchestrator(options: RuntimeOptions) -> Orchestrator:

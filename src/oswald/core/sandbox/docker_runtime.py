@@ -11,6 +11,7 @@ Launches and manages task-scoped Docker containers with restricted capabilities:
 import asyncio
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import uuid
@@ -748,3 +749,25 @@ class DockerSandboxRuntime:
         exc_tb: object,
     ) -> None:
         await self.stop()
+
+
+def check_docker_available(docker_bin: str = "docker") -> None:
+    """Verify the Docker CLI is installed and the daemon is reachable."""
+    resolved = shutil.which(docker_bin)
+    if not resolved:
+        raise SandboxError(
+            "Docker CLI ('docker') not found on PATH. Install and start Docker before running Oswald."
+        )
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [resolved, "info"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SandboxError(f"Failed to check Docker daemon availability: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raise SandboxError(f"Docker daemon is not reachable: {detail}")
