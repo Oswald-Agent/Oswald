@@ -1235,7 +1235,7 @@ wheels = [
 
 [[package]]
 name = "litellm"
-version = "1.112.0"
+version = "1.112.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -1260,15 +1260,15 @@ dependencies = [
     { name = "tokenizers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/af/de/38e0290d0dd7bc1c4087f1617a29f97135adcbde535eb4568086fd58ddeb/litellm-1.112.0.tar.gz", hash = "sha256:030ea0a9dc3e337563c59b7bd695e7dbbc5d77d48bc9d6274e02dcf33445002c", size = 29628135, upload-time = "2026-12-01T22:24:12.417Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/3b/ba77dc71159d3c96657bfbb192a798faeecd414a9f6283d90ca124029570/litellm-1.112.2.tar.gz", hash = "sha256:7b2d7f68e0b4f3f64b0b4a9e8a4b4b022dffec385e6aaa83930fdde1a1b260fe", size = 29637767, upload-time = "2026-12-04T22:27:04.343Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/10/e3/22b4acd3949dce414ebedf04c74549ef2432028b9d2f2f3560a282f39ef2/litellm-1.112.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:f64e622b283c9ba7cd92469fb9173d13092a503f7d4278f77019b43f9cc659dc", size = 53815045, upload-time = "2026-12-01T22:23:47.555Z" },
-    { url = "https://files.pythonhosted.org/packages/c8/c4/785cdd8de4875fdd0ce7a2866bee8eda8fb6c266c77de7e2e4276f9eef9e/litellm-1.112.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:483ab0754fd5640da1608b18821bc6f7ab90eaf0584da57a552d58d858d463dc", size = 51648743, upload-time = "2026-12-01T22:23:51.45Z" },
-    { url = "https://files.pythonhosted.org/packages/f0/c0/b8f8034e56aa9c30cffe500d0d83907f701a9f1d372c731583b70303ded4/litellm-1.112.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:7b4d3a4709f916ab9bc36a85476dc388fe2efe246f5e319edf7f61b33986b5d0", size = 53012564, upload-time = "2026-12-01T22:23:55.44Z" },
-    { url = "https://files.pythonhosted.org/packages/cd/e3/7281b9daafa235c96d7710ed1e6146b0e4564242815c6e9b5457997d987f/litellm-1.112.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:77e5e5656b0ee8243f994451c8bc7d6b4396c730fae6d807ebc85f71be0fb606", size = 54668048, upload-time = "2026-12-01T22:23:58.918Z" },
-    { url = "https://files.pythonhosted.org/packages/20/53/588e06a3742547acc13530140f711757910bc9f46ef9552555edea802793/litellm-1.112.0-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:f466ecb5578b3eb081b549ad57f40efdc5e036807ff0337873a84c815e47112d", size = 53185679, upload-time = "2026-12-01T22:24:02.267Z" },
-    { url = "https://files.pythonhosted.org/packages/f8/4a/56b09b39db3088ba2ab65c2b9307421289c0cd3bd8a075dd2491229f47cd/litellm-1.112.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:2774c9216fcf024d73cb320a4639d61470350fcd290d73c8592f8c965cf8da6f", size = 54951127, upload-time = "2026-12-01T22:24:05.705Z" },
-    { url = "https://files.pythonhosted.org/packages/cb/4f/29ba683f106caccf189fff50499f8182e042d334368044a15702f3e8462d/litellm-1.112.0-cp310-abi3-win_amd64.whl", hash = "sha256:c7ab59048c57b16e35b4d956fbd24acbf9fbc57b9560cbdbad6fed3b0ca5a5b4", size = 56848726, upload-time = "2026-12-01T22:24:09.089Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/f5/c37011726f92d8e43c85a5c845f2e393a268caa78197dbd6c36f7addba8d/litellm-1.112.2-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:8e5ec5f4e5904551bcd1406b8f1ca81c5693b8a3e19411389708aa2535469e57", size = 53821819, upload-time = "2026-12-04T22:26:26.453Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/06/cdb4f9c8c7db6b6a2291e51ea610a0abd55973d934db8da43fcbb9b28e04/litellm-1.112.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:2f044ba69d72957e261953883beb2717c4777960eabaa988768b4af8c57070e6", size = 51655125, upload-time = "2026-12-04T22:26:30.395Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/37/35e469e32be5f945e54196ef9b7c6f02588e9dc99243941f748266748304/litellm-1.112.2-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:9b10a3e3116f0a5e43029d7d84359b8407a352a139b9ad67137b2b00ae0162c2", size = 53018807, upload-time = "2026-12-04T22:26:34.228Z" },
+    { url = "https://files.pythonhosted.org/packages/04/84/313a5a747ea9cf7cb46eda5885bfaab7e2f1d5540ae7832eb054139e8635/litellm-1.112.2-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:3ba10411e3ddd416b2f4dd32bb8bb39df33f13ae1357b6e5495ad3c3d844079b", size = 54673634, upload-time = "2026-12-04T22:26:41.346Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/7e/9f9aad57523da66f12f40ec1fb211d14a003e7efd5a7ed19d7f00d3737c9/litellm-1.112.2-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:af286c028f76c50550a044cffb5f80ca084971cd49cbefd76757bd643ebdf1bb", size = 53192612, upload-time = "2026-12-04T22:26:52.09Z" },
+    { url = "https://files.pythonhosted.org/packages/26/ec/500ac76dd21f52d6a1d81605f297b2d25e4923589b2d58c8d13791b22500/litellm-1.112.2-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b7ca69771c8af2f13f23a9b20a53b40b90d280c69042161549392608ea284231", size = 54957346, upload-time = "2026-12-04T22:26:56.207Z" },
+    { url = "https://files.pythonhosted.org/packages/05/c4/fda8a521baf99360c9741093f3f82bff0fd5bd6d0b7c60194743a1ee0c9f/litellm-1.112.2-cp310-abi3-win_amd64.whl", hash = "sha256:b86333f058698cf1d04e114077d978bcf4a3073e4ccf72100f26eb9f4812b408", size = 56854946, upload-time = "2026-12-04T22:27:00.798Z" },
 ]
 
 [[package]]
@@ -1653,41 +1653,41 @@ wheels = [
 
 [[package]]
 name = "opentelemetry-api"
-version = "1.45.3"
+version = "1.46.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/6f/232335085d0f5b1fd61fcbae1099a2d433ac4d0e5ab5f8423a1a9861a8d8/opentelemetry_api-1.45.3.tar.gz", hash = "sha256:3b8b2769fffe5118a310c93639da9c02cbbcfde488866c721b0e7bc0d67a4ab5", size = 73279, upload-time = "2026-12-01T09:38:28.314Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7d/b0/99de1d44362c8cafb4ea383f28274fd5af2c06ca538983c912e1f9a6ec67/opentelemetry_api-1.46.1.tar.gz", hash = "sha256:070965952c8c5c5fe4784b19c1a413aaa9d4f9e0651bc3cbac4aa8a74888acd9", size = 85301, upload-time = "2026-12-04T21:26:03.53Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/47/20/9cae605f31522831fdda12161c543b011295177d5179dcf48b3f3d89913c/opentelemetry_api-1.45.3-py3-none-any.whl", hash = "sha256:7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf", size = 60336, upload-time = "2026-12-01T09:38:07.013Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/f0/20152aa78eaed1f3546b5ab5694084370244c562f930f74c4ad8a31170dd/opentelemetry_api-1.46.1-py3-none-any.whl", hash = "sha256:d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5", size = 65371, upload-time = "2026-12-04T21:25:41.64Z" },
 ]
 
 [[package]]
 name = "opentelemetry-sdk"
-version = "1.45.3"
+version = "1.46.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api" },
     { name = "opentelemetry-semantic-conventions" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/66/32/64ec6a9efb1a4ddfc66b6029df2f88fd3801bd87cd0d8b2600575f8880fe/opentelemetry_sdk-1.45.3.tar.gz", hash = "sha256:59c446f0e5468b6b009abc6b256514a19fab8f1e57c876b21f7576392979c37e", size = 221701, upload-time = "2026-12-01T09:38:41.63Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e0/0a/0c5c8d473771f76c4a4926f27438a68a020a08197fea1170ffde9a418dde/opentelemetry_sdk-1.46.1.tar.gz", hash = "sha256:11de3f580ca275c8b7e57429c74edb5cea129f5d23222055380be67a683940ce", size = 237381, upload-time = "2026-12-04T21:26:16.579Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d9/fd/d45ab29637b44757ff70e0d2fdef69e08fb356ad194b1021dfec7eee53f6/opentelemetry_sdk-1.45.3-py3-none-any.whl", hash = "sha256:0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d", size = 141757, upload-time = "2026-12-01T09:38:25.128Z" },
+    { url = "https://files.pythonhosted.org/packages/13/2b/8d7b9f35dfa54e9c25949596468e03aa717dda2784ecd77cb15b4f9be1e4/opentelemetry_sdk-1.46.1-py3-none-any.whl", hash = "sha256:39a60b871ead2d8679c355e1e03c03ad95a4815c36b7f6d62c9d7bcc2a72a80b", size = 143548, upload-time = "2026-12-04T21:26:00.715Z" },
 ]
 
 [[package]]
 name = "opentelemetry-semantic-conventions"
-version = "0.66b3"
+version = "0.67b1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d2/ff/08876dfc061b409df59330f31bdb1e22d274d75507ef29f0b2c867297ba9/opentelemetry_semantic_conventions-0.66b3.tar.gz", hash = "sha256:4577d01d9310ac84eba75eee1a5d8ed8ba98c5381606b5eed8d463a095971fb1", size = 150247, upload-time = "2026-12-01T09:38:42.473Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5d/e3/0ca58e5de2e369d4291772ec05cb7e1693dc1348e0639a4244c0d0409b15/opentelemetry_semantic_conventions-0.67b1.tar.gz", hash = "sha256:5df8882bf844fb44d1a8e9be1ac71264fbb8a810e3a88bc677677f486c8e6208", size = 163101, upload-time = "2026-12-04T21:26:17.469Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/56/02/93ab0d1dafa60c7bb240cfe9db479e7052c189b191c8fdc70c247597485c/opentelemetry_semantic_conventions-0.66b3-py3-none-any.whl", hash = "sha256:49efda5c92de23ea4e4b52307ec920eebbcab5b77a1b036321371f5a6f75f005", size = 206280, upload-time = "2026-12-01T09:38:26.043Z" },
+    { url = "https://files.pythonhosted.org/packages/86/79/f9dd026aae9d361774fcf697c8494dd89f9817636bbccb23bc884ef92f02/opentelemetry_semantic_conventions-0.67b1-py3-none-any.whl", hash = "sha256:d791e8a68949c606b1e47c0eaadca2ea7e100923852e7cd0d2957f5c6b46b19c", size = 223065, upload-time = "2026-12-04T21:26:01.74Z" },
 ]
 
 [[package]]
@@ -1722,16 +1722,16 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "filelock", specifier = ">=3.0" },
-    { name = "litellm", specifier = ">=1.112.0" },
-    { name = "opentelemetry-api", specifier = ">=1.45.3" },
+    { name = "litellm", specifier = ">=1.112.2" },
+    { name = "opentelemetry-api", specifier = ">=1.46.1" },
     { name = "opentelemetry-sdk", specifier = ">=1.45.1" },
     { name = "packaging", specifier = ">=24.0" },
     { name = "pydantic", specifier = ">=2.14.4" },
-    { name = "pydantic-settings", specifier = ">=2.16.3" },
+    { name = "pydantic-settings", specifier = ">=2.16.4" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "structlog", specifier = ">=26.1.0" },
     { name = "textual", specifier = ">=8.0" },
-    { name = "tree-sitter-language-pack", specifier = ">=1.28.0" },
+    { name = "tree-sitter-language-pack", specifier = ">=1.29.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -2034,7 +2034,7 @@ wheels = [
 
 [[package]]
 name = "pydantic-settings"
-version = "2.16.3"
+version = "2.16.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
@@ -2042,9 +2042,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/59/28/227c843eedd29bd78e132e5aafa420d83154b10465c312f9c21ff2eaf77d/pydantic_settings-2.16.3.tar.gz", hash = "sha256:10e36f616623ebb586c05ca3d3cd22927146869db413d4f14c20c514442a1337", size = 311716, upload-time = "2026-11-13T11:18:30.102Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5b/4f/bc9ffaa137ad0f0b0391632531e089cb0a6cfc879d7ef3185cfc00af60ab/pydantic_settings-2.16.4.tar.gz", hash = "sha256:673acf91cd87e608bdebb9fe45796ba643714357299f9484642d5601b145b508", size = 318325, upload-time = "2026-12-03T10:49:00.357Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/26/3e68379ca313b6aa58e11fbd8b28d5c6f1b9f4428d70222ba021a76797ec/pydantic_settings-2.16.3-py3-none-any.whl", hash = "sha256:d1db16a2d34006323a1b42c0640898da58adfbad7ec30baaa9e2b18aafc08999", size = 82679, upload-time = "2026-11-13T11:18:28.73Z" },
+    { url = "https://files.pythonhosted.org/packages/d3/35/b4540541f66c9bd9508e44e1147af2032a43bed1f279a696c22dfa4e0e4e/pydantic_settings-2.16.4-py3-none-any.whl", hash = "sha256:4847e7bee4579e8cc3c74beb22e462807270811e6aaadb4d07271a481e9daa75", size = 85055, upload-time = "2026-12-03T10:48:59.138Z" },
 ]
 
 [[package]]
@@ -2647,19 +2647,19 @@ wheels = [
 
 [[package]]
 name = "tree-sitter-language-pack"
-version = "1.28.0"
+version = "1.29.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "tree-sitter" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6a/3a/4b6a589c043e55f375619c1fa64d850e71a7dd22f27c4ada31660f27f6d7/tree_sitter_language_pack-1.28.0.tar.gz", hash = "sha256:7744d07990de609cda1a95365656bee722f9874a2f0ee80bc0af517ba08805e3", size = 70330, upload-time = "2026-11-26T18:06:29.556Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1f/25/4b4db46dc1cbb27cecdc6af7827cf664e9b6b3a91be31a9d63177c8c2e57/tree_sitter_language_pack-1.29.0.tar.gz", hash = "sha256:c8ee2e1f87080cc43e0fe173c5e9096f054d838c744a9650a3e37da1785ff820", size = 70776, upload-time = "2026-12-03T16:24:42.644Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ca/e6/b8db24147f420b0d57066f23a4ba36b6a11d646602e6880fe1cff7df3af7/tree_sitter_language_pack-1.28.0-cp311-abi3-macosx_15_0_arm64.whl", hash = "sha256:08a68f115e9a48e3bac69fcaacaa181147d115dfcacb17ba47907517ff7f6aec", size = 2267022, upload-time = "2026-11-26T18:06:21.619Z" },
-    { url = "https://files.pythonhosted.org/packages/f2/70/c42d586ea77ecfbf58f546123f4443f6288efd00f6bb787ba60d0cb90007/tree_sitter_language_pack-1.28.0-cp311-abi3-macosx_15_0_x86_64.whl", hash = "sha256:dfd8b7fbbd8ec18d9bfefb5d67266692b114ed393d63228fe933fd0358fb18fb", size = 2368980, upload-time = "2026-11-26T18:06:23.063Z" },
-    { url = "https://files.pythonhosted.org/packages/fb/a0/b642ea3ed254b5e4abdc512081669aeef250ab84d5be5563bc90369ff879/tree_sitter_language_pack-1.28.0-cp311-abi3-manylinux_2_34_aarch64.whl", hash = "sha256:89d1da8cf439d5a51663122b9b3bca88ec42010c5b0497abbc3e7e241a1a7736", size = 2426576, upload-time = "2026-11-26T18:06:24.548Z" },
-    { url = "https://files.pythonhosted.org/packages/4e/db/dcf96308a2359156b0ffbdfc1500bf80ee63f167eed392b78ef49adc534c/tree_sitter_language_pack-1.28.0-cp311-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:e0339cb878dcf65cc62f5accc904cfaf21413228a26868503d20962c7bdb532c", size = 2531497, upload-time = "2026-11-26T18:06:26.02Z" },
-    { url = "https://files.pythonhosted.org/packages/f5/c3/27581d38f67993cb7235f77ac3d932c4fb329e98a1831fd2e63991e5c370/tree_sitter_language_pack-1.28.0-cp311-abi3-win_amd64.whl", hash = "sha256:89458295d5220688c1c573c6018bf11faf89693ad018206a86b78ddab5771823", size = 2324138, upload-time = "2026-11-26T18:06:27.177Z" },
-    { url = "https://files.pythonhosted.org/packages/0e/2a/600b8b2b16dda9430a93e5c44906b00de308fc453ea6ada556c767928502/tree_sitter_language_pack-1.28.0-cp311-abi3-win_arm64.whl", hash = "sha256:103b6f45c0ed2f04201f38751dcf813b808ed23bfc6ee981b484497a69212197", size = 2242980, upload-time = "2026-11-26T18:06:28.319Z" },
+    { url = "https://files.pythonhosted.org/packages/bc/a7/d482e1e0b6239f5ad08bf77c99dcf8c49b143211f75f8f135897e2cc9fed/tree_sitter_language_pack-1.29.0-cp311-abi3-macosx_15_0_arm64.whl", hash = "sha256:8af65bc25c689ab679b6d1ddaec518f8b6a3ea8a77b24b0d4b53e6f96d76f63f", size = 2311685, upload-time = "2026-12-03T16:24:33.278Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/d8/54a47c1b242ae73cea4af7cb8194a9c0f3fc4706bb71cf61fa6ca762cf38/tree_sitter_language_pack-1.29.0-cp311-abi3-macosx_15_0_x86_64.whl", hash = "sha256:532401dae5095f6fdb74b3665983f184577136c9f9a1cfacf1fdafaa115b3066", size = 2412018, upload-time = "2026-12-03T16:24:34.782Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/1f/f36b6d52d2710807c2c607d857bcbc91ec11599ec2091246e376a2fdeb75/tree_sitter_language_pack-1.29.0-cp311-abi3-manylinux_2_34_aarch64.whl", hash = "sha256:bd81702a79d292076a8a696e13bc82155f11cb893b7db51c9e072f0b9625eaf8", size = 2471190, upload-time = "2026-12-03T16:24:36.47Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/ad/d773c6534c93437a73c757927b81bb3e113a05ecdbcbbcb01660b64866c5/tree_sitter_language_pack-1.29.0-cp311-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:8860cba2de08869732bbf9fbd34193969d9970841b2cfd7f99e649c3ef02d32d", size = 2573912, upload-time = "2026-12-03T16:24:37.966Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/18/326c7057a10863965ce17c1ee80c978544a54decdb209fe114fbe27e641b/tree_sitter_language_pack-1.29.0-cp311-abi3-win_amd64.whl", hash = "sha256:bb8e061effa46f57dc4dc47b910ace81c730e592d5e7efcea4b53cde923ca0aa", size = 2365407, upload-time = "2026-12-03T16:24:39.742Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/dd/99af8bcc802b8adad7d2ff2ce5b56c05c539a8f754fbee69e6f93b350365/tree_sitter_language_pack-1.29.0-cp311-abi3-win_arm64.whl", hash = "sha256:d157c9004096ff16e5e5537c9b48580d97eecfddac0c6c0a84525f8cfbefdac1", size = 2284938, upload-time = "2026-12-03T16:24:41.168Z" },
 ]
 
 [[package]]

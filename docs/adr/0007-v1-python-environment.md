@@ -1,4 +1,4 @@
-# 0006 · V1 Python execution environments
+# 0007 · V1 Python execution environments
 
 **Status** Accepted for the V1 local CLI and interactive runtime
 
@@ -52,7 +52,8 @@ disables pip configuration files. Package metadata cannot select additional
 download URLs because managed installs fetch only the validated lock pins.
 The Python sandbox starts with an Oswald-selected keepalive and health checks
 disabled. Provisioning commands run before repository code and the managed virtual
-environment is owned by the container's setup user.
+environment is owned by the container's setup user. The workspace is mounted
+read-only throughout Python setup and agent command execution.
 
 `--disable-network` requires a local image and starts the sandbox with no
 network. `--wheelhouse` mounts an explicit read-only directory of compatible

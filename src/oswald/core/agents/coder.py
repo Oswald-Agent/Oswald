@@ -52,6 +52,7 @@ from oswald.core.tools.coder import (
     run_static_check,
 )
 from oswald.core.tools.coder.checks import ALLOWLISTED_COMMANDS
+from oswald.core.tools.tester.runtime import WorkspaceSnapshot
 from oswald.core.vcs.workspace import WorkspaceDiff
 
 logger = structlog.get_logger(component="agent.coder")
@@ -159,7 +160,11 @@ class CoderAgent:
 
     def _build_initial_messages(self, input_data: CoderInput) -> list[Message]:
         system_content = self._load_system_prompt()
-        source_targets = [path for path in input_data.spec.target_files if not is_test_path(path)]
+        source_targets = [
+            path
+            for path in input_data.spec.target_files
+            if not is_test_path(path, input_data.spec.test_roots)
+        ]
 
         user_parts = [
             f"# Implementation Request: Task {input_data.task_id} (Attempt {input_data.attempt})",
@@ -176,7 +181,8 @@ class CoderAgent:
                 + (f"`{t.target_file}`: " if t.target_file is not None else "")
                 + f"{t.description} ({t.details})"
                 for t in input_data.spec.tasks
-                if t.target_file is None or not is_test_path(t.target_file)
+                if t.target_file is None
+                or not is_test_path(t.target_file, input_data.spec.test_roots)
             )
             user_parts.append(f"## Planned Tasks\n{tasks_md}")
 
@@ -218,6 +224,8 @@ class CoderAgent:
         call: ToolCall,
         target_files: list[str],
         task_id: str,
+        test_roots: tuple[str, ...] = (),
+        runner_manifest_paths: tuple[str, ...] = (),
     ) -> tuple[str, bool]:
         """Dispatch a single tool call and return (output_text, is_success)."""
         args = call.arguments
@@ -241,6 +249,8 @@ class CoderAgent:
                     new_str,
                     target_files,
                     delete=is_delete,
+                    test_roots=test_roots,
+                    runner_manifest_paths=runner_manifest_paths,
                 )
                 if res.success and self.indexer is not None:
                     # Update symbol index asynchronously
@@ -336,6 +346,10 @@ class CoderAgent:
             )
         )
 
+        def is_reserved_test(path: str) -> bool:
+            return is_test_path(path, input_data.spec.test_roots)
+
+        original_tests = WorkspaceSnapshot.capture(self.workspace_root, include=is_reserved_test)
         messages = self._build_initial_messages(input_data)
         schema_retries = 0
         final_draft: dict[str, Any] | None = None
@@ -465,7 +479,11 @@ class CoderAgent:
                             )
                         else:
                             output_text, success = await self._execute_tool_call(
-                                tc, input_data.spec.target_files, input_data.task_id
+                                tc,
+                                input_data.spec.target_files,
+                                input_data.task_id,
+                                tuple(input_data.spec.test_roots),
+                                tuple(input_data.spec.runner_manifest_paths),
                             )
                         tool.success = success
                     return output_text, success
@@ -640,8 +658,16 @@ class CoderAgent:
 
         # Ignore test files in worktree diff (authored by Tester in previous attempts);
         # Coder only implements and validates production source files.
-        source_changed = [f for f in clean_changed if not is_test_path(f)]
-        scope_violations = [f for f in source_changed if f not in whitelist_set]
+        source_changed = [
+            f for f in clean_changed if not is_test_path(f, input_data.spec.test_roots)
+        ]
+        current_tests = WorkspaceSnapshot.capture(self.workspace_root, include=is_reserved_test)
+        changed_tests = {
+            path
+            for path in original_tests.files.keys() | current_tests.files.keys()
+            if original_tests.files.get(path) != current_tests.files.get(path)
+        }
+        scope_violations = sorted(changed_tests | (set(source_changed) - whitelist_set))
 
         if scope_violations:
             changes = CodeChanges(

@@ -749,6 +749,7 @@ async def test_reviewer_allows_custom_test_root_file_reported_by_tester(
 ) -> None:
     """Tester-authored files under a validated custom test_root pass scope check."""
     spec, changes, results = review_inputs
+    spec = spec.model_copy(update={"test_roots": ["checks"]})
     changes = changes.model_copy(
         update={
             "modified_files": ["src/health.py", "checks/smoke.py"],
@@ -804,6 +805,7 @@ async def test_tester_records_custom_test_root_for_reviewer_scope(
         task_id="task-custom-root",
         summary="Update app",
         target_files=["app.py"],
+        test_roots=["checks"],
         content="Update app",
     )
     changes = CodeChanges(

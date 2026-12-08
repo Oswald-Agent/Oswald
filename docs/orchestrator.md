@@ -511,7 +511,7 @@ recover a failed setup, for example after preparing a compatible local image.
 oswald continue <task-id> --image my-project:test --disable-network --output <output-dir>
 ```
 
-See the [V1 Python environment ADR](adr/0006-v1-python-environment.md) for
+See the [V1 Python environment ADR](adr/0007-v1-python-environment.md) for
 precedence and evidence rules.
 
 ## Troubleshooting

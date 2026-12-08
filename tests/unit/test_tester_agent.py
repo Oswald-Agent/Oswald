@@ -1,5 +1,6 @@
 """Unit tests for TesterAgent and its dedicated test tools."""
 
+import hashlib
 import sys
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,12 @@ import pytest
 
 from oswald.core.agents.coder import InMemoryEventSink
 from oswald.core.agents.tester import TesterAgent, TesterInput
-from oswald.core.artifacts.models import CodeChanges, PlanSpec, ResolvedEnvironment
+from oswald.core.artifacts.models import (
+    CodeChanges,
+    PlanSpec,
+    ResolvedEnvironment,
+    TestAmendmentApproval,
+)
 from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.llm.exceptions import LLMError
 from oswald.core.llm.types import LLMResponse, StopReason, ToolCall
@@ -17,6 +23,9 @@ from oswald.core.sandbox.exceptions import SandboxError, SandboxTimeoutError
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import ExecResult, SandboxConfig
 from oswald.core.sandbox.python_environment import PythonRunner
+from oswald.core.tools.coder.edit import edit_file
+from oswald.core.tools.test_paths import TestPath as PathKind
+from oswald.core.tools.test_paths import classify_test_path
 from oswald.core.tools.tester import (
     WorkspaceSnapshot,
     execute_test_command,
@@ -114,7 +123,7 @@ async def test_python_command_uses_resolved_interpreter_and_runner(
     _, success, result = await agent._execute_tool(
         ToolCall(id="test", name="run_test_command", arguments={"command": command}),
         set(),
-        environment,
+        environment=environment,
     )
     if arguments is None:
         assert not success and result is None and not sandbox.executed_commands
@@ -279,26 +288,27 @@ def test_write_test_file_allows_test_conventions_and_blocks_source(workspace: Pa
 def test_write_test_file_allows_declared_custom_test_root(workspace: Path) -> None:
     result = write_test_file(
         workspace,
-        "qa/greeting.java",
+        "contract-checks/greeting.java",
         "",
         "class Greeting {}\n",
-        test_root="qa",
+        test_root="contract-checks",
+        test_roots=frozenset({"contract-checks"}),
     )
     assert result.success is True
-    assert (workspace / "qa" / "greeting.java").exists()
+    assert (workspace / "contract-checks" / "greeting.java").exists()
 
 
 def test_write_test_file_blocks_source_roots_and_forbidden_paths(workspace: Path) -> None:
     # Cannot declare 'src' or '.' as test root
     bad_root = write_test_file(
         workspace,
-        "src/test_foo.py",
+        "src/foo.py",
         "",
         "print(1)",
         test_root="src",
     )
     assert bad_root.success is False
-    assert "application source root" in bad_root.message
+    assert "test_root requires plan approval" in bad_root.message
 
     # Cannot touch files targeted by spec / changes
     blocked_source = write_test_file(
@@ -330,6 +340,7 @@ def test_write_test_file_surgical_edits_and_line_endings(workspace: Path) -> Non
         "tests/test_app.py",
         "assert 1 == 1",
         "assert 1 == 1 and True",
+        baseline_paths=frozenset(),
     )
     assert res.success is True
     raw_content = test_file.read_bytes().decode("utf-8")
@@ -338,18 +349,27 @@ def test_write_test_file_surgical_edits_and_line_endings(workspace: Path) -> Non
 
     # Ambiguous match check
     test_file.write_text("dup\ndup\n", encoding="utf-8")
-    ambiguous = write_test_file(workspace, "tests/test_app.py", "dup", "single")
+    ambiguous = write_test_file(
+        workspace, "tests/test_app.py", "dup", "single", baseline_paths=frozenset()
+    )
     assert ambiguous.success is False
     assert "matches 2 occurrences" in ambiguous.message
 
     # Already exists on creation without overwrite
-    exists_err = write_test_file(workspace, "tests/test_app.py", "", "new content")
+    exists_err = write_test_file(
+        workspace, "tests/test_app.py", "", "new content", baseline_paths=frozenset()
+    )
     assert exists_err.success is False
     assert "already exists" in exists_err.message
 
     # Overwrite allowed when overwrite=True
     overwrite_res = write_test_file(
-        workspace, "tests/test_app.py", "", "overwritten content", overwrite=True
+        workspace,
+        "tests/test_app.py",
+        "",
+        "overwritten content",
+        overwrite=True,
+        baseline_paths=frozenset(),
     )
     assert overwrite_res.success is True
     assert (workspace / "tests" / "test_app.py").read_text(
@@ -535,14 +555,14 @@ def test_is_test_related_path_multi_platform_and_languages() -> None:
     assert is_test_related_path("src/oswald/core/agents/tester.py") is False
     assert is_test_related_path("src/oswald/config.py") is False
 
-    # Non-test files inside test directories (fixtures, mocks, helpers, seeds)
-    assert is_test_related_path("tests/fixtures/data.json") is False
-    assert is_test_related_path("tests/helpers/mock_server.py") is False
-    assert is_test_related_path("tests/utils/database_seed.ts") is False
-    assert is_test_related_path("tests/seed.sql") is False
-    assert is_test_related_path("test/fixtures/expected.txt") is False
-    assert is_test_related_path("e2e/support/auth_service.go") is False
-    assert is_test_related_path("tests/common/utils.py") is False
+    # Support files inside test directories are protected but do not count as cases.
+    assert classify_test_path("tests/fixtures/data.json") == PathKind.SUPPORT
+    assert classify_test_path("tests/helpers/mock_server.py") == PathKind.SUPPORT
+    assert classify_test_path("tests/utils/database_seed.ts") == PathKind.SUPPORT
+    assert classify_test_path("tests/seed.sql") == PathKind.SUPPORT
+    assert classify_test_path("test/fixtures/expected.txt") == PathKind.SUPPORT
+    assert classify_test_path("e2e/support/auth_service.go") == PathKind.SUPPORT
+    assert classify_test_path("tests/common/utils.py") == PathKind.SUPPORT
 
 
 def test_write_test_file_blocks_non_test_files_inside_test_dir(workspace: Path) -> None:
@@ -559,7 +579,7 @@ def test_write_test_file_blocks_non_test_files_inside_test_dir(workspace: Path) 
         'print("new server")',
     )
     assert res.success is False
-    assert "not recognized as a test file" in res.message
+    assert "requires a matching test amendment approval" in res.message
 
 
 def test_snapshot_restores_non_test_files_inside_test_dir(workspace: Path) -> None:
@@ -581,7 +601,14 @@ def test_snapshot_restores_non_test_files_inside_test_dir(workspace: Path) -> No
     # Author a valid test file
     (workspace / "tests" / "test_feature.py").write_text("def test_ok(): pass\n", encoding="utf-8")
 
-    affected = snapshot.restore_non_test_changes(workspace)
+    affected = snapshot.restore_non_test_changes(
+        workspace,
+        authorized_writes={
+            "tests/test_feature.py": hashlib.sha256(
+                (workspace / "tests/test_feature.py").read_bytes()
+            ).hexdigest()
+        },
+    )
 
     assert sorted(affected) == ["tests/fixtures/data.json", "tests/helpers/mock_server.py"]
     assert (workspace / "tests" / "fixtures" / "data.json").read_text(
@@ -887,7 +914,7 @@ async def test_tester_handles_unauthorized_non_test_mutations(workspace: Path) -
     ) == "def greet() -> str:\n    return 'hello'\n"
     # Result marked passed=False due to unauthorized mutation
     assert result.passed is False
-    assert "Unauthorized non-test mutations were restored" in result.output
+    assert "Unauthorized workspace changes detected" in result.output
 
 
 @pytest.mark.asyncio
@@ -926,11 +953,11 @@ async def test_tester_no_commands_executed(workspace: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tester_allows_editing_test_files_present_in_spec_and_changes(
+@pytest.mark.parametrize("approved", [False, True])
+async def test_tester_checks_and_reports_baseline_amendments(
     workspace: Path,
+    approved: bool,
 ) -> None:
-    # If a test file was targeted by PlanSpec or present in CodeChanges (e.g. attempt 2),
-    # TesterAgent must not forbid editing it!
     test_file = workspace / "tests" / "test_existing.py"
     test_file.parent.mkdir(parents=True, exist_ok=True)
     test_file.write_text("def test_old(): pass\n", encoding="utf-8")
@@ -945,6 +972,38 @@ async def test_tester_allows_editing_test_files_present_in_spec_and_changes(
     await sandbox.start()
     agent = TesterAgent(llm=llm, sandbox=sandbox, workspace_root=workspace)
 
+    if approved:
+        criterion = "Empty input raises an error"
+        approval = TestAmendmentApproval(
+            path="tests/test_existing.py",
+            operation="modify",
+            baseline_sha256=hashlib.sha256(test_file.read_bytes()).hexdigest(),
+            reason="The requirement changed",
+            criterion=criterion,
+        )
+        inp = inp.model_copy(
+            update={
+                "spec": inp.spec.model_copy(
+                    update={
+                        "acceptance_criteria": [criterion],
+                        "test_amendments": [approval],
+                    }
+                )
+            }
+        )
+        sandbox.queue_response(stdout="= 1 failed in 0.01s =", exit_code=1)
+        llm.enqueue(
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="original",
+                        name="run_test_command",
+                        arguments={"command": ["pytest", "tests/test_existing.py"]},
+                    )
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            )
+        )
     # Turn 1: overwrite/edit existing test
     llm.enqueue(
         LLMResponse(
@@ -986,7 +1045,13 @@ async def test_tester_allows_editing_test_files_present_in_spec_and_changes(
 
     result = await agent.run(inp)
     assert result.passed is True
-    assert "def test_updated(): pass" in test_file.read_text(encoding="utf-8")
+    assert ("def test_updated(): pass" in test_file.read_text(encoding="utf-8")) == approved
+    assert bool(result.test_amendments) == approved
+    if approved:
+        evidence = result.test_amendments[0]
+        assert evidence.original and evidence.original.exit_code == 1
+        assert evidence.amended and evidence.amended.exit_code == 0
+        assert "## Test amendments" in result.content
 
 
 @pytest.mark.parametrize("diagnostic_times_out", [False, True])
@@ -1751,3 +1816,57 @@ def test_hash_workspace_state_includes_mode_and_symlinks(tmp_path: Path) -> None
     link.unlink()
     link.symlink_to("other.sh")
     assert hash_workspace_state(root) != h_link1
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/App.test.tsx",
+        "server_test.go",
+        "spec/client_spec.rb",
+        "tests/fixtures/input.json",
+        "contract-checks/expected.txt",
+    ],
+)
+def test_roles_share_test_write_boundaries(workspace: Path, path: str) -> None:
+    roots = frozenset({"contract-checks"})
+    assert not edit_file(workspace, path, "", "initial", [path], test_roots=roots).success
+    assert write_test_file(workspace, path, "", "initial", test_roots=roots).success
+    assert not edit_file(workspace, path, "initial", "edited", [path], test_roots=roots).success
+    assert not edit_file(
+        workspace, path, target_files_whitelist=[path], delete=True, test_roots=roots
+    ).success
+    assert not write_test_file(workspace, path, "initial", "edited", test_roots=roots).success
+    assert not write_test_file(workspace, path, "", "", delete=True, test_roots=roots).success
+    assert write_test_file(
+        workspace, path, "initial", "edited", test_roots=roots, baseline_paths=frozenset()
+    ).success
+
+
+def test_config_addition_and_stale_approval(workspace: Path) -> None:
+    assert not write_test_file(workspace, "pytest.ini", "", "[pytest]\n").success
+    path = "tests/fixtures/input.json"
+    assert write_test_file(workspace, path, "", "{}").success
+    approval = TestAmendmentApproval(
+        path=path,
+        operation="delete",
+        baseline_sha256="0" * 64,
+        reason="Fixture requirement changed",
+        criterion="Updated input",
+    )
+    assert not write_test_file(workspace, path, "", "", delete=True, approval=approval).success
+    approval = approval.model_copy(update={"baseline_sha256": hashlib.sha256(b"{}").hexdigest()})
+    assert not write_test_file(workspace, path, "{}", "[]", approval=approval).success
+    assert write_test_file(workspace, path, "", "", delete=True, approval=approval).success
+
+
+def test_mixed_manifest_runner_settings_require_explicit_plan_scope(workspace: Path) -> None:
+    path = "package.json"
+    manifest = workspace / path
+    manifest.write_text('{"scripts": {"test": "vitest"}, "version": "1.0.0"}')
+    assert edit_file(workspace, path, "1.0.0", "1.1.0", [path]).success
+    assert not edit_file(workspace, path, "vitest", "jest", [path]).success
+    assert not edit_file(workspace, path, target_files_whitelist=[path], delete=True).success
+    assert edit_file(
+        workspace, path, "vitest", "jest", [path], runner_manifest_paths=[path]
+    ).success

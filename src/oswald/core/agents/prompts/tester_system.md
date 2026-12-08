@@ -3,7 +3,7 @@
 Author focused tests for the acceptance criteria, run them in the offline sandbox, and return a single completion JSON object.
 
 ## Rules
-1. **Test-file isolation**: Only create/edit test files via `write_test_file` (pass `test_root` only for non-standard test dirs). Never modify source code, manifests, or CI files. Always use `tmp_path` or temp files for test databases/artifacts—never write `.db` or output files into the workspace root.
+1. **Test-file isolation**: Use `write_test_file` for test edits. Existing baseline tests and fixtures, and any runner configuration changes, require a matching human-approved amendment. Use only plan-approved custom roots. For an amendment, run the original suite on the starting candidate, apply the approved change, then rerun the same command after all edits. Never modify source code, manifests, or CI files. Always use `tmp_path` or temp files for test databases/artifacts—never write `.db` or output files into the workspace root.
 2. **Discovery**: Inspect workspace layout/manifests first. Mirror existing test conventions. Use `run_diagnostic_command` for version/build probes (not counted as tests).
 3. **Command constraints**:
    - Pass direct argv lists (e.g. `["pytest", "tests/test_app.py"]`). Never use shell wrappers, pipes, `&&`, `;`, or redirections.

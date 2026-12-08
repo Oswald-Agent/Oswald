@@ -62,7 +62,9 @@ from oswald.core.sandbox.python_environment import (
     read_python_project,
     verify_python,
 )
+from oswald.core.tools.test_paths import is_test_related_path
 from oswald.core.tools.tester import hash_workspace_state
+from oswald.core.tools.tester.runtime import validate_custom_test_root
 from oswald.core.vcs.folder import (
     create_folder_baseline,
     folder_baseline,
@@ -154,7 +156,16 @@ class PendingPlan:
 def editable_plan_fields(spec: PlanSpec) -> dict[str, Any]:
     return spec.model_dump(
         mode="json",
-        include={"summary", "tasks", "target_files", "dependencies", "acceptance_criteria"},
+        include={
+            "summary",
+            "tasks",
+            "target_files",
+            "dependencies",
+            "acceptance_criteria",
+            "test_roots",
+            "runner_manifest_paths",
+            "test_amendments",
+        },
     )
 
 
@@ -258,6 +269,9 @@ class _DeferredSandboxRuntime:
     async def stop(self) -> None:
         if self._runtime is not None:
             await self._runtime.stop()
+
+    async def seal_workspace(self) -> None:
+        await self._require().seal_workspace()
 
     async def isolate_network(self) -> None:
         await self._require().isolate_network()
@@ -781,7 +795,7 @@ class Orchestrator:
                 not isinstance(fields, dict)
                 or fields.keys() != editable_plan_fields(plan.spec).keys()
             ):
-                raise ValueError("Keep all five plan fields and edit their values.")
+                raise ValueError("Keep all plan fields and edit their values.")
             revised = PlanSpec.model_validate(current | fields | {"content": specification})
             if not revised.summary.strip():
                 raise ValueError("The summary cannot be empty.")
@@ -1009,7 +1023,7 @@ class Orchestrator:
 
             elif eco_name == "go":
                 go_env = {
-                    "GOPATH": "/tmp/go",  # noqa: S108
+                    "GOPATH": "/oswald-cache/go",
                     "GOCACHE": "/tmp/go-cache",  # noqa: S108
                 }
                 if workspace_root is not None and not (workspace_root / "go.mod").is_file():
@@ -1040,8 +1054,8 @@ class Orchestrator:
 
             elif eco_name == "rust":
                 cargo_env = {
-                    "CARGO_HOME": "/tmp/cargo",  # noqa: S108
-                    "CARGO_TARGET_DIR": "/workspace/target",
+                    "CARGO_HOME": "/oswald-cache/cargo",
+                    "CARGO_TARGET_DIR": "/tmp/oswald-target",  # noqa: S108
                 }
                 if workspace_root is not None and not (workspace_root / "Cargo.toml").is_file():
                     await _run_setup_attempts(
@@ -1070,8 +1084,8 @@ class Orchestrator:
 
             elif eco_name == "zig":
                 zig_env = {
-                    "ZIG_GLOBAL_CACHE_DIR": "/tmp/zig-cache",  # noqa: S108
-                    "ZIG_LOCAL_CACHE_DIR": "/workspace/.zig-cache",
+                    "ZIG_GLOBAL_CACHE_DIR": "/oswald-cache/zig",
+                    "ZIG_LOCAL_CACHE_DIR": "/tmp/oswald-zig-local",  # noqa: S108
                 }
                 fallback_env = {
                     **zig_env,
@@ -1329,6 +1343,15 @@ class Orchestrator:
                 stop_kind = "plan_approval"
                 reason = "Plan saved. Approval is required before execution."
             else:
+                stage = "sandbox"
+                for test_root in spec.test_roots:
+                    _, error = validate_custom_test_root(
+                        root,
+                        test_root,
+                        {path for path in spec.target_files if not is_test_related_path(path)},
+                    )
+                    if error:
+                        raise ValueError(error)
                 stage = "setup"
                 detected = {eco.name for eco in default_manifest_registry.detect_ecosystems(root)}
                 if "python" in detected and detected - {"python"}:
@@ -1390,6 +1413,11 @@ class Orchestrator:
 
                 host_cache_mounts = await asyncio.to_thread(_resolve_host_cache_mounts)
 
+                dependencies = (
+                    [dep for dep in spec.dependencies if _dependency_ecosystem(dep) != "python"]
+                    if project is None
+                    else []
+                )
                 runtime = self.sandbox(
                     SandboxConfig(
                         task_id=task_id,
@@ -1397,8 +1425,17 @@ class Orchestrator:
                         image=image,
                         network_disabled=network_disabled,
                         python_setup=project is not None,
+                        read_only_workspace=project is not None or not dependencies,
                         host_cache_mounts=host_cache_mounts,
                         report_dir=report_dir,
+                        dependency_cache=(
+                            report_dir / "dependency-cache"
+                            if any(
+                                _dependency_ecosystem(dep) in {"go", "rust", "zig"}
+                                for dep in dependencies
+                            )
+                            else None
+                        ),
                     )
                 )
                 if not network_disabled:
@@ -1420,15 +1457,13 @@ class Orchestrator:
                         "/workspace/src:/workspace" if project.source_layout else "/workspace"
                     )
                 else:
-                    dependencies = [
-                        dep for dep in spec.dependencies if _dependency_ecosystem(dep) != "python"
-                    ]
                     if dependencies:
                         await invoke(
                             self._setup_workspace_dependencies(
                                 runtime, dependencies, workspace_root=root
                             )
                         )
+                        await call(runtime.seal_workspace())
                     await runtime.isolate_network()
                     resolved_env = await _build_resolved_environment(
                         runtime, root, spec, host_cache_mounts
@@ -1499,6 +1534,9 @@ class Orchestrator:
                             ):
                                 tests = saved_tests
                     if tests is None:
+                        prior_tests = latest_tests
+                        if prior_tests is None and previous and spec.test_amendments:
+                            prior_tests = await saved("test_results", TestResults)
                         raw_tests = await invoke(
                             agents.tester.run(
                                 TesterInput(
@@ -1509,6 +1547,11 @@ class Orchestrator:
                                     baseline_context=request,
                                     base_commit=base_commit,
                                     environment=resolved_env,
+                                    previous_amendments=(
+                                        prior_tests.test_amendments
+                                        if prior_tests is not None
+                                        else []
+                                    ),
                                 )
                             )
                         )

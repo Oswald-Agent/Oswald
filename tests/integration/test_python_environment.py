@@ -87,6 +87,8 @@ class Pilot:
                     calls.append("coder")
                     if pilot.endpoint:
                         assert not await connected(sandbox)
+                    write = await sandbox.exec_command(["touch", "/workspace/unapproved-write"])
+                    assert write.exit_code != 0 and "Read-only file system" in write.stderr
                     path = "environment-pilot.txt"
                     await asyncio.to_thread((root / path).write_text, "Environment pilot\n")
                     return CodeChanges(

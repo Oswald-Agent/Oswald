@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterable
 
 from oswald.core.tools.coder.edit import is_protected_path
-from oswald.core.tools.tester.runtime import is_test_related_path
+from oswald.core.tools.test_paths import TestPath, classify_test_path
 
 _DIFF_GIT_RE = re.compile(r'^diff --git (?:"a/(.+?)"|a/(.+?)) (?:"b/(.+?)"|b/(.+?))$')
 _HEADER_A_RE = re.compile(r'^--- (?:"a/(.+?)"|a/(.+?))$')
@@ -87,6 +87,7 @@ def find_out_of_scope_paths(
     target_files: Iterable[str],
     permitted_test_files: Iterable[str] = (),
     permitted_test_roots: Iterable[str] = (),
+    permitted_test_support: Iterable[str] = (),
 ) -> list[str]:
     """Return sorted candidate paths that violate the spec and role scope policy.
 
@@ -105,6 +106,10 @@ def find_out_of_scope_paths(
         if (normalized := normalize_repo_path(root)) and normalized != "."
     }
 
+    reported_support = {
+        normalized for path in permitted_test_support if (normalized := normalize_repo_path(path))
+    }
+
     violations: set[str] = set()
     for raw in candidate_paths:
         path = normalize_repo_path(raw)
@@ -112,13 +117,10 @@ def find_out_of_scope_paths(
             continue
         if path in targets:
             continue
-        under_custom_root = any(
-            path == root or path.startswith(f"{root}/") for root in reported_roots
-        )
-        if (
-            path in reported_tests
-            and not is_protected_path(path)
-            and (is_test_related_path(path) or under_custom_root)
+        kind = classify_test_path(path, reported_roots)
+        if not is_protected_path(path) and (
+            (kind == TestPath.CASE and path in reported_tests)
+            or (kind in {TestPath.SUPPORT, TestPath.CONFIG} and path in reported_support)
         ):
             continue
         violations.add(path)

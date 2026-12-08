@@ -93,6 +93,9 @@ class FakeSandboxRuntime:
     async def start(self) -> None:
         self._status = SandboxStatus.RUNNING
 
+    async def seal_workspace(self) -> None:
+        self._config = self._config.model_copy(update={"read_only_workspace": True})
+
     async def isolate_network(self) -> None:
         """Simulate locking the container to offline air-gapped networking."""
         self.network_isolated = True
