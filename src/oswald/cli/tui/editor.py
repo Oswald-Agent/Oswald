@@ -80,8 +80,10 @@ class WrappedEditor(TextArea):
 
     @on(TextArea.Changed)
     @on(events.Resize)
-    def _keep_cursor_in_view(self) -> None:
+    def _keep_cursor_in_view(self, event: TextArea.Changed | events.Resize) -> None:
         if self.has_focus:
+            if isinstance(event, events.Resize):
+                self.scroll_cursor_visible(animate=False)
             # The editor moves the cursor before the new scroll range is available.
             self.call_after_refresh(self.scroll_cursor_visible)
 

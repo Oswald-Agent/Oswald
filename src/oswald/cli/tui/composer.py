@@ -22,6 +22,7 @@ COMMANDS = {
     "/resume": "Browse saved runs",
     "/help": "Show commands and shortcuts",
     "/exit": "Exit Oswald",
+    "/clear": "Clear the transcript",
 }
 _MENTION = re.compile(r'(?<!\S)@(?:"(?:[^"\\]|\\.)*(?:"|$)|[^\s"]*)')
 
@@ -104,9 +105,10 @@ class Composer(Vertical):
         options = []
         self._matches = []
         if self._dismissed != (value, cursor):
-            if value.startswith("/") and not any(char.isspace() for char in value):
+            stripped = value.lstrip()
+            if stripped.startswith("/") and not any(char.isspace() for char in stripped):
                 for command, description in COMMANDS.items():
-                    if command.startswith(value):
+                    if command.startswith(stripped):
                         self._matches.append(command)
                         options.append(Option(Text(f"{command}  {description}")))
                 self._mention = None

@@ -306,7 +306,9 @@ async def test_answer_wraps_and_restores_compact_paste_when_revisited() -> None:
         assert answer.text == expected
         await pilot.click("#question-next")
         await pilot.click("#question-skip")
+        await pilot.pause()
         await pilot.click("#question-next")
+        await app.workers.wait_for_complete()
         assert fake.continuations == [
             (
                 "internal",
@@ -357,7 +359,7 @@ async def test_slash_picker_keyboard_and_search() -> None:
     app = OswaldApp(fake)
     async with app.run_test() as pilot:
         await pilot.press("slash")
-        assert app.composer.suggestions.option_count == 3
+        assert app.composer.suggestions.option_count == 4
         await pilot.press("down", "enter")
         assert app.composer.prompt.text == "/help"
         await pilot.press("enter")
@@ -513,6 +515,7 @@ async def test_transcript_follows_only_at_bottom_and_keeps_cancelled_tasks() -> 
             i for i, line in enumerate(log.lines) if line.text == "message 000"
         )
         await pilot.resize_terminal(36, 19)
+        await pilot.pause()
         assert log.lines[first_message_row].text != "message 000"
         assert log.lines[log.scroll_offset.y].text == top_line
         assert not log.is_vertical_scroll_end
@@ -592,6 +595,7 @@ async def test_patch_review_keyboard_revisits_decisions_and_survives_reopening()
 
         await pilot.press("escape")
         await pilot.click(".patch-action")
+        await pilot.pause()
         assert isinstance(app.screen, ReviewScreen)
         screen = app.screen
         assert "c.py" in str(screen.title_line.content)
@@ -722,6 +726,8 @@ async def test_plan_cancellation_requires_confirmation_and_stays_open_on_failure
         assert not fake.plan_cancellations
         await pilot.click("#plan-cancel")
         await pilot.click("#plan-confirm")
+        await pilot.pause(0.25)
+        await app.workers.wait_for_complete()
         assert "Task is busy" in str(screen.error.content)
         assert screen.error.display and app.screen is screen
 
@@ -757,8 +763,13 @@ async def test_clarification_opens_plan_review_and_stale_approval_is_actionable(
         await pilot.press("a")
         await pilot.click("#question-next")
         await pilot.click("#question-next")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
         assert isinstance(app.screen, PlanReviewScreen)
-        await pilot.click("#plan-approve")
+        await pilot.pause()
+        assert await pilot.click("#plan-approve")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
         assert "The saved plan changed" in _log(app) and "/resume" in _log(app)
         assert app.composer.prompt.has_focus
 
@@ -813,3 +824,144 @@ async def test_discarding_plan_edits_requires_confirmation() -> None:
         await pilot.press("escape")
         assert screen.body.has_focus and not fake.plan_edits
         assert "Unsaved" not in str(screen.document.content)
+
+
+async def test_review_unexpected_error_recovers_and_allows_dismiss() -> None:
+    class FailingReviewExecution(FakeExecution):
+        async def complete_review(self, run_id: str, decisions: tuple[bool, ...]) -> None:
+            raise RuntimeError("disk offline")
+
+    fake = FailingReviewExecution()
+    fake.outcome = _review_outcome()
+    app = OswaldApp(fake)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _type_request(app, pilot, "Fix bug")
+        assert isinstance(app.screen, ReviewScreen)
+        await pilot.press("shift+a")
+        await pilot.click("#review-apply")
+        await pilot.pause()
+        assert isinstance(app.screen, ReviewScreen)
+        assert not app.screen.busy
+        assert "RuntimeError" in str(app.screen.error.content)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, ReviewScreen)
+
+
+async def test_review_hunk_navigation_and_bulk_decisions() -> None:
+    fake = FakeExecution()
+    multi_hunk = ReviewFile(
+        "app.py",
+        "app.py",
+        "Modified",
+        "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-old\n+new\n@@ -10,2 +10,2 @@\n-x\n+y\n",
+    )
+    second = ReviewFile("other.py", "other.py", "Modified", "@@ -1 +1 @@\n-a\n+b\n")
+    fake.outcome = Outcome(
+        "Succeeded",
+        "run.json",
+        "final.patch",
+        review=PatchReview("run", "/repo", (multi_hunk, second)),
+    )
+    app = OswaldApp(fake)
+    async with app.run_test(size=(70, 20)) as pilot:
+        await _type_request(app, pilot, "Check diff")
+        assert isinstance(app.screen, ReviewScreen)
+        screen = app.screen
+        await pilot.pause()
+        header_spans = screen.diff.get_line(0).spans
+        assert any(span.style == "bold" for span in header_spans)
+
+        await pilot.press("n")
+        assert screen.diff.cursor_location[0] == 2
+        await pilot.press("n")
+        assert screen.diff.cursor_location[0] == 5
+        await pilot.press("p")
+        assert screen.diff.cursor_location[0] == 2
+
+        await pilot.press("r")
+        assert screen.session.decisions == [False, None]
+        await pilot.press("shift+a")
+        assert screen.session.decisions == [False, True]
+
+
+async def test_plan_actions_fit_narrow_terminal_and_unexpected_errors_surface() -> None:
+    class FailingPlanExecution(FakeExecution):
+        async def save_plan(
+            self, plan: PlanReview, *, specification: str, fields_json: str
+        ) -> PlanReview:
+            raise OSError("read-only")
+
+        async def cancel_plan(self, run_id: str, approval_token: str) -> Outcome:
+            raise OSError("read-only")
+
+    fake = FailingPlanExecution()
+    fake.outcome = Outcome("Awaiting plan approval", plan=_saved_plan())
+    app = OswaldApp(fake)
+    async with app.run_test(size=(48, 17)) as pilot:
+        await _type_request(app, pilot, "Add check")
+        assert isinstance(app.screen, PlanReviewScreen)
+        screen = app.screen
+        actions = screen.query_one("#plan-actions")
+        for button in actions.query(Button):
+            assert button.region.right <= actions.region.right
+
+        await pilot.press("e")
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert not screen.busy and screen.error.display
+        assert "OSError" in str(screen.error.content)
+        await pilot.press("escape")
+        await pilot.click("#plan-cancel")
+        await pilot.click("#plan-confirm")
+        await pilot.pause()
+        assert not screen.busy and screen.error.display
+        assert "OSError" in str(screen.error.content)
+
+
+async def test_empty_clarification_questions_and_shortcuts() -> None:
+    fake = FakeExecution()
+    fake.outcome = Outcome("Awaiting clarification", clarification=Clarification("r1", ()))
+    app = OswaldApp(fake)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _type_request(app, pilot, "Empty questions")
+        panel = app.query_one(QuestionPanel)
+        assert "No questions" in str(panel.question.content)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.query(QuestionPanel)
+
+    fake.outcome = Outcome("Awaiting clarification", clarification=QUESTIONS)
+    app = OswaldApp(fake)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _type_request(app, pilot, "With draft")
+        await pilot.press("a", "ctrl+q")
+        assert app._confirm_discard
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app._confirm_discard
+        await _type_request(app, pilot, "/resume")
+        await pilot.pause()
+        assert isinstance(app.screen, RunPicker)
+        await pilot.press("ctrl+q")
+        assert app.is_running and app._confirm_discard
+
+
+async def test_clear_command_and_run_picker_empty_hints() -> None:
+    fake = FakeExecution()
+    fake.saved_runs = ()
+    app = OswaldApp(fake)
+    async with app.run_test(size=(60, 20)) as pilot:
+        await _type_request(app, pilot, "  /he")
+        assert "/help" in app.composer.prompt.text
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "Enter submits a task." in _log(app)
+
+        await _type_request(app, pilot, "/clear")
+        assert _log(app) == ""
+
+        await _type_request(app, pilot, "/resume")
+        await pilot.pause()
+        assert isinstance(app.screen, RunPicker)
+        assert "No saved runs found" in str(app.screen.detail.content)

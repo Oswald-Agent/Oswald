@@ -78,7 +78,12 @@ class RunPicker(ModalScreen[str | None]):
     def _detail(self) -> None:
         index = self.options.highlighted
         if index is None or index >= len(self.visible_runs):
-            hint = "No matching runs. Use Tab to include all repositories."
+            if not self.runs:
+                hint = "No saved runs found. Esc Close"
+            elif not self.all_projects.value and any(not run.current_project for run in self.runs):
+                hint = "No matching runs. Use Tab to include all repositories."
+            else:
+                hint = "No matching runs. Clear search or Esc Close"
         else:
             hint = self.visible_runs[index].unavailable or "↑↓ Navigate · Enter Open · Esc Close"
         self.detail.update(plain(hint))
