@@ -233,7 +233,7 @@ def _progress_interval(value: str) -> float:
 
 
 def main() -> int:
-    parser = _Parser(description="Run the bounded Planner → Coder → Tester → Reviewer pipeline")
+    parser = _Parser(description="Run the bounded Planner -> Coder -> Tester -> Reviewer pipeline")
     parser.add_argument(
         "request",
         nargs="?",
