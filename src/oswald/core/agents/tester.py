@@ -35,6 +35,8 @@ from oswald.core.artifacts.models import (
     CriterionOutcomeStatus,
     PlanSpec,
     ResolvedEnvironment,
+    TestAmendmentApproval,
+    TestAmendmentEvidence,
     TestProvenance,
     TestResults,
 )
@@ -43,6 +45,8 @@ from oswald.core.llm.exceptions import LLMError
 from oswald.core.llm.protocol import LLMClient
 from oswald.core.llm.types import LLMRequest, Message, Role, StopReason, ToolCall
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.tools.coder.read import normalize_workspace_rel_path, validate_workspace_path
+from oswald.core.tools.test_paths import TestPath, classify_test_path
 from oswald.core.tools.tester import (
     TESTER_TOOL_DEFINITIONS,
     CommandResult,
@@ -54,6 +58,7 @@ from oswald.core.tools.tester import (
     run_http_probe,
     write_test_file,
 )
+from oswald.core.vcs.worktree import run_git
 
 logger = structlog.get_logger(component="agent.tester")
 _PROMPT_PATH = Path(__file__).parent / "prompts" / "tester_system.md"
@@ -83,6 +88,7 @@ class TesterInput(BaseModel):
     baseline_context: str = ""
     base_commit: str = ""
     environment: ResolvedEnvironment | None = None
+    previous_amendments: list[TestAmendmentEvidence] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -374,6 +380,11 @@ class TesterAgent:
         self,
         call: ToolCall,
         forbidden_paths: set[str],
+        *,
+        baseline_paths: frozenset[str] | None = None,
+        test_roots: frozenset[str] = frozenset(),
+        approvals: dict[str, TestAmendmentApproval] | None = None,
+        authorized_writes: dict[str, str | None] | None = None,
     ) -> tuple[str, bool, CommandResult | None]:
         args = call.arguments
         name = call.name
@@ -421,6 +432,10 @@ class TesterAgent:
             elif name == "write_test_file":
                 test_root = str(args.get("test_root") or "")
                 overwrite = bool(args.get("overwrite", False))
+                delete = args.get("delete") is True
+                path = normalize_workspace_rel_path(
+                    self.workspace_root, str(args.get("file_path") or "")
+                )
                 edit_result = write_test_file(
                     self.workspace_root,
                     str(args.get("file_path") or ""),
@@ -429,7 +444,17 @@ class TesterAgent:
                     overwrite=overwrite,
                     test_root=test_root,
                     forbidden_paths=forbidden_paths,
+                    baseline_paths=baseline_paths,
+                    test_roots=test_roots,
+                    approval=(approvals or {}).get(path),
+                    delete=delete,
                 )
+                if edit_result.success and authorized_writes is not None:
+                    authorized_writes[path] = (
+                        None
+                        if delete
+                        else hashlib.sha256((self.workspace_root / path).read_bytes()).hexdigest()
+                    )
                 if edit_result.success and self.indexer is not None:
                     # Keep code index synchronized with newly authored tests
                     await asyncio.to_thread(self.indexer.index_file, edit_result.file_path)
@@ -729,18 +754,92 @@ class TesterAgent:
         # Establish immutable source boundary; test files are excluded so pre-existing
         # or multi-attempt tests remain editable by the Tester agent.
         raw_forbidden = set(data.spec.target_files) | set(data.changes.modified_files)
-        forbidden_paths = {p for p in raw_forbidden if not is_test_related_path(p)}
+        test_roots = frozenset(data.spec.test_roots)
+        forbidden_paths = {p for p in raw_forbidden if not is_test_related_path(p, test_roots)}
+
+        approvals = {item.path: item for item in data.spec.test_amendments}
+        # Rebuild original evidence on the new source candidate. Only roll back
+        # amendments whose complete post-edit state is recorded in the prior report.
+        if data.base_commit and (self.workspace_root / ".git").exists():
+            for evidence in data.previous_amendments:
+                approval = approvals.get(evidence.approval.path)
+                if approval is None or approval != evidence.approval:
+                    continue
+                target = validate_workspace_path(self.workspace_root, approval.path)
+                digest = (
+                    hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else None
+                )
+                if digest != evidence.amended_sha256:
+                    continue
+                if approval.operation == "add":
+                    target.unlink(missing_ok=True)
+                else:
+                    await run_git(
+                        self.workspace_root,
+                        [
+                            "--literal-pathspecs",
+                            "restore",
+                            "--worktree",
+                            "--source",
+                            data.base_commit,
+                            "--",
+                            approval.path,
+                        ],
+                    )
 
         # Capture pre-test workspace contents to detect command side-effects
         snapshot = WorkspaceSnapshot.capture(self.workspace_root)
+        baseline_paths = frozenset(snapshot.files)
+        changed_baseline_paths: set[str] = set()
+        if data.base_commit and (self.workspace_root / ".git").exists():
+            _, paths, _ = await run_git(
+                self.workspace_root,
+                ["ls-tree", "-r", "--name-only", "-z", data.base_commit],
+            )
+            baseline_paths = frozenset(paths.split("\0"))
+            _, changed_paths, _ = await run_git(
+                self.workspace_root,
+                ["diff", "--no-renames", "--name-only", "-z", data.base_commit, "--"],
+            )
+            changed_baseline_paths = {
+                path
+                for path in changed_paths.split("\0")
+                if path in baseline_paths and is_test_related_path(path, test_roots)
+            }
+        authorized_writes: dict[str, str | None] = {}
+        changed_baseline_paths |= {
+            path
+            for path in snapshot.files
+            if path not in baseline_paths
+            and classify_test_path(path, test_roots) == TestPath.CONFIG
+        }
+        baseline_drift = changed_baseline_paths - approvals.keys()
+        original_hash = (
+            hash_workspace_state(self.workspace_root, snapshot)
+            if not changed_baseline_paths
+            else None
+        )
         resolved_env = self._resolve_environment(data)
         messages = self._build_initial_messages(data)
+        if test_roots or approvals:
+            messages.append(
+                Message(
+                    role=Role.USER,
+                    content="Approved test roots and amendments\n"
+                    + json.dumps(
+                        {
+                            "test_roots": sorted(test_roots),
+                            "test_amendments": [item.model_dump() for item in approvals.values()],
+                        },
+                        indent=2,
+                    ),
+                )
+            )
 
         commands: list[CommandResult] = []
         diagnostics: list[str] = []
         execution_ledger: list[ExecutionLedgerEntry] = []
         flaky_commands: set[str] = set()
-        test_roots: set[str] = set()
         final_draft: dict[str, Any] | None = None
         schema_retries = 0
         tool_failures: dict[str, int] = {}
@@ -860,7 +959,12 @@ class TesterAgent:
                             command_result = None
                         else:
                             output, tool_success, command_result = await self._execute_tool(
-                                call, forbidden_paths
+                                call,
+                                forbidden_paths,
+                                baseline_paths=baseline_paths,
+                                test_roots=test_roots,
+                                approvals=approvals,
+                                authorized_writes=authorized_writes,
                             )
                         tool.success = tool_success
                     return output, tool_success, command_result, unchanged_success
@@ -891,9 +995,6 @@ class TesterAgent:
 
                     if call.name == "write_test_file" and tool_success:
                         successful_test_writes += 1
-                        root = str(call.arguments.get("test_root") or "").strip("/")
-                        if root:
-                            test_roots.add(root)
 
                     if (
                         call.name
@@ -1064,16 +1165,16 @@ class TesterAgent:
             }
 
         # Mechanical validation & non-test workspace restore
-        changed = snapshot.restore_non_test_changes(self.workspace_root, test_roots)
+        restored = snapshot.restore_non_test_changes(
+            self.workspace_root, authorized_writes=authorized_writes
+        )
+        changed = sorted(baseline_drift | set(restored))
         current = WorkspaceSnapshot.capture(self.workspace_root).files
 
         changed_test_files = {
             path
             for path in set(snapshot.files) | set(current)
-            if (
-                is_test_related_path(path)
-                or any(path == r or path.startswith(f"{r}/") for r in test_roots)
-            )
+            if (is_test_related_path(path, test_roots))
             and (
                 snapshot.files.get(path) is None
                 or current.get(path) is None
@@ -1086,12 +1187,13 @@ class TesterAgent:
             arg.replace("\\", "/").strip("/")
             for cmd in commands
             for arg in cmd.command
-            if is_test_related_path(arg)
-            or any(arg == r or arg.startswith(f"{r}/") for r in test_roots)
+            if classify_test_path(arg, test_roots) == TestPath.CASE
         }
 
         # If full test suite command ran (e.g. pytest without file args), discover all test files in workspace
-        all_workspace_tests = {path for path in current if is_test_related_path(path)}
+        all_workspace_tests = {
+            path for path in current if classify_test_path(path, test_roots) == TestPath.CASE
+        }
         test_files = sorted(changed_test_files | executed_test_files)
         if not test_files and commands and all_workspace_tests:
             test_files = sorted(all_workspace_tests)
@@ -1124,6 +1226,7 @@ class TesterAgent:
             tf
             for tf in changed_test_files
             if tf in current
+            and classify_test_path(tf, test_roots) == TestPath.CASE
             and not any(
                 _command_covers_test_file(e.command, tf, current)
                 for e in latest_by_command.values()
@@ -1174,9 +1277,7 @@ class TesterAgent:
             f"$ {' '.join(res.command)}\n{res.output}" for res in commands
         ]
         if changed:
-            output_parts.append(
-                f"Unauthorized non-test mutations were restored: {', '.join(changed)}"
-            )
+            output_parts.append(f"Unauthorized workspace changes detected: {', '.join(changed)}")
         if not commands:
             output_parts.append("No test command was executed.")
         if is_flaky:
@@ -1195,7 +1296,7 @@ class TesterAgent:
         if not is_completed:
             execution_error = execution_error or content
         elif changed:
-            execution_error = "Unauthorized non-test mutations were restored: " + ", ".join(changed)
+            execution_error = "Unauthorized workspace changes detected: " + ", ".join(changed)
         elif not has_commands:
             execution_error = "No test command was executed."
         elif is_flaky:
@@ -1227,6 +1328,76 @@ class TesterAgent:
             )
             for entry in execution_ledger
         ]
+        amendment_evidence = []
+        for path, approval in sorted(approvals.items()):
+            final_digest = current[path].sha256 if path in current else None
+            if (final_digest or "") == approval.baseline_sha256:
+                continue
+            original_file = snapshot.files.get(path)
+            original_digest = original_file.sha256 if original_file else ""
+            original = next(
+                (
+                    entry
+                    for entry in evidence_entries
+                    if original_digest == approval.baseline_sha256
+                    and entry.candidate_hash == original_hash
+                    and not entry.execution_error
+                    and entry.tests_run > 0
+                    and (
+                        classify_test_path(path, test_roots) != TestPath.CASE
+                        or _command_covers_test_file(entry.command, path, snapshot.files)
+                    )
+                    and " ".join(entry.command) in latest_by_command
+                ),
+                None,
+            )
+            amended = next(
+                (
+                    entry
+                    for entry in reversed(evidence_entries)
+                    if original is not None
+                    and entry.command == original.command
+                    and not entry.stale
+                    and not entry.execution_error
+                    and entry.tests_run > 0
+                ),
+                None,
+            )
+            amendment_evidence.append(
+                TestAmendmentEvidence(
+                    approval=approval,
+                    amended_sha256=final_digest,
+                    original=original,
+                    amended=amended,
+                )
+            )
+        if amendment_evidence:
+            content = content.rstrip() + "\n\n## Test amendments\n"
+            for amendment in amendment_evidence:
+                item = amendment.approval
+                original_outcome = (
+                    f"exit {amendment.original.exit_code}, "
+                    f"{amendment.original.tests_run} run, {amendment.original.tests_failed} failed"
+                    if amendment.original
+                    else "unverified"
+                )
+                amended_outcome = (
+                    f"exit {amendment.amended.exit_code}, "
+                    f"{amendment.amended.tests_run} run, {amendment.amended.tests_failed} failed"
+                    if amendment.amended
+                    else "unverified"
+                )
+                content += (
+                    f"\n- {item.operation} `{item.path}` ({item.criterion}) — {item.reason}."
+                    f" Original {original_outcome}. Amended {amended_outcome}.\n"
+                )
+            if any(item.original is None or item.amended is None for item in amendment_evidence):
+                passed = False
+                exit_code = exit_code or 1
+                execution_error = (
+                    execution_error or "Approved test amendment comparison is unverified."
+                )
+
         provenance = TestProvenance(
             base_commit=data.base_commit,
             candidate_hash=final_workspace_hash,
@@ -1253,6 +1424,7 @@ class TesterAgent:
             tests_run=tests_run,
             tests_failed=tests_failed,
             test_files=test_files,
+            test_amendments=amendment_evidence,
             test_roots=sorted(test_roots),
             output=output_text,
             content=content,

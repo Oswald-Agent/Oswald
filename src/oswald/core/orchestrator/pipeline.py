@@ -52,7 +52,9 @@ from oswald.core.sandbox.composite import ensure_composite_image
 from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.tools.test_paths import is_test_related_path
 from oswald.core.tools.tester import hash_workspace_state
+from oswald.core.tools.tester.runtime import validate_custom_test_root
 from oswald.core.vcs.folder import (
     create_folder_baseline,
     folder_baseline,
@@ -140,7 +142,16 @@ class PendingPlan:
 def editable_plan_fields(spec: PlanSpec) -> dict[str, Any]:
     return spec.model_dump(
         mode="json",
-        include={"summary", "tasks", "target_files", "dependencies", "acceptance_criteria"},
+        include={
+            "summary",
+            "tasks",
+            "target_files",
+            "dependencies",
+            "acceptance_criteria",
+            "test_roots",
+            "runner_manifest_paths",
+            "test_amendments",
+        },
     )
 
 
@@ -773,7 +784,7 @@ class Orchestrator:
                 not isinstance(fields, dict)
                 or fields.keys() != editable_plan_fields(plan.spec).keys()
             ):
-                raise ValueError("Keep all five plan fields and edit their values.")
+                raise ValueError("Keep all plan fields and edit their values.")
             revised = PlanSpec.model_validate(current | fields | {"content": specification})
             if not revised.summary.strip():
                 raise ValueError("The summary cannot be empty.")
@@ -1433,6 +1444,14 @@ class Orchestrator:
                 reason = "Plan saved. Approval is required before execution."
             else:
                 stage = "sandbox"
+                for test_root in spec.test_roots:
+                    _, error = validate_custom_test_root(
+                        root,
+                        test_root,
+                        {path for path in spec.target_files if not is_test_related_path(path)},
+                    )
+                    if error:
+                        raise ValueError(error)
                 if not image:
                     image = await _resolve_execution_image_with_plan(
                         root, spec, explicit_override=self.image
@@ -1551,6 +1570,9 @@ class Orchestrator:
                             ):
                                 tests = saved_tests
                     if tests is None:
+                        prior_tests = latest_tests
+                        if prior_tests is None and previous and spec.test_amendments:
+                            prior_tests = await saved("test_results", TestResults)
                         raw_tests = await invoke(
                             agents.tester.run(
                                 TesterInput(
@@ -1561,6 +1583,11 @@ class Orchestrator:
                                     baseline_context=request,
                                     base_commit=base_commit,
                                     environment=resolved_env,
+                                    previous_amendments=(
+                                        prior_tests.test_amendments
+                                        if prior_tests is not None
+                                        else []
+                                    ),
                                 )
                             )
                         )

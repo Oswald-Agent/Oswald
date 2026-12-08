@@ -1,15 +1,20 @@
 """Surgical file edit tool for Coder agent with strict whitelist, test-path, and protected-path guards."""
 
 import fnmatch
+import json
+import tomllib
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from oswald.core.tools.coder.read import (
     normalize_workspace_rel_path,
     validate_workspace_path,
 )
-from oswald.core.tools.test_paths import is_test_related_path as is_test_path
+from oswald.core.tools.test_paths import is_test_related_path
+
+is_test_path = is_test_related_path
 
 PROTECTED_PATTERNS = [
     "pyproject.toml",
@@ -61,6 +66,35 @@ def is_protected_path(rel_path: str) -> bool:
     return False
 
 
+def _runner_settings(name: str, content: str) -> dict[str, Any]:
+    if name == "pyproject.toml":
+        tools = tomllib.loads(content).get("tool", {})
+        return {key: tools[key] for key in ("pytest", "tox", "coverage", "nox") if key in tools}
+    manifest = json.loads(content or "{}")
+    scripts = manifest.get("scripts", {})
+    return {
+        **{
+            key: manifest[key]
+            for key in ("jest", "vitest", "mocha", "ava", "nyc")
+            if key in manifest
+        },
+        "scripts": {
+            key: value
+            for key, value in scripts.items()
+            if key in {"test", "pretest", "posttest"} or key.startswith("test:")
+        },
+    }
+
+
+def _runner_settings_changed(name: str, before: str, after: str) -> bool:
+    if name not in {"pyproject.toml", "package.json"} or before == after:
+        return False
+    try:
+        return _runner_settings(name, before) != _runner_settings(name, after)
+    except (ValueError, AttributeError, TypeError):
+        return True
+
+
 def edit_file(
     workspace_root: Path,
     file_path: str,
@@ -70,6 +104,7 @@ def edit_file(
     *,
     delete: bool = False,
     test_roots: Collection[str] = (),
+    runner_manifest_paths: Collection[str] = (),
 ) -> EditResult:
     """Surgically modify, create, or delete a file inside the task worktree.
 
@@ -138,6 +173,17 @@ def edit_file(
             message=f"SecurityError: Access to '.git' metadata is forbidden ('{clean_path}').",
         )
 
+    def runner_change_denied(before: str, after: str) -> bool:
+        return clean_path not in runner_manifest_paths and _runner_settings_changed(
+            target.name.casefold(), before, after
+        )
+
+    runner_denial = EditResult(
+        False,
+        clean_path,
+        f"PermissionDenied: Runner settings in '{clean_path}' require plan approval.",
+    )
+
     # Explicit file deletion
     if delete:
         if not target.exists():
@@ -155,6 +201,11 @@ def edit_file(
                 is_protected=is_protected,
             )
         try:
+            if target.name.casefold() in {
+                "pyproject.toml",
+                "package.json",
+            } and runner_change_denied(target.read_text(encoding="utf-8"), ""):
+                return runner_denial
             target.unlink()
         except OSError as exc:
             return EditResult(
@@ -190,6 +241,8 @@ def edit_file(
                 file_path=clean_path,
                 message=f"Error: File '{clean_path}' already exists. Specify old_str to replace existing content.",
             )
+        if runner_change_denied("", new_str):
+            return runner_denial
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(new_str, encoding="utf-8")
@@ -268,6 +321,8 @@ def edit_file(
         # Restore CRLF if file originally used CRLF line endings
         updated_content = updated_norm.replace("\n", "\r\n") if "\r\n" in content else updated_norm
 
+    if runner_change_denied(content, updated_content):
+        return runner_denial
     try:
         target.write_bytes(updated_content.encode("utf-8"))
     except OSError as exc:

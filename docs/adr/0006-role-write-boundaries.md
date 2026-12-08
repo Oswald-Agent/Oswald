@@ -40,3 +40,17 @@ the comparison unverified.
 - Check runner config additions, stale approval digests, and custom-root boundaries.
 - Reject verification based on unauthorized test changes made during a command.
 - Check original and amended report outcomes and load reports from older runs.
+
+## Approving a change
+
+In the saved plan editor, list custom test directories under `test_roots`.
+List reviewed changes to recognized runner settings in `pyproject.toml` and
+`package.json` under `runner_manifest_paths` and keep those manifests in
+`target_files`. For a dedicated test input, add a `test_amendments` entry with
+`path`, `operation`, `baseline_sha256`, `reason`, and `criterion`. Use the
+exact acceptance criterion text and an empty digest for an addition.
+
+Tester runs the original command before it applies the amendment and repeats
+the command after editing. The artifact records both command results and their
+test counts. On retry, Tester restores recorded amendments to the task baseline
+so it can repeat the comparison against the new source candidate.

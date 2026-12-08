@@ -94,10 +94,19 @@ def classify_test_path(path: str, test_roots: Collection[str] = ()) -> TestPath 
             "conftest.py",
             "tests.py",
             "pytest.ini",
+            ".pytest.ini",
+            "tox.ini",
+            ".rspec",
+            ".mocharc",
+            "phpunit.xml",
+            "phpunit.xml.dist",
             "runtests.jl",
             "setup_tests.py",
             "setup_test.py",
         }
+        or fnmatch.fnmatch(name, ".mocharc.*")
+        or fnmatch.fnmatch(name, "playwright.config.*")
+        or fnmatch.fnmatch(name, "cypress.config.*")
         or fnmatch.fnmatch(name, "jest.config.*")
         or fnmatch.fnmatch(name, "vitest.config.*")
         or fnmatch.fnmatch(name, "jest.setup.*")

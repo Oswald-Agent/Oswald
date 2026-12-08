@@ -8,11 +8,13 @@ import hashlib
 import json
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import structlog
 
+from oswald.core.artifacts.models import TestAmendmentApproval
 from oswald.core.llm.types import ToolDefinition
 from oswald.core.sandbox.exceptions import SandboxError, SandboxTimeoutError
 from oswald.core.sandbox.protocol import SandboxRuntime
@@ -26,6 +28,7 @@ from oswald.core.tools.coder.read import (
     validate_workspace_path,
 )
 from oswald.core.tools.packages import LIST_INSTALLED_PACKAGES_TOOL_DEFINITION
+from oswald.core.tools.test_paths import TestPath, classify_test_path
 from oswald.core.tools.test_paths import is_test_related_path as is_test_related_path
 from oswald.core.vcs.worktree import checkout_file_from_ref
 
@@ -119,12 +122,18 @@ def validate_custom_test_root(
     except PermissionError as exc:
         return "", f"SecurityError: {exc}"
 
-    if norm_root in _KNOWN_SOURCE_ROOTS:
+    if norm_root.split("/")[0] in _KNOWN_SOURCE_ROOTS:
         return "", (
             f"PermissionDenied: '{norm_root}' is a recognized application source root. "
             "Tester cannot declare production source trees as custom test directories."
         )
 
+    try:
+        root_path = validate_workspace_path(workspace_root, norm_root)
+    except (OSError, ValueError) as exc:
+        return "", f"SecurityError: {exc}"
+    if root_path.exists() and not root_path.is_dir():
+        return "", f"Invalid test_root: '{norm_root}' is not a directory."
     if is_protected_path(norm_root):
         return "", f"PermissionDenied: '{norm_root}' is a protected project directory."
 
@@ -148,13 +157,18 @@ def write_test_file(
     overwrite: bool = False,
     test_root: str = "",
     forbidden_paths: set[str] | list[str] | None = None,
+    *,
+    test_roots: frozenset[str] = frozenset(),
+    baseline_paths: frozenset[str] | None = None,
+    approval: TestAmendmentApproval | None = None,
+    delete: bool = False,
 ) -> TestEditResult:
     """Create or make one unambiguous surgical replacement in a test file only.
 
     Guards enforced:
         1. Protected paths guard: Manifests, lockfiles, and CI are strictly off-limits.
         2. Source file isolation: Files targeted or modified during implementation cannot be touched.
-        3. Existing file check: Pre-existing files cannot be edited unless they are recognized test files.
+        3. Baseline tests and runner configuration require a matching approval.
         4. Test root validation: Custom test roots must not encompass application source directories.
         5. Path traversal / Symlink guard: Paths must remain strictly within workspace root.
     """
@@ -201,38 +215,35 @@ def write_test_file(
             "Tester is strictly forbidden from modifying application source code.",
         )
 
-    # Validate custom test root if provided
-    clean_root = ""
-    if test_root.strip():
-        clean_root, err = validate_custom_test_root(workspace_root, test_root, forbidden_set)
-        if err:
-            logger.warning("test_tool.invalid_test_root", test_root=test_root, error=err)
-            return TestEditResult(False, clean, err)
+    if test_root.strip() and test_root not in test_roots and not is_test_related_path(clean):
+        return TestEditResult(False, clean, "PermissionDenied: test_root requires plan approval.")
 
-    is_under_declared_root = bool(clean_root) and (
-        clean == clean_root or clean.startswith(f"{clean_root}/")
-    )
-    is_test_file = is_test_related_path(clean)
+    category = classify_test_path(clean, test_roots)
+    if category is None:
+        return TestEditResult(False, clean, f"PermissionDenied: '{clean}' is outside test scope.")
 
-    # Guard 3: If file already exists, it MUST be a test file (cannot edit existing source)
-    if target.exists() and not is_test_file and not is_under_declared_root:
-        logger.warning("test_tool.existing_non_test_blocked", file_path=clean)
-        return TestEditResult(
-            False,
-            clean,
-            f"PermissionDenied: Existing file '{clean}' is not recognized as a test file. "
-            "Tester is only permitted to author or edit test-related files.",
-        )
-
-    # Guard 4: If creating new file, it must be test-related or reside within a valid test root
-    if not is_test_file and not is_under_declared_root:
-        logger.warning("test_tool.non_test_creation_blocked", file_path=clean)
-        return TestEditResult(
-            False,
-            clean,
-            f"PermissionDenied: '{clean}' is not recognized as a test file. "
-            "Tester may only author test files (e.g. tests/, *.test.*, test_*.py) or within a valid test_root.",
-        )
+    exists = target.is_file()
+    in_baseline = exists if baseline_paths is None else clean in baseline_paths
+    if in_baseline or category == TestPath.CONFIG:
+        operation = "delete" if delete else "modify" if in_baseline else "add"
+        digest = hashlib.sha256(target.read_bytes()).hexdigest() if exists else ""
+        if (
+            approval is None
+            or approval.path != clean
+            or approval.operation != operation
+            or approval.baseline_sha256 != digest
+            or exists != in_baseline
+        ):
+            return TestEditResult(
+                False,
+                clean,
+                f"PermissionDenied: '{clean}' requires a matching test amendment approval.",
+            )
+    if delete:
+        if not exists:
+            return TestEditResult(False, clean, f"Error: '{clean}' does not exist.")
+        target.unlink()
+        return TestEditResult(True, clean, f"Deleted test file '{clean}'.")
 
     if new_str.lstrip().startswith("[Historical "):
         return TestEditResult(
@@ -609,7 +620,9 @@ class WorkspaceSnapshot:
     files: dict[str, FileSnapshotInfo]
 
     @classmethod
-    def capture(cls, workspace_root: Path) -> WorkspaceSnapshot:
+    def capture(
+        cls, workspace_root: Path, *, include: Callable[[str], bool] | None = None
+    ) -> WorkspaceSnapshot:
         """Capture the current state and contents of all files in workspace."""
         root = workspace_root.resolve()
         captured: dict[str, FileSnapshotInfo] = {}
@@ -625,6 +638,8 @@ class WorkspaceSnapshot:
 
                 try:
                     rel_posix = path.relative_to(root).as_posix()
+                    if include is not None and not include(rel_posix):
+                        continue
                     st = path.stat()
                     file_size = st.st_size
 
@@ -674,6 +689,8 @@ class WorkspaceSnapshot:
         workspace_root: Path,
         test_roots: set[str] | None = None,
         base_ref: str = "HEAD",
+        *,
+        authorized_writes: dict[str, str | None] | None = None,
     ) -> list[str]:
         """Restore any non-test file changed or created since capture.
 
@@ -688,19 +705,23 @@ class WorkspaceSnapshot:
         all_paths = sorted(set(self.files) | set(current))
 
         for path in all_paths:
-            # Skip test files and custom test root directories
-            if is_test_related_path(path):
-                continue
-            if any(path == r or path.startswith(f"{r}/") for r in roots):
-                continue
-            if is_excluded_test_artifact(path):
-                continue
-
             orig_info = self.files.get(path)
             curr_info = current.get(path)
+            if authorized_writes is None:
+                if is_test_related_path(path, roots):
+                    continue
+            elif path in authorized_writes and authorized_writes[path] == (
+                curr_info.sha256 if curr_info is not None else None
+            ):
+                continue
 
             # Check if file was modified, created, or deleted
-            if orig_info is None or curr_info is None or orig_info.sha256 != curr_info.sha256:
+            if (
+                orig_info is None
+                or curr_info is None
+                or orig_info.sha256 != curr_info.sha256
+                or orig_info.mode != curr_info.mode
+            ):
                 affected.append(path)
 
         for path in affected:
@@ -819,7 +840,12 @@ TESTER_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 },
                 "test_root": {
                     "type": "string",
-                    "description": "Optional custom test directory (e.g. 'qa', 'e2e') if non-standard.",
+                    "description": "Optional directory already approved in the plan.",
+                },
+                "delete": {
+                    "type": "boolean",
+                    "description": "Delete the test file when the plan authorizes this operation.",
+                    "default": False,
                 },
                 "overwrite": {
                     "type": "boolean",
