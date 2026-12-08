@@ -47,9 +47,6 @@ class ModelPanel(Vertical):
         Binding("e", "edit_entry", show=False),
         Binding("d", "delete_entry", show=False),
         Binding("delete", "delete_entry", show=False),
-        Binding("s", "prompt_save", show=False),
-        Binding("y", "confirm_save", show=False),
-        Binding("n", "cancel_save", show=False),
         Binding("left", "prev_target", show=False),
         Binding("right", "next_target", show=False),
         Binding("1", "select_target('all')", show=False),
@@ -60,9 +57,10 @@ class ModelPanel(Vertical):
     ]
 
     class Closed(Message):
-        def __init__(self, view: ModelConfigView) -> None:
+        def __init__(self, view: ModelConfigView, *, warning: str = "") -> None:
             super().__init__()
             self.view = view
+            self.warning = warning
 
     def __init__(
         self,
@@ -77,7 +75,6 @@ class ModelPanel(Vertical):
         self.target: AgentTarget = "all"
         self._start_in_form = start_in_form
         self._editing_id: str | None = None
-        self._confirming_save = False
         self._busy = False
         self._visible_entries: list[ConfiguredModel] = []
 
@@ -98,18 +95,10 @@ class ModelPanel(Vertical):
         # Browse / assign view widgets
         self.browse_box = Vertical(id="model-browse")
         self.options = OptionList(id="model-options")
-        self.assign_btn = Button("Assign", id="model-assign", variant="primary")
         self.add_btn = Button("Add", id="model-add")
         self.edit_btn = Button("Edit", id="model-edit")
         self.delete_btn = Button("Delete", id="model-delete")
-        self.save_btn = Button("Save", id="model-save")
-        self.done_btn = Button("Done", id="model-done")
-
-        # Save-to-disk confirmation bar
-        self.persist_bar = Horizontal(id="model-persist-confirm")
-        self.persist_prompt = Label("", id="model-persist-label", markup=False)
-        self.persist_confirm_btn = Button("Confirm", id="model-persist-yes", variant="primary")
-        self.persist_cancel_btn = Button("Cancel", id="model-persist-no")
+        self.done_btn = Button("Done", id="model-done", variant="primary")
 
         # Add / Edit entry form widgets
         self.form_container = Vertical(id="model-form-container")
@@ -132,7 +121,7 @@ class ModelPanel(Vertical):
             role: Checkbox(role.title(), id=f"entry-role-{role}", classes="entry-role")
             for role in _AGENT_NAMES
         }
-        self.entry_save_btn = Button("Save Entry", id="entry-save", variant="primary")
+        self.entry_save_btn = Button("Save", id="entry-save", variant="primary")
         self.entry_cancel_btn = Button("Cancel", id="entry-cancel")
 
     def compose(self) -> ComposeResult:
@@ -146,16 +135,10 @@ class ModelPanel(Vertical):
         with self.browse_box:
             yield self.empty_label
             yield self.options
-            with self.persist_bar:
-                yield self.persist_prompt
-                yield self.persist_confirm_btn
-                yield self.persist_cancel_btn
             with Horizontal(id="model-actions"):
-                yield self.assign_btn
                 yield self.add_btn
                 yield self.edit_btn
                 yield self.delete_btn
-                yield self.save_btn
                 yield self.done_btn
         with self.form_container:
             with self.form_box:
@@ -179,7 +162,6 @@ class ModelPanel(Vertical):
     def on_mount(self) -> None:
         for button in self.query(Button):
             button.active_effect_duration = 0
-        self.persist_bar.display = False
         self.feedback.display = False
         self._sync_view()
         if self._start_in_form:
@@ -192,14 +174,11 @@ class ModelPanel(Vertical):
             "add_entry",
             "edit_entry",
             "delete_entry",
-            "prompt_save",
             "prev_target",
             "next_target",
             "select_target",
         }:
-            return self.browse_box.display and not self._confirming_save and not self._busy
-        if action in {"confirm_save", "cancel_save"}:
-            return self.browse_box.display and self._confirming_save and not self._busy
+            return self.browse_box.display and not self._busy
         return super().check_action(action, parameters)
 
     def _set_feedback(self, message: str, *, is_error: bool = False) -> None:
@@ -208,9 +187,7 @@ class ModelPanel(Vertical):
         self.feedback.display = bool(message)
 
     def _sync_view(self) -> None:
-        ready_tag = "ready" if self.view.providers_ready else "no provider"
-        save_tag = " · unsaved" if self.view.has_unsaved_changes else ""
-        self.status_badge.update(f"{ready_tag}{save_tag}")
+        self.status_badge.update("ready" if self.view.providers_ready else "no provider")
 
         agents_by_role = {agent.role: agent for agent in self.view.agents}
         for target, title in _AGENT_TARGETS:
@@ -274,10 +251,8 @@ class ModelPanel(Vertical):
 
     def _update_entry_buttons(self) -> None:
         has_entry = self._selected_entry() is not None
-        self.assign_btn.display = has_entry
         self.edit_btn.display = has_entry
         self.delete_btn.display = has_entry
-        self.assign_btn.disabled = not has_entry
         self.edit_btn.disabled = not has_entry
         self.delete_btn.disabled = not has_entry
 
@@ -294,8 +269,6 @@ class ModelPanel(Vertical):
         self._focus_browse_default()
 
     def _open_form(self, entry: ConfiguredModel | None) -> None:
-        self._confirming_save = False
-        self.persist_bar.display = False
         self._editing_id = entry.id if entry is not None else None
         self.browse_box.display = False
         self.form_container.display = True
@@ -332,7 +305,10 @@ class ModelPanel(Vertical):
     @on(OptionList.OptionSelected, "#model-options")
     def _option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self._assign_selected()
+        if not self._busy:
+            entry = self._selected_entry()
+            if entry is not None:
+                self._run_assign(entry_id=entry.id)
 
     @on(Input.Submitted)
     def _form_input_submitted(self, event: Input.Submitted) -> None:
@@ -345,13 +321,6 @@ class ModelPanel(Vertical):
             self.url_input.focus()
         elif event.input is self.url_input:
             self._submit_entry()
-
-    def _assign_selected(self) -> None:
-        if self._busy:
-            return
-        entry = self._selected_entry()
-        if entry is not None:
-            self._run_assign(entry_id=entry.id)
 
     @on(Button.Pressed)
     def _button_pressed(self, event: Button.Pressed) -> None:
@@ -366,22 +335,14 @@ class ModelPanel(Vertical):
                 self._focus_browse_default()
                 return
 
-        if btn is self.assign_btn:
-            self._assign_selected()
-        elif btn is self.add_btn:
+        if btn is self.add_btn:
             self.action_add_entry()
         elif btn is self.edit_btn:
             self.action_edit_entry()
         elif btn is self.delete_btn:
             self.action_delete_entry()
-        elif btn is self.save_btn:
-            self.action_prompt_save()
-        elif btn is self.persist_cancel_btn:
-            self.action_cancel_save()
-        elif btn is self.persist_confirm_btn:
-            self.action_confirm_save()
         elif btn is self.done_btn:
-            self.post_message(self.Closed(self.view))
+            self._close_and_autosave()
         elif btn is self.entry_cancel_btn:
             self._set_feedback("")
             self._show_browse()
@@ -400,22 +361,6 @@ class ModelPanel(Vertical):
         entry = self._selected_entry()
         if entry is not None:
             self._run_delete(entry.id)
-
-    def action_prompt_save(self) -> None:
-        self._confirming_save = True
-        self.persist_prompt.update(f"Save to {plain(self.view.config_path)}? (Y/N)")
-        self.persist_bar.display = True
-        self.persist_confirm_btn.focus()
-
-    def action_confirm_save(self) -> None:
-        if self._confirming_save:
-            self._run_persist()
-
-    def action_cancel_save(self) -> None:
-        if self._confirming_save:
-            self._confirming_save = False
-            self.persist_bar.display = False
-            self._focus_browse_default()
 
     def action_select_target(self, target: AgentTarget) -> None:
         self.target = target
@@ -467,7 +412,7 @@ class ModelPanel(Vertical):
             self._editing_id = None
             self._sync_view()
             self._show_browse()
-            self._set_feedback("Added in session. Press S to save to disk.")
+            self._set_feedback("Added.")
         except ExecutionError as exc:
             self._set_feedback(str(exc), is_error=True)
         finally:
@@ -480,26 +425,26 @@ class ModelPanel(Vertical):
             self.view = await self.execution.delete_model_entry(entry_id)
             self._sync_view()
             self._focus_browse_default()
-            self._set_feedback("Deleted model entry.")
+            self._set_feedback("Deleted.")
         except ExecutionError as exc:
             self._set_feedback(str(exc), is_error=True)
         finally:
             self._busy = False
 
     @work(exclusive=True, exit_on_error=False)
-    async def _run_persist(self) -> None:
+    async def _close_and_autosave(self) -> None:
+        if self._busy:
+            return
         self._busy = True
+        warning = ""
         try:
-            self.view = await self.execution.persist_models()
-            self._confirming_save = False
-            self.persist_bar.display = False
-            self._sync_view()
-            self._set_feedback(f"Saved to {self.view.config_path}")
-            self._focus_browse_default()
+            if self.view.has_unsaved_changes:
+                self.view = await self.execution.persist_models()
         except ExecutionError as exc:
-            self._set_feedback(str(exc), is_error=True)
+            warning = str(exc)
         finally:
             self._busy = False
+        self.post_message(self.Closed(self.view, warning=warning))
 
     def action_close_or_cancel(self) -> None:
         if self._busy:
@@ -508,13 +453,10 @@ class ModelPanel(Vertical):
             self._set_feedback("")
             self._show_browse()
             return
-        if self._confirming_save:
-            self.action_cancel_save()
-            return
-        self.post_message(self.Closed(self.view))
+        self._close_and_autosave()
 
     def on_key(self, event: Key) -> None:
-        if self.browse_box.display and not self._confirming_save and self._visible_entries:
+        if self.browse_box.display and self._visible_entries:
             if event.key == "up" and not self.options.has_focus:
                 event.stop()
                 event.prevent_default()

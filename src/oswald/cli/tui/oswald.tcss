@@ -402,28 +402,6 @@ PlanReviewScreen {
     scrollbar-color: $primary;
 }
 
-#model-persist-confirm {
-    height: 1;
-    width: 100%;
-    background: $surface-lighten-1;
-}
-
-#model-persist-label {
-    width: 1fr;
-    color: $warning;
-    text-wrap: nowrap;
-    text-overflow: ellipsis;
-}
-
-#model-persist-confirm Button {
-    width: auto;
-    min-width: 7;
-    height: 1;
-    border: none;
-    padding: 0 1;
-    margin-left: 1;
-}
-
 #model-actions {
     height: 1;
     width: 100%;

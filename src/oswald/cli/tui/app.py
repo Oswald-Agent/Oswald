@@ -145,9 +145,7 @@ class OswaldApp(App[None]):
         elif self._execution_task is not None:
             hint = "Ctrl+C Cancel · Ctrl+Q Cancel and exit · Ctrl+L Log"
         elif self._model_panel is not None:
-            hint = (
-                "↑↓ Model · ←→ Agent · Enter Assign · A Add · E Edit · D Del · S Save · Esc Close"
-            )
+            hint = "↑↓ Model · ←→ Agent · Enter Assign · A Add · E Edit · D Del · Esc Done"
         elif self._panel is not None:
             hint = "Tab Move between controls · Ctrl+L Log · Ctrl+Q Exit"
         else:
@@ -239,6 +237,8 @@ class OswaldApp(App[None]):
     @on(ModelPanel.Closed)
     async def _close_model_panel(self, event: ModelPanel.Closed) -> None:
         self._model_view = event.view
+        if event.warning:
+            self.log_view.append(LogEvent(event.warning, "warning"))
         if self._model_panel is not None:
             panel, self._model_panel = self._model_panel, None
             await panel.remove()
