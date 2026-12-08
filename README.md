@@ -60,10 +60,11 @@ OSWALD transitions deterministically through four specialized roles, passing imm
 
 - **Language & Runtime:** Python 3.12+, native `asyncio`
 - **Package Management:** [`uv`](https://docs.astral-sh/uv/) (blazing fast dependency sync & pinned `uv.lock`)
-- **API & Job Queue:** [FastAPI](https://fastapi.tiangolo.com/) + [Taskiq](https://taskiq-python.github.io/) (Redis broker)
+- **CLI & TUI:** Python `argparse` CLI + [Textual](https://textual.textualize.io/) interactive TUI (V1 local runner)
+- **API & Job Queue (Planned):** [FastAPI](https://fastapi.tiangolo.com/) + Redis-backed job queue (`src/oswald/api/` stubbed)
 - **LLM Engine:** LiteLLM adapter via the provider-neutral `LLMClient` protocol
 - **Data Contracts:** [Pydantic v2](https://docs.pydantic.dev/) (immutable schemas, zero ORM coupling)
-- **Backing Services:** PostgreSQL 16 + Redis 7 (orchestrated via Docker Compose)
+- **Backing Services (Planned / Compose):** PostgreSQL 19 (`postgres:19-alpine` in `docker-compose.yml`) + Redis 7 (`src/oswald/db/` stubbed)
 - **Quality Tooling:** `ruff` (lint/format), `mypy` (strict types), `import-linter` (boundary contracts), `pytest`
 
 ---
