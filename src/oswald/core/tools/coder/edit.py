@@ -39,35 +39,42 @@ class EditResult:
 
 def is_test_path(rel_path: str) -> bool:
     """Return True if path is a test file or located within a tests directory."""
-    clean = rel_path.strip()
+    clean = rel_path.strip().replace("\\", "/")
     while clean.startswith("./") or clean.startswith("/"):
         if clean.startswith("./"):
             clean = clean.removeprefix("./")
         if clean.startswith("/"):
             clean = clean.removeprefix("/")
     p = Path(clean)
-    parts = p.parts
-    if "tests" in parts or "test" in parts:
+    parts_folded = [part.casefold() for part in p.parts]
+    if "tests" in parts_folded or "test" in parts_folded:
         return True
-    if p.name in ("conftest.py", "tests.py"):
+    name_folded = p.name.casefold()
+    if name_folded in ("conftest.py", "tests.py"):
         return True
-    return fnmatch.fnmatch(p.name, "test_*.py") or fnmatch.fnmatch(p.name, "*_test.py")
+    return fnmatch.fnmatchcase(name_folded, "test_*.py") or fnmatch.fnmatchcase(
+        name_folded, "*_test.py"
+    )
 
 
 def is_protected_path(rel_path: str) -> bool:
     """Return True if path matches any sensitive dependency, lockfile, or CI configuration."""
-    clean_path = rel_path.strip()
+    clean_path = rel_path.strip().replace("\\", "/")
     while clean_path.startswith("./"):
         clean_path = clean_path.removeprefix("./")
     p = Path(clean_path)
-    parts = p.parts
+    parts_folded = [part.casefold() for part in p.parts]
 
-    if ".github" in parts or any(part.startswith(".env") for part in parts):
+    if ".github" in parts_folded or any(part.startswith(".env") for part in parts_folded):
         return True
 
-    filename = p.name
+    clean_folded = clean_path.casefold()
+    filename_folded = p.name.casefold()
     for pattern in PROTECTED_PATTERNS:
-        if fnmatch.fnmatch(clean_path, pattern) or fnmatch.fnmatch(filename, pattern):
+        pattern_folded = pattern.casefold()
+        if fnmatch.fnmatchcase(clean_folded, pattern_folded) or fnmatch.fnmatchcase(
+            filename_folded, pattern_folded
+        ):
             return True
     return False
 
@@ -91,7 +98,7 @@ def edit_file(
     """
     try:
         clean_path = normalize_workspace_rel_path(workspace_root, file_path)
-    except PermissionError as exc:
+    except (PermissionError, ValueError) as exc:
         return EditResult(
             success=False,
             file_path=file_path,

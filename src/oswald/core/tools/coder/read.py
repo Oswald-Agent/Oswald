@@ -150,6 +150,8 @@ def normalize_workspace_rel_path(workspace_root: Path, path_str: str) -> str:
     Raises PermissionError on traversal outside workspace.
     """
     clean = path_str.strip()
+    if "\0" in clean:
+        raise PermissionError("Invalid path: embedded null byte")
     if not clean:
         return ""
     ws = workspace_root.resolve()
