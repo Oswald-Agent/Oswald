@@ -91,32 +91,52 @@ shell. The final log shows patch and report paths.
 ## Run a task through the CLI with real models
 
 Use `uv run oswald` from the checkout, or build a wheel with `uv build --wheel`
-and install the resulting file with `python -m pip install /absolute/path/to/wheel.whl`
-in a Python 3.12+ environment. The installed `oswald` command works from your
-project directory. The real Planner runs by default.
+and install it into a clean Python 3.12+ environment:
 
-Create `.env` in this checkout (or export the corresponding environment variables)
-with `LLM_PROVIDER_KEY`, `PLANNER_MODEL`, `CODER_MODEL`, `TESTER_MODEL`, and
-`REVIEWER_MODEL`. Use your provider's key and supported LiteLLM model identifiers.
-A Git worktree does not automatically inherit another checkout's ignored `.env`.
+```bash
+uv build --wheel
+python -m venv /tmp/oswald-venv
+/tmp/oswald-venv/bin/python -m pip install /absolute/path/to/dist/oswald-0.1.0-py3-none-any.whl
+```
 
-The following Bash example creates a separate demo folder. Keep Oswald as your
-current directory so `uv run` uses Oswald's environment:
+The installed `oswald` command works from any project directory. The real Planner runs by
+default.
+
+Create `.env` in your working directory (or export the corresponding environment variables)
+with your provider API key (`LLM_PROVIDER_KEY`, or a provider-specific key such as
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`,
+`GROQ_API_KEY`, `NVIDIA_API_KEY`, or `SUBQ_API_KEY`), `PLANNER_MODEL`, `CODER_MODEL`,
+`TESTER_MODEL`, and `REVIEWER_MODEL`. Use supported LiteLLM model identifiers (and set
+`LLM_BASE_URL` if using a custom endpoint or proxy). A Git worktree does not
+automatically inherit another checkout's ignored `.env`.
+
+The following Bash example creates a separate demo repository and runs the two-step
+headless approval flow (or pass `--auto-approve` to execute immediately when no
+clarification questions are raised):
 
 ```bash
 demo_dir=$(mktemp -d)
+mkdir -p "$demo_dir/src" "$demo_dir/tests"
 printf 'def value():\n    return 1\n' > "$demo_dir/app.py"
 printf '__pycache__/\n.oswald/\n' > "$demo_dir/.gitignore"
-uv run python -m oswald.cli \
+git -C "$demo_dir" init -q
+git -C "$demo_dir" add .
+git -C "$demo_dir" -c user.name="Demo" -c user.email="demo@example.test" commit -q -m "Baseline"
+
+oswald \
   'Make value() in app.py return 2. Verify it with Python unittest, which is available in the sandbox.' \
   --repo "$demo_dir" \
   --image python:3.12-slim \
-  --output "$demo_dir/.oswald/runs"
+  --output "$demo_dir/.oswald/runs" > "$demo_dir/plan.json"
+# Exit 3 with input_required="plan_approval"
+task_id=$(jq -r '.task_id' "$demo_dir/plan.json")
+approval=$(jq -r '.plan.approval_token' "$demo_dir/plan.json")
+oswald continue "$task_id" --approve "$approval" --output "$demo_dir/.oswald/runs"
 ```
 
-This command makes real model API calls. The automated tests do not require model
-credentials. For your own project, replace `--repo` with its absolute path and
-`--image` with a prebuilt image containing its test dependencies.
+This command makes real model API calls and runs Tester inside Docker. The automated
+unit tests do not require model credentials. For your own project, replace `--repo` with
+its absolute path and `--image` with a prebuilt image containing its test dependencies.
 
 Oswald uses `HEAD` in a committed Git checkout. Pass `--base-ref` to select another
 commit, branch, or tag. Plain folders need no Git history. Task execution uses
@@ -124,8 +144,14 @@ the installed Git command to store a private baseline in the run's report direct
 Folder snapshots skip ignored files, common credential and dependency paths,
 symlinks, special files, and the configured output directory. Review and apply
 `final.patch` from the workspace root.
-React/Node projects need a Node image with their npm dependencies cached or installed;
-`python:3.12-slim` does not provide Node/npm, and sandbox networking is disabled.
+
+By default (`--allow-network`), outbound network access is enabled **only** during
+dependency setup (`stage="setup"`, when `spec.dependencies`, `pyproject.toml`, or
+`requirements.txt` are present) and is then air-gapped (`--network none`) before Coder
+edits and Tester runs. Pass `--disable-network` to disable outbound network from
+container start; dependency setup then relies on prebuilt `--image` dependencies or
+mounted host caches (`/host-cache/<ecosystem>`). React/Node projects need a Node image
+with npm/Node installed; `python:3.12-slim` does not provide Node/npm.
 
 Model responses allow up to 16,384 output tokens by default so larger structured
 plans and file edits can complete. For low provider request quotas, set
@@ -270,6 +296,28 @@ same `--output` option. The resulting plan still needs approval. Existing script
 that depend on immediate execution can add `--auto-approve` to a fresh request
 or to `continue --clarification`. Open questions still yield an input request.
 
+### Reproducing the three V1 workflow outcomes
+
+1. **Witnessed success:** Submit a well-specified task on a committed Python
+   repository (`--image python:3.12-slim`), inspect the saved plan (`exit 3`,
+   `input_required: "plan_approval"`), and approve with `oswald continue <task-id> --approve <token>`.
+   Coder edits the isolated worktree, Tester runs `unittest` in Docker, and Reviewer
+   returns `APPROVED` (`exit 0`, `outcome: "SUCCESS"`, `final.patch` saved).
+2. **Resolved ambiguity (clarification):** Submit an underspecified request. Planner
+   stops with `exit 3`, `input_required: "clarification"`, and a non-empty `questions`
+   list. Answer with `oswald continue <task-id> --clarification "..."` (adding
+   `--auto-approve` or approving the resulting `plan_approval` checkpoint) to save
+   `spec` v2 and run to completion.
+3. **Caught or blocked defect (correction & rejection):** When Tester fails or Reviewer
+   returns `CHANGES_REQUESTED` or attempt-1 `REJECTED`, the orchestrator feeds the
+   findings into a second bounded Coder → Tester → Reviewer attempt (`attempts: 2`).
+   If the defect is resolved on attempt 2, the run succeeds; if attempt 2 fails tests,
+   hits `CHANGES_REQUESTED`, or receives `REJECTED`, the run stops with `exit 1` and
+   preserves `run.json`, stage reports, and `final.patch` for inspection.
+
+See [the V1 CLI pilot release review](release-review.md) for the recorded supported
+environment and real-model Docker pilot evidence.
+
 | Exit code | JSON `outcome` | When it occurs |
 | --- | --- | --- |
 | `0` | `SUCCESS` | The run succeeded. |
@@ -371,23 +419,31 @@ and persists the returned specification regardless of which Planner is used.
 
 | Result | Action |
 | --- | --- |
-| Planning questions in either control field | Return the saved clarification checkpoint |
-| Local plan awaiting approval | Return the saved plan checkpoint before sandbox setup |
-| Coder escalation | Stop at Coder |
-| Agent exception, timeout, invalid output, foreign task ID, persistence or sandbox error | Fail with stage and reason |
+| Planning questions in either control field | Return the saved clarification checkpoint (`INPUT_REQUIRED`, exit `3`) |
+| Local plan awaiting approval | Return the saved plan checkpoint before sandbox setup (`INPUT_REQUIRED`, exit `3`) |
+| Coder escalation | Stop at Coder (`FAILURE`, exit `1`) |
+| Agent exception, timeout, invalid output, foreign task ID, persistence or sandbox/setup error | Fail with stage and reason (`FAILURE`, exit `1`) |
 | Tester infrastructure/agent failure | Fail at Tester; no correction |
-| Reviewer `REJECTED` | Stop at Reviewer; no correction |
-| Failed tests or Reviewer `CHANGES_REQUESTED` | Send findings to Coder once, then rerun Tester and Reviewer |
-| Second unsuccessful attempt | Stop this invocation; `continue` can start another bounded invocation |
-| Passing tests plus Reviewer `APPROVED` with no blockers | Succeed |
+| Failed tests, Reviewer `CHANGES_REQUESTED`, or attempt 1 Reviewer `REJECTED` | Send findings to Coder once, then rerun Tester and Reviewer |
+| Attempt 2 Reviewer `REJECTED` | Stop at Reviewer immediately without a third attempt (`FAILURE`, exit `1`) |
+| Attempt 2 failed tests or `CHANGES_REQUESTED` | Stop at the failing stage with `"Correction limit reached (2 attempts per invocation)."` (`FAILURE`, exit `1`) |
+| Passing tests plus Reviewer `APPROVED` with no blockers | Succeed (`SUCCEEDED`, exit `0`) |
 
-Reviewer runs after normal test failures to supply additional findings. A rejection
-still ends the run. The per-stage timeout defaults to 1800 seconds (30 minutes) and is configurable
+Reviewer runs after normal test failures to supply additional findings. On attempt 1,
+both `CHANGES_REQUESTED` and `REJECTED` trigger a bounded second attempt (`attempt 2`)
+with Reviewer's findings passed back to Coder. On attempt 2, `REJECTED` stops the
+invocation immediately at `stage="reviewer"`. You can run `oswald continue <task-id>`
+to start another bounded invocation (up to two Coder attempts) from the saved findings.
+
+The per-stage timeout defaults to 1800 seconds (30 minutes) and is configurable
 with `--stage-timeout`; agent turn ceilings remain in effect. Each model request
-has a 300-second deadline (5 minutes) and one transient retry by default, configured with
-`LLM_TIMEOUT_SECONDS` and `LLM_MAX_RETRIES` in `.env`. SDK-internal retries are
-disabled so the adapter owns the retry limit. A stalled request emits a start log
-and either retries or produces a saved stage failure, within the configured deadlines.
+defaults to the active provider profile's timeout (`90` seconds in the default profile,
+`120`–`180` seconds for provider profiles such as DeepSeek, OpenAI, Anthropic, Gemini,
+Groq, Ollama, and SubQ) and one transient retry (`LLM_MAX_RETRIES=1`). Override them
+with `LLM_TIMEOUT_SECONDS` and `LLM_MAX_RETRIES` in `.env` (`.env.example` sets
+`LLM_TIMEOUT_SECONDS=300`). SDK-internal retries are disabled so the adapter owns the
+retry limit. A stalled request emits a start log and either retries or produces a saved
+stage failure, within the configured deadlines.
 
 Tester uses `run_diagnostic_command` for runtime probes. Diagnostics and unavailable
 optional runners do not count as tests or poison a subsequent valid suite run. Git
@@ -399,19 +455,78 @@ suite can recover without stale failures. Inline Python probes also remain diagn
 need an image containing their actual framework and dependencies.
 
 Docker starts a task container using an already running Docker daemon. It does not
-start the daemon or install your project dependencies. The default image supports
-the standard-library demo above. For a real project, use `--image` with a prebuilt
-image containing its test tools and dependencies: the sandbox has networking disabled
-and a read-only root filesystem. Native Windows execution has not been verified;
-the documented commands and integration checks target Bash/WSL/Linux.
+start the daemon or install your project dependencies into the image itself. When
+`spec.dependencies`, `pyproject.toml`, or `requirements.txt` are present, `stage="setup"`
+installs Python wheels into `/workspace/.venv` before air-gapping the container with
+`--network none` for Coder and Tester. Pass `--disable-network` to enforce
+`--network none` from container start (relying on `--image` or `/host-cache/<ecosystem>`).
+The sandbox also mounts the workspace with a read-only root filesystem outside writable
+work paths. Native Windows execution has not been verified; the documented commands and
+integration checks target Bash/WSL/Linux.
 
-DeepSeek V4/Flash requests explicitly disable extended thinking. The provider's
-[thinking-mode contract](https://api-docs.deepseek.com/guides/thinking_mode/) requires
-reasoning replay for thinking tool conversations; this minimal pipeline uses ordinary
-content/tool messages and a bounded output budget. Other providers keep their current
-request mode.
+`LLM_ENABLE_THINKING` defaults to `True` in `Settings`, while DeepSeek requests
+(`deepseek/` models) force extended thinking off (`force_disable_thinking=True`) because
+its [thinking-mode contract](https://api-docs.deepseek.com/guides/thinking_mode/)
+requires reasoning replay across tool turns.
 
 Shared plans can contain production and test tasks. Coder's assignment lists only
 production tasks; Tester handles test tasks. Reviewer receives the cumulative diff
 after Tester, so its instructions distinguish Tester additions from Coder's earlier
 source-only notes and whitelist.
+
+## Troubleshooting
+
+### Dependency setup errors (`stage="setup"`)
+
+If `pyproject.toml`, `requirements.txt`, or `spec.dependencies` cannot be provisioned in
+the container, the run stops with exit code `1`, `stage: "setup"`, and a `SandboxError`
+such as:
+
+```text
+SandboxError: Dependency setup failed during package installation for '<pkg>' (python) after 3 attempts (exit 1): ...
+```
+
+Common causes and fixes:
+
+- **Offline / `--disable-network` without cache:** Without outbound network during setup,
+  `pip` falls back to `/host-cache/python` (`--no-index --find-links`). Populate your
+  host pip cache, omit `--disable-network` so setup can download wheels before the
+  container is air-gapped, or supply a prebuilt `--image`.
+- **Source-only package (`sdist`):** Python setup passes `--only-binary :all:`. Packages
+  that do not publish a wheel for the container's Python/architecture must be baked into
+  a custom `--image`.
+- **Missing toolchain in base image:** `python:3.12-slim` does not contain Node/npm, Go,
+  or Rust. Pass an `--image` that includes the project's runtime and package manager.
+
+After preparing a suitable image, resume the failed run without re-running Planner:
+
+```bash
+oswald continue <task-id> --image my-project:test --output <output-dir>
+```
+
+### Cancellation outcomes
+
+- **Pending plan cancellation (`oswald cancel <task-id>`):** Exits `130` with
+  `outcome: "CANCELLED"`, `status: "CANCELLED"`, `stop_kind: "plan_cancelled"`, and a
+  saved `run.json`. Subsequent `oswald cancel` or `oswald continue` calls return the
+  saved `CANCELLED` report without starting execution. Submit a new task to run again.
+- **Active run interruption (`Ctrl+C` or `Ctrl+Q` in the TUI):** Cancels the active
+  stage, saves `final.patch` and `run.json` (`status: "CANCELLED"`), cleans up the
+  container and worktree, and exits `130`. Unlike a cancelled plan, an interrupted
+  active run can be resumed with `oswald continue <task-id> --output <output-dir>`.
+
+### Locating patch, report, and log artifacts
+
+Every run writes its outputs under `<output>/<task-id>/` (default `.oswald/runs/<task-id>/`):
+
+- **Patch:** `<output>/<task-id>/final.patch` (also saved on `FAILURE` and `CANCELLED`
+  runs when changes exist; check `patch_path` in stdout JSON or `run.json`).
+- **Run report:** `<output>/<task-id>/run.json` (`outcome`, `status`, `stage`, `reason`,
+  `error`, `cleanup_errors`, `metrics`, and `artifacts`).
+- **Stage artifacts:** `<output>/<task-id>/attempt-N/` and content-addressed stores
+  (`spec/`, `code_changes/`, `test_results/`, `review_changes/`, `review/`).
+- **Sandbox command logs:** `<output>/<task-id>/logs/`.
+- **Shared event stream:** `<output>/progress.jsonl` (plus `.1`/`.2` rotations; filter by
+  `task_id`).
+- **Retained worktree (on cleanup failure):** If `cleanup_errors` is non-empty, inspect
+  `workspace_root` in `run.json` before removing anything manually.
