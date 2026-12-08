@@ -237,14 +237,19 @@ class OswaldApp(App[None]):
     @on(ModelPanel.Closed)
     async def _close_model_panel(self, event: ModelPanel.Closed) -> None:
         self._model_view = event.view
-        if event.warning:
-            self.log_view.append(LogEvent(event.warning, "warning"))
         if self._model_panel is not None:
             panel, self._model_panel = self._model_panel, None
             await panel.remove()
         self.composer.display = True
         self.composer.prompt.focus()
         self._refresh_status()
+        if event.view.has_unsaved_changes:
+            try:
+                self._model_view = await self.execution.persist_models()
+            except ExecutionError as exc:
+                self.log_view.append(LogEvent(str(exc), "warning"))
+            else:
+                self._refresh_status()
 
     @work(exclusive=True, exit_on_error=False)
     async def _open_picker(self) -> None:

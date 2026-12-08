@@ -57,10 +57,9 @@ class ModelPanel(Vertical):
     ]
 
     class Closed(Message):
-        def __init__(self, view: ModelConfigView, *, warning: str = "") -> None:
+        def __init__(self, view: ModelConfigView) -> None:
             super().__init__()
             self.view = view
-            self.warning = warning
 
     def __init__(
         self,
@@ -325,9 +324,12 @@ class ModelPanel(Vertical):
     @on(Button.Pressed)
     def _button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
+        btn = event.button
+        if btn is self.done_btn:
+            self.post_message(self.Closed(self.view))
+            return
         if self._busy:
             return
-        btn = event.button
         for target, _ in _AGENT_TARGETS:
             if btn is self.agent_buttons[target]:
                 self.target = target
@@ -341,8 +343,6 @@ class ModelPanel(Vertical):
             self.action_edit_entry()
         elif btn is self.delete_btn:
             self.action_delete_entry()
-        elif btn is self.done_btn:
-            self._close_and_autosave()
         elif btn is self.entry_cancel_btn:
             self._set_feedback("")
             self._show_browse()
@@ -431,29 +431,14 @@ class ModelPanel(Vertical):
         finally:
             self._busy = False
 
-    @work(exclusive=True, exit_on_error=False)
-    async def _close_and_autosave(self) -> None:
-        if self._busy:
-            return
-        self._busy = True
-        warning = ""
-        try:
-            if self.view.has_unsaved_changes:
-                self.view = await self.execution.persist_models()
-        except ExecutionError as exc:
-            warning = str(exc)
-        finally:
-            self._busy = False
-        self.post_message(self.Closed(self.view, warning=warning))
-
     def action_close_or_cancel(self) -> None:
-        if self._busy:
-            return
         if self.form_container.display:
+            if self._busy:
+                return
             self._set_feedback("")
             self._show_browse()
             return
-        self._close_and_autosave()
+        self.post_message(self.Closed(self.view))
 
     def on_key(self, event: Key) -> None:
         if self.browse_box.display and self._visible_entries:
