@@ -139,6 +139,9 @@ async def test_real_agents_complete_and_correct(
         return runtime
 
     llm = FakeLLMClient()
+    monkeypatch.setenv("LLM_PROVIDER_KEY", "test-only")
+    if not docker:
+        monkeypatch.setattr("oswald.core.services.runtime.check_docker_available", lambda: None)
     for stage in ("planner", "coder", "tester", "reviewer"):
         monkeypatch.setenv(f"{stage.upper()}_MODEL", f"fake/{stage}")
     questions = ("How many attempts?", "What counts as failure?")
@@ -401,7 +404,9 @@ async def test_real_agents_complete_and_correct(
     assert result.metrics.tool_calls == 5 + int(docker) + (2 if correction else 0)
     assert result.metrics.tokens_in is not None and result.metrics.tokens_in > 0
     assert result.metrics.tokens_out is not None and result.metrics.tokens_out > 0
-    assert len(result.metrics.agents) == (6 if correction else 3)
+    assert len(result.metrics.agents) == (7 if correction else 4)
+    assert [a.agent for a in result.metrics.agents].count("setup") == 1
+    assert result.environment and result.environment.python_runner == "unittest"
     if printed is not None:
         assert printed["metrics"] == result.metrics.model_dump()
     for key in ("tokens_in", "tokens_out", "tool_calls", "llm_calls"):

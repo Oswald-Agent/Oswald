@@ -56,3 +56,32 @@ All pilot runs below were executed using the installed `oswald` wheel from `/tmp
 
 - **Plan Cancellation (`task_id: 624fa4111a56447ba887748a2d78d7a8`):** `oswald cancel` on a pending plan exited `130` with `outcome: "CANCELLED"`, `stop_kind: "plan_cancelled"`, and a persisted `run.json`.
 - **Dependency Setup Failure (`task_id: 2493ffadf0ed446c9f26b3c43a9192c5`):** Running `--disable-network` on `dep-repo` with an uncached `requirements.txt` entry (`nonexistent-oswald-pkg-xyz==99.9.9`) exited `1` with `outcome: "FAILURE"`, `stage: "setup"`, and `SandboxError: Dependency setup failed during package installation for 'nonexistent-oswald-pkg-xyz==99.9.9' (python) after 3 attempts (exit 1)`.
+
+## Issue #90 Python environment verification
+
+Validated against upstream `bc05d33b2a969f8dcbbfa6f12b79e4654de42d01` on
+Docker Engine 29.10.1 and Linux x86-64 with CPython 3.12.15. These acceptance
+runs used scripted agents.
+
+| Project and environment | Result |
+| --- | --- |
+| Standalone unittest project, default Python image | One check passed on the first attempt. The correction scenario failed its first check and passed the rerun. |
+| `src/` calculator project, hashed pytest wheels from PyPI | Three checks passed. |
+| Same calculator project, local image and read-only wheelhouse | Three checks passed with the same environment identity as the online run. |
+| Upstream Oswald manifest suite, prepared image from its `uv.lock` | Eight checks passed with setup networking disabled. |
+
+- Default Python image ID was `sha256:a33c10a97f11005523814c6eee013986119fe41f3122f444518117536675c8e1`.
+- Prepared image ID was `sha256:67930db0740edf1e900cd9762475e28cee9188cb76b46134a9644de47bf4d1e7`.
+- The locked pytest runs produced setup hash `286911a29f77c7922f13d8d73726f490716c409d1c89e4ac5848ffd302d5a786`.
+  A second Docker container was reachable during online setup. Coder and Tester
+  could not reach it after isolation in either run.
+- A missing local image, empty wheelhouse and mismatched wheel hash each stopped
+  in setup with zero Coder, Tester or Reviewer calls.
+
+The Docker checks live in `tests/integration/test_python_environment.py` and
+`tests/integration/test_orchestrator_flow.py`. Set `OSWALD_TEST_PYPI=1` for the
+online wheel test. For the prepared-image test, set `OSWALD_TEST_UPSTREAM_TREE`
+to an archive of the pinned upstream checkout and `OSWALD_TEST_UPSTREAM_IMAGE`
+to the local image tag. The prepared image uses the default Python image plus
+the dependency export from `uv export --frozen --group dev --no-emit-project`
+at that checkout.

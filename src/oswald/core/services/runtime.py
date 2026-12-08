@@ -20,6 +20,7 @@ from oswald.core.orchestrator.planner import PlannerAdapter
 from oswald.core.sandbox import DockerSandboxRuntime
 from oswald.core.sandbox.docker_runtime import check_docker_available
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.sandbox.python_environment import PythonRunner
 from oswald.core.services.interactive import ExecutionError
 from oswald.core.vcs.workspace import WorkspaceDiff
 
@@ -52,6 +53,8 @@ class RuntimeOptions:
     progress_interval: float = 10
     plan: str | None = None
     planner: str | None = None
+    wheelhouse: Path | None = None
+    python_runner: PythonRunner | None = None
 
 
 def preflight_check(
@@ -170,6 +173,8 @@ def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
         DockerSandboxRuntime,
         image=options.image,
         network_disabled=options.network_disabled,
+        wheelhouse=options.wheelhouse,
+        python_runner=options.python_runner,
         stage_timeout=options.stage_timeout,
         progress_interval=options.progress_interval,
         preflight=lambda: preflight_check(

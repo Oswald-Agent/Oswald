@@ -263,6 +263,7 @@ class DockerSandboxRuntime:
         docker_bin: str | None = None,
     ) -> None:
         self._config = config
+        self._python_setup_active = config.python_setup
         self._docker_bin = docker_bin or shutil.which("docker") or "docker"
         self._workspace_path = Path(config.workspace_path).resolve()
         self._status: SandboxStatus = SandboxStatus.PENDING
@@ -481,8 +482,16 @@ class DockerSandboxRuntime:
             "no-new-privileges:true",
         ]
 
-        if self._config.network_disabled or self._config.read_only_workspace:
+        # Python provisions into tmpfs with a read-only workspace, then isolates in place.
+        if self._config.network_disabled or (
+            self._config.read_only_workspace and not self._python_setup_active
+        ):
             run_args.extend(["--network", "none"])
+        if self._config.network_disabled:
+            run_args.extend(["--pull", "never"])
+
+        if self._config.python_setup:
+            run_args.extend(["--entrypoint", "/bin/sleep", "--no-healthcheck"])
 
         if self._config.read_only_root:
             run_args.append("--read-only")
@@ -541,7 +550,8 @@ class DockerSandboxRuntime:
             run_args.extend(["--tmpfs", "/workspace/.git:ro"])
 
         # Base image and keep-alive command
-        run_args.extend([self._config.image, "sleep", "infinity"])
+        run_args.append(self._config.image)
+        run_args.extend(["infinity"] if self._config.python_setup else ["sleep", "infinity"])
 
         self._log.info(
             "sandbox.starting",
@@ -559,15 +569,26 @@ class DockerSandboxRuntime:
                 check=False,
             )
             self._image_digest = image_out.strip()
+            printenv = "/usr/bin/printenv" if self._config.python_setup else "printenv"
             _, path_out, _ = await self._run_docker(
-                ["exec", self.container_name, "printenv", "PATH"],
+                ["exec", self.container_name, printenv, "PATH"],
                 timeout_seconds=10.0,
                 check=False,
             )
             base_path = path_out.strip() or "/usr/local/bin:/usr/bin:/bin"
-            self._default_path: str | None = (
-                f"/workspace/.venv/bin:/workspace/node_modules/.bin:{base_path}"
-            )
+            if self._config.python_setup:
+                image_dirs = [
+                    item
+                    for item in base_path.split(":")
+                    if item.startswith("/")
+                    and item.split("/")[1] not in {"workspace", "tmp"}
+                    and ".." not in item.split("/")
+                ]
+                self._default_path = ":".join(image_dirs) or "/usr/local/bin:/usr/bin:/bin"
+            else:
+                self._default_path = (
+                    f"/workspace/.venv/bin:/workspace/node_modules/.bin:{base_path}"
+                )
         except asyncio.CancelledError:
             self._status = SandboxStatus.FAILED
             await self._run_docker(["rm", "-f", self.container_name], check=False)
@@ -595,6 +616,9 @@ class DockerSandboxRuntime:
 
         exec_id = uuid.uuid4().hex
         exec_args = ["exec", "-i", "-w", "/workspace"]
+        if self._python_setup_active:
+            # Only provisioning runs here. Root owns the venv in the sandbox tmpfs.
+            exec_args.extend(["--user", "0:0"])
 
         if not env or "PATH" not in env:
             default_path = getattr(self, "_default_path", None)
@@ -771,8 +795,10 @@ class DockerSandboxRuntime:
         await self.start()
 
     async def isolate_network(self) -> None:
-        """Lock the running container to offline air-gapped networking (--network none)."""
+        """Disconnect external networks and verify the container has no attachments."""
         if self._status != SandboxStatus.RUNNING:
+            if self._python_setup_active:
+                raise SandboxError("Cannot verify network isolation for a stopped container")
             return
 
         inspect_args = [
@@ -821,6 +847,7 @@ class DockerSandboxRuntime:
                 f"{', '.join(remaining)}",
                 task_id=self._config.task_id,
             )
+        self._python_setup_active = False
 
     async def is_running(self) -> bool:
         """Check if container is active and running."""

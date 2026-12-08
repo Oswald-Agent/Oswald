@@ -52,6 +52,16 @@ from oswald.core.sandbox.composite import ensure_composite_image
 from oswald.core.sandbox.manifest import EcosystemConfig, compute_composite_tag
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.sandbox.python_environment import (
+    PYTHON_VENV,
+    PythonProject,
+    PythonRunner,
+    ensure_python_inputs,
+    provision_python,
+    python_input_digests,
+    read_python_project,
+    verify_python,
+)
 from oswald.core.tools.test_paths import is_test_related_path
 from oswald.core.tools.tester import hash_workspace_state
 from oswald.core.tools.tester.runtime import validate_custom_test_root
@@ -120,7 +130,11 @@ class RunResult(BaseArtifact):
     repo_path: str = ""
     workspace_kind: Literal["git", "folder"] = "git"
     image: str = ""
+    image_override: str | None = None
     network_disabled: bool = False
+    wheelhouse: str | None = None
+    python_runner: PythonRunner | None = None
+    environment: ResolvedEnvironment | None = None
     resume_stage: str = ""
     findings: list[Finding] = Field(default_factory=list)
     budget_usage: TaskBudgetUsage = Field(default_factory=TaskBudgetUsage)
@@ -197,11 +211,18 @@ _ECOSYSTEM_ALIASES: dict[str, str] = {
 }
 
 
+def _dependency_ecosystem(dependency: DependencySpec) -> str:
+    name = dependency.ecosystem.lower().strip()
+    return _ECOSYSTEM_ALIASES.get(name, name)
+
+
 class _DeferredSandboxRuntime:
     """Proxy forwarding SandboxRuntime calls once the post-plan runtime is provisioned."""
 
     def __init__(self) -> None:
         self._runtime: SandboxRuntime | None = None
+        self.python: str = ""
+        self.python_path: str = ""
 
     def bind(self, runtime: SandboxRuntime) -> None:
         self._runtime = runtime
@@ -236,6 +257,13 @@ class _DeferredSandboxRuntime:
         timeout_seconds: float = 120.0,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
+        if self.python and cmd:
+            executable = Path(cmd[0]).name
+            if re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?)?", executable):
+                cmd = [self.python, *cmd[1:]]
+            elif Path(self.python).parent == PYTHON_VENV / "bin" and executable in {"ruff", "mypy"}:
+                cmd = [str(PYTHON_VENV / "bin" / executable), *cmd[1:]]
+            env = {**(env or {}), "PYTHONPATH": self.python_path}
         return await self._require().exec_command(cmd, timeout_seconds=timeout_seconds, env=env)
 
     async def stop(self) -> None:
@@ -267,6 +295,7 @@ async def _resolve_execution_image_with_plan(
     spec: PlanSpec,
     *,
     explicit_override: str | None = None,
+    offline: bool = False,
 ) -> str:
     """Resolve execution image after PlanSpec so greenfield repos use planned ecosystems."""
     if explicit_override is not None and explicit_override.strip():
@@ -279,8 +308,8 @@ async def _resolve_execution_image_with_plan(
     }
 
     for dep in spec.dependencies:
-        eco_key = _ECOSYSTEM_ALIASES.get(dep.ecosystem.lower(), dep.ecosystem.lower())
-        if eco_key in by_name:
+        eco_key = _dependency_ecosystem(dep)
+        if eco_key in by_name and eco_key != "python":
             matched_by_name[eco_key] = by_name[eco_key]
 
     planned_paths = [
@@ -290,7 +319,7 @@ async def _resolve_execution_image_with_plan(
     for raw_path in planned_paths:
         filename = Path(raw_path).name
         for eco in ecosystems:
-            if filename in eco.manifest_files:
+            if eco.name != "python" and filename in eco.manifest_files:
                 matched_by_name[eco.name] = eco
 
     if not matched_by_name:
@@ -299,33 +328,9 @@ async def _resolve_execution_image_with_plan(
         return next(iter(matched_by_name.values())).base_image
 
     matched = list(matched_by_name.values())
+    if offline:
+        return compute_composite_tag(matched)
     return await ensure_composite_image(matched, tag=compute_composite_tag(matched))
-
-
-def _format_caret_requirement(package: str, raw_version: str) -> str:
-    """Translate a caret constraint (e.g. ^0.19.0) into a bounded PEP 440 range."""
-    match = re.match(r"^(\d+(?:\.\d+)*)(.*)$", raw_version)
-    if not match:
-        return f"{package}>={raw_version}"
-    parts = [int(segment) for segment in match.group(1).split(".")]
-    bump_idx = next((idx for idx, value in enumerate(parts) if value > 0), len(parts) - 1)
-    upper_parts = [*parts[:bump_idx], parts[bump_idx] + 1, *([0] * (len(parts) - bump_idx - 1))]
-    upper_bound = ".".join(str(part) for part in upper_parts)
-    return f"{package}>={raw_version},<{upper_bound}"
-
-
-def _format_python_requirement(package: str, version: str | None) -> str:
-    """Format a Python package and optional version/specifier into a valid PEP 508 requirement."""
-    if not version:
-        return package
-    ver = version.strip()
-    if not ver or ver in {"*", "latest"}:
-        return package
-    if ver.startswith(("==", ">=", "<=", "!=", "~=", "===", ">", "<", "@")):
-        return f"{package}{ver}"
-    if ver.startswith("^"):
-        return _format_caret_requirement(package, ver[1:].strip())
-    return f"{package}=={ver}"
 
 
 class RunInUseError(ValueError):
@@ -422,35 +427,6 @@ async def _run_setup_attempts(
     )
 
 
-async def _inspect_python_versions(
-    runtime: SandboxRuntime,
-    root: Path,
-) -> list[tuple[str, str]] | None:
-    """Return sorted (name, version) pairs from sandbox pip, or None if unavailable."""
-    candidates: list[list[str]] = []
-    if (root / ".venv").is_dir():
-        candidates.append(["/workspace/.venv/bin/python", "-m", "pip", "list", "--format=json"])
-    candidates.append(["python3", "-m", "pip", "list", "--format=json"])
-    for cmd in candidates:
-        try:
-            res = await runtime.exec_command(cmd, timeout_seconds=15.0)
-        except Exception as exc:
-            structlog.get_logger().debug("pipeline.pip_inspect_failed", cmd=cmd, error=str(exc))
-            continue
-        if res.exit_code == 0 and res.stdout.strip():
-            try:
-                raw = json.loads(res.stdout)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(raw, list):
-                return sorted(
-                    (str(item["name"]).lower(), str(item.get("version", "")))
-                    for item in raw
-                    if isinstance(item, dict) and "name" in item
-                )
-    return None
-
-
 async def _inspect_node_versions(runtime: SandboxRuntime) -> list[tuple[str, str]] | None:
     """Return sorted (name, version) pairs from sandbox npm, or None if unavailable."""
     try:
@@ -476,7 +452,6 @@ async def _resolve_setup_hash(
     runtime: SandboxRuntime,
     root: Path,
     spec: PlanSpec,
-    manifest_reqs: Sequence[str],
     host_cache_mounts: dict[str, str],
 ) -> str:
     """Return a deterministic SHA-256 digest of setup inputs and resolved package versions.
@@ -484,18 +459,8 @@ async def _resolve_setup_hash(
     Fails closed (returns "") when dependencies are declared/installed and resolved
     package versions cannot be verified from the sandbox.
     """
-    ecosystems = {
-        _ECOSYSTEM_ALIASES.get(d.ecosystem.lower(), d.ecosystem.lower()) for d in spec.dependencies
-    }
-    if manifest_reqs:
-        ecosystems.add("python")
-
+    ecosystems = {_dependency_ecosystem(dep) for dep in spec.dependencies}
     resolved_packages: dict[str, object] = {}
-    if "python" in ecosystems:
-        py_versions = await _inspect_python_versions(runtime, root)
-        if py_versions is None:
-            return ""
-        resolved_packages["python"] = py_versions
     if "node" in ecosystems:
         node_versions = await _inspect_node_versions(runtime)
         if node_versions is None:
@@ -525,7 +490,6 @@ async def _resolve_setup_hash(
 
     payload = {
         "dependencies": [d.model_dump() for d in spec.dependencies],
-        "manifest_reqs": sorted(manifest_reqs),
         "host_cache_mounts": sorted(host_cache_mounts.items()),
         "resolved_packages": resolved_packages,
     }
@@ -536,15 +500,56 @@ async def _build_resolved_environment(
     runtime: SandboxRuntime,
     root: Path,
     spec: PlanSpec,
-    manifest_reqs: Sequence[str],
     host_cache_mounts: dict[str, str],
 ) -> ResolvedEnvironment:
     """Capture the resolved sandbox execution environment."""
     return ResolvedEnvironment(
         image=runtime.config.image,
         image_digest=str(getattr(runtime, "image_digest", "") or ""),
-        network_disabled=runtime.config.network_disabled,
-        setup_hash=await _resolve_setup_hash(runtime, root, spec, manifest_reqs, host_cache_mounts),
+        network_disabled=True,
+        setup_hash=await _resolve_setup_hash(runtime, root, spec, host_cache_mounts),
+    )
+
+
+async def _setup_python_environment(
+    runtime: SandboxRuntime,
+    root: Path,
+    project: PythonProject,
+    *,
+    prepared: bool,
+    wheelhouse: bool,
+) -> ResolvedEnvironment:
+    interpreter, marker_env, hashes, runner = await provision_python(
+        runtime, project, prepared=prepared, wheelhouse=wheelhouse
+    )
+    await runtime.isolate_network()
+    versions = await verify_python(runtime, project, interpreter, marker_env, runner)
+    await asyncio.to_thread(ensure_python_inputs, root, project)
+    image_digest = str(getattr(runtime, "image_digest", "") or "")
+    if not image_digest:
+        raise SandboxError("Could not verify the Python sandbox image identity")
+    environment = ResolvedEnvironment(
+        image=runtime.config.image,
+        interpreter=interpreter,
+        policy_version=1,
+        image_digest=image_digest,
+        python_version=marker_env["python_full_version"],
+        platform=f"linux/{marker_env['platform_machine']}",
+        dependency_inputs=project.inputs,
+        packages=versions,
+        wheel_hashes=hashes,
+        python_runner=runner,
+        discovery=list(project.discovery) if runner == "unittest" else [],
+        source_layout=project.source_layout,
+        network_disabled=True,
+    )
+    identity = environment.model_dump(exclude={"image", "interpreter", "setup_hash"})
+    return environment.model_copy(
+        update={
+            "setup_hash": hashlib.sha256(
+                json.dumps(identity, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+        }
     )
 
 
@@ -574,6 +579,8 @@ def _is_test_evidence_compatible(
     if env.network_disabled != environment.network_disabled:
         return False
     if require_verified_env and (not env.setup_hash or not environment.setup_hash):
+        return False
+    if env.policy_version != environment.policy_version:
         return False
     if env.setup_hash != environment.setup_hash:
         return False
@@ -607,6 +614,8 @@ class Orchestrator:
         *,
         image: str | None = None,
         network_disabled: bool = False,
+        wheelhouse: Path | None = None,
+        python_runner: PythonRunner | None = None,
         stage_timeout: float = 1800,
         progress_interval: float = 10,
         preflight: Callable[[], None] | None = None,
@@ -620,6 +629,8 @@ class Orchestrator:
         self.sandbox = sandbox
         self.image = image
         self.network_disabled = network_disabled
+        self.wheelhouse = wheelhouse.expanduser().resolve() if wheelhouse is not None else None
+        self.python_runner = python_runner
         self.stage_timeout = stage_timeout
         # Validate before allocating a workspace or starting a run.
         RunProgress("", interval=progress_interval)
@@ -908,7 +919,7 @@ class Orchestrator:
         # Explicit CLI or orchestrator image takes absolute precedence; otherwise use continue parameter
         effective_image = self.image if self.image is not None else image
         if effective_image is not None:
-            previous = previous.model_copy(update={"image": effective_image})
+            previous = previous.model_copy(update={"image_override": effective_image})
 
         request = data.request
         if clarification and clarification.strip():
@@ -918,11 +929,7 @@ class Orchestrator:
         if awaiting_approval:
             previous = previous.model_copy(update={"resume_stage": "setup", "patch_path": ""})
         if network_disabled is None:
-            network_disabled = (
-                previous.network_disabled
-                if require_plan_approval or awaiting_approval
-                else self.network_disabled
-            )
+            network_disabled = previous.network_disabled
         if self._preflight is not None:
             await asyncio.to_thread(self._preflight)
         return await self._run(
@@ -959,38 +966,6 @@ class Orchestrator:
             )
 
     @staticmethod
-    def _read_python_manifest_requirements(workspace_root: Path | None) -> list[str]:
-        """Extract declared dependencies from pyproject.toml or requirements.txt if present."""
-        if workspace_root is None:
-            return []
-        reqs: list[str] = []
-        pyproject = workspace_root / "pyproject.toml"
-        if pyproject.is_file():
-            try:
-                import tomllib
-
-                data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-                project_deps = data.get("project", {}).get("dependencies", [])
-                if isinstance(project_deps, list):
-                    reqs.extend(str(d).strip() for d in project_deps if str(d).strip())
-            except Exception as exc:
-                structlog.get_logger().warning(
-                    "pipeline.manifest_read_failed", path=str(pyproject), error=str(exc)
-                )
-        req_txt = workspace_root / "requirements.txt"
-        if req_txt.is_file():
-            try:
-                for line in req_txt.read_text(encoding="utf-8").splitlines():
-                    stripped = line.strip()
-                    if stripped and not stripped.startswith("#"):
-                        reqs.append(stripped)
-            except Exception as exc:
-                structlog.get_logger().warning(
-                    "pipeline.manifest_read_failed", path=str(req_txt), error=str(exc)
-                )
-        return reqs
-
-    @staticmethod
     async def _setup_workspace_dependencies(
         runtime: SandboxRuntime,
         dependencies: Sequence[DependencySpec],
@@ -999,91 +974,10 @@ class Orchestrator:
         """Execute dedicated setup turn installing dependencies strictly into workspace root."""
         by_eco: dict[str, list[DependencySpec]] = {}
         for dep in dependencies:
-            raw_eco = dep.ecosystem.lower().strip()
-            eco_key = _ECOSYSTEM_ALIASES.get(raw_eco, raw_eco)
-            by_eco.setdefault(eco_key, []).append(dep)
-
-        manifest_reqs = Orchestrator._read_python_manifest_requirements(workspace_root)
-        if manifest_reqs and "python" not in by_eco:
-            by_eco["python"] = []
+            by_eco.setdefault(_dependency_ecosystem(dep), []).append(dep)
 
         for eco_name, deps in by_eco.items():
-            if eco_name == "python":
-                await _run_setup_attempts(
-                    runtime,
-                    ecosystem="python",
-                    step="virtual environment creation",
-                    attempts=(_SetupAttempt(["python3", "-m", "venv", "/workspace/.venv"]),),
-                )
-                pkg_args = [_format_python_requirement(d.package, d.version) for d in deps]
-                seen_names = {d.package.split("[", 1)[0].strip().lower() for d in deps}
-                for req in manifest_reqs:
-                    req_name = (
-                        req.split("[", 1)[0]
-                        .split("=", 1)[0]
-                        .split(">", 1)[0]
-                        .split("<", 1)[0]
-                        .split("~", 1)[0]
-                        .split("!", 1)[0]
-                        .strip()
-                        .lower()
-                    )
-                    if req_name and req_name not in seen_names:
-                        pkg_args.append(req)
-                        seen_names.add(req_name)
-                if not pkg_args:
-                    continue
-                await _run_setup_attempts(
-                    runtime,
-                    ecosystem="python",
-                    step="package installation",
-                    target=", ".join(pkg_args),
-                    attempts=(
-                        _SetupAttempt(
-                            [
-                                "/workspace/.venv/bin/pip",
-                                "install",
-                                "--only-binary",
-                                ":all:",
-                                "--cache-dir",
-                                "/tmp/pip-cache",  # noqa: S108
-                                "--find-links",
-                                "/host-cache/python",
-                                *pkg_args,
-                            ],
-                            timeout_seconds=300.0,
-                        ),
-                        _SetupAttempt(
-                            [
-                                "/workspace/.venv/bin/pip",
-                                "install",
-                                "--no-index",
-                                "--find-links",
-                                "/host-cache/python",
-                                "--only-binary",
-                                ":all:",
-                                "--cache-dir",
-                                "/tmp/pip-cache",  # noqa: S108
-                                *pkg_args,
-                            ],
-                            timeout_seconds=300.0,
-                        ),
-                        _SetupAttempt(
-                            [
-                                "/workspace/.venv/bin/pip",
-                                "install",
-                                "--only-binary",
-                                ":all:",
-                                "--cache-dir",
-                                "/tmp/pip-cache",  # noqa: S108
-                                *pkg_args,
-                            ],
-                            timeout_seconds=300.0,
-                        ),
-                    ),
-                )
-
-            elif eco_name == "node":
+            if eco_name == "node":
                 if not deps:
                     continue
                 pkg_args = [
@@ -1243,12 +1137,17 @@ class Orchestrator:
         start_attempt = max(previous.attempts, 1) if previous else 1
         repo_path = Path(previous.repo_path) if previous and previous.repo_path else self.repo_path
         workspace_kind = previous.workspace_kind if previous else "git"
-        # Explicit image override takes absolute precedence across all pipeline stages
-        image = (
-            self.image
-            if self.image is not None
-            else (previous.image if previous and previous.image else "")
+        image_override = self.image or (previous.image_override if previous else None)
+        if previous and "image_override" not in previous.model_fields_set:
+            # Older reports stored only the selected image.
+            image_override = image_override or previous.image or None
+        image = image_override or ""
+        wheelhouse = self.wheelhouse or (
+            Path(previous.wheelhouse) if previous and previous.wheelhouse else None
         )
+        python_runner = self.python_runner or (previous.python_runner if previous else None)
+        resolved_env: ResolvedEnvironment | None = None
+        baseline_python_inputs: dict[str, str] | None = None
         status: Literal["SUCCEEDED", "STOPPED", "FAILED", "CANCELLED"] = "STOPPED"
         reason = ""
         stop_kind: Literal["plan_approval", "clarification"] | None = None
@@ -1394,6 +1293,7 @@ class Orchestrator:
             if previous and previous.patch_path and resume_stage != "planner":
                 target = report_dir / "final.patch"
                 if await asyncio.to_thread(target.read_bytes):
+                    baseline_python_inputs = await asyncio.to_thread(python_input_digests, root)
                     await call(manager.apply_patch(task_id, target))
             workspace_restored = True
             diff = WorktreeWorkspaceDiff(manager)
@@ -1452,14 +1352,60 @@ class Orchestrator:
                     )
                     if error:
                         raise ValueError(error)
-                if not image:
+                stage = "setup"
+                detected = {eco.name for eco in default_manifest_registry.detect_ecosystems(root)}
+                if "python" in detected and detected - {"python"}:
+                    raise SandboxError(
+                        "Mixed Python and non-Python toolchains are unsupported in V1"
+                    )
+                if python_runner and detected - {"python"}:
+                    raise SandboxError("--python-runner requires a Python workspace")
+                paths = [*spec.target_files, *(task.target_file or "" for task in spec.tasks)]
+                planned_ecosystems = {_dependency_ecosystem(dep) for dep in spec.dependencies}
+                planned_other = any(
+                    eco.name != "python"
+                    and (
+                        eco.name in planned_ecosystems
+                        or any(Path(path).name in eco.manifest_files for path in paths)
+                    )
+                    for eco in default_manifest_registry.get_ecosystems()
+                )
+                greenfield_other = (
+                    not detected
+                    and not python_runner
+                    and planned_other
+                    and not any(Path(path).suffix == ".py" for path in paths)
+                )
+                project = (
+                    await asyncio.to_thread(read_python_project, root, python_runner)
+                    if (not detected and not greenfield_other) or detected == {"python"}
+                    else None
+                )
+                if project:
+                    if (
+                        baseline_python_inputs is not None
+                        and project.inputs != baseline_python_inputs
+                    ):
+                        raise SandboxError(
+                            "Saved candidate changes Python environment inputs. Start a new run with those inputs in the base workspace."
+                        )
+                    image = image_override or default_manifest_registry.DEFAULT_IMAGE
+                elif not image:
                     image = await _resolve_execution_image_with_plan(
-                        root, spec, explicit_override=self.image
+                        root, spec, offline=network_disabled
                     )
 
                 def _resolve_host_cache_mounts() -> dict[str, str]:
+                    if project:
+                        if not network_disabled or wheelhouse is None:
+                            return {}
+                        if not wheelhouse.is_dir():
+                            raise SandboxError(f"Wheelhouse is not a directory: {wheelhouse}")
+                        return {str(wheelhouse): "/host-cache/wheelhouse"}
                     mounts: dict[str, str] = {}
                     for eco in default_manifest_registry.get_ecosystems():
+                        if eco.name == "python":
+                            continue
                         cache_dir = Path(eco.host_cache_path).expanduser().resolve()
                         if cache_dir.is_dir():
                             mounts[str(cache_dir)] = f"/host-cache/{eco.name}"
@@ -1467,10 +1413,10 @@ class Orchestrator:
 
                 host_cache_mounts = await asyncio.to_thread(_resolve_host_cache_mounts)
 
-                needs_setup = (
-                    spec.dependencies
-                    or (root / "pyproject.toml").is_file()
-                    or (root / "requirements.txt").is_file()
+                dependencies = (
+                    [dep for dep in spec.dependencies if _dependency_ecosystem(dep) != "python"]
+                    if project is None
+                    else []
                 )
                 runtime = self.sandbox(
                     SandboxConfig(
@@ -1478,35 +1424,51 @@ class Orchestrator:
                         workspace_path=root,
                         image=image,
                         network_disabled=network_disabled,
-                        read_only_workspace=not needs_setup,
+                        python_setup=project is not None,
+                        read_only_workspace=project is not None or not dependencies,
                         host_cache_mounts=host_cache_mounts,
                         report_dir=report_dir,
                         dependency_cache=(
                             report_dir / "dependency-cache"
                             if any(
-                                dep.ecosystem in {"go", "rust", "zig"} for dep in spec.dependencies
+                                _dependency_ecosystem(dep) in {"go", "rust", "zig"}
+                                for dep in dependencies
                             )
                             else None
                         ),
                     )
                 )
-                deferred_runtime.bind(runtime)
+                if not network_disabled:
+                    stage = "sandbox"
                 await call(runtime.start())
-                if needs_setup:
-                    stage = "setup"
-                    await invoke(
-                        self._setup_workspace_dependencies(
-                            runtime, spec.dependencies, workspace_root=root
+                stage = "setup"
+                if project:
+                    resolved_env = await invoke(
+                        _setup_python_environment(
+                            runtime,
+                            root,
+                            project,
+                            prepared=bool(image_override),
+                            wheelhouse=wheelhouse is not None,
                         )
                     )
-                    await call(runtime.seal_workspace())
-                await runtime.isolate_network()
-                manifest_reqs = await asyncio.to_thread(
-                    self._read_python_manifest_requirements, root
-                )
-                resolved_env = await _build_resolved_environment(
-                    runtime, root, spec, manifest_reqs, host_cache_mounts
-                )
+                    deferred_runtime.python = resolved_env.interpreter
+                    deferred_runtime.python_path = (
+                        "/workspace/src:/workspace" if project.source_layout else "/workspace"
+                    )
+                else:
+                    if dependencies:
+                        await invoke(
+                            self._setup_workspace_dependencies(
+                                runtime, dependencies, workspace_root=root
+                            )
+                        )
+                        await call(runtime.seal_workspace())
+                    await runtime.isolate_network()
+                    resolved_env = await _build_resolved_environment(
+                        runtime, root, spec, host_cache_mounts
+                    )
+                deferred_runtime.bind(runtime)
                 for attempt in range(start_attempt, start_attempt + 2):
                     stage = "coder"
                     changes: CodeChanges | None = None
@@ -1549,6 +1511,8 @@ class Orchestrator:
                         )
                         break
                     stage = "tester"
+                    if project:
+                        await asyncio.to_thread(ensure_python_inputs, root, project)
                     tests: TestResults | None = None
                     if (
                         previous
@@ -1608,6 +1572,8 @@ class Orchestrator:
                             TestResults,
                         )
                     latest_tests = tests
+                    if project:
+                        await asyncio.to_thread(ensure_python_inputs, root, project)
                     if tests.execution_error:
                         status, reason = "FAILED", tests.execution_error
                         break
@@ -1795,8 +1761,17 @@ class Orchestrator:
                 repo_path=str(repo_path),
                 workspace_kind=workspace_kind,
                 image=image,
+                image_override=image_override,
                 network_disabled=network_disabled,
-                resume_stage=resume_stage if stage in {"workspace", "sandbox"} else stage,
+                wheelhouse=str(wheelhouse) if wheelhouse is not None else None,
+                python_runner=python_runner,
+                environment=resolved_env,
+                resume_stage=(
+                    resume_stage
+                    if stage in {"workspace", "sandbox"}
+                    or (stage == "setup" and resume_stage in {"tester", "reviewer"})
+                    else stage
+                ),
                 findings=findings,
                 budget_usage=(
                     budget_persister.get_usage(task_id)

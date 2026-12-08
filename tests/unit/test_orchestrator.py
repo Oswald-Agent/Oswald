@@ -1,6 +1,7 @@
 """Pipeline routing and resource ownership using real Git worktrees and stored reports."""
 
 import asyncio
+import contextlib
 
 # Tiny fixture file operations are deliberately synchronous.
 # ruff: noqa: ASYNC240
@@ -38,8 +39,9 @@ from oswald.core.orchestrator.pipeline import (
 )
 from oswald.core.sandbox import DockerSandboxRuntime
 from oswald.core.sandbox.fake import FakeSandboxRuntime
-from oswald.core.sandbox.models import SandboxConfig, SandboxStatus
+from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.sandbox.python_environment import _INVENTORY
 from oswald.core.services.runtime import SavedPlanPlanner
 from oswald.core.tools.coder.edit import edit_file
 from oswald.core.vcs.workspace import WorkspaceDiff
@@ -72,6 +74,7 @@ class Harness:
         self.questions = False
         self.escalated = False
         self.dependencies: list[DependencySpec] = []
+        self.targets = ["app.py"]
         self.fail_tests = 0
         self.review_status: ReviewVerdictStatus = "APPROVED"
         self.execution_error: str | None = None
@@ -96,7 +99,7 @@ class Harness:
             return PlanSpec(
                 task_id=data.task_id,
                 summary="Change value",
-                target_files=["app.py"],
+                target_files=self.targets,
                 dependencies=self.dependencies,
                 has_open_questions=self.questions,
                 open_questions=["Which value?"] if self.questions else [],
@@ -361,9 +364,10 @@ async def test_success_persists_cumulative_patch_and_lineage(repo: Path, tmp_pat
         assert await h.store.exists(result.task_id, ref.name)
     manifest = json.loads((h.output / result.task_id / "run.json").read_text())
     assert manifest["status"] == "SUCCEEDED" and manifest["base_commit"]
-    assert len(result.metrics.agents) == 4
+    assert len(result.metrics.agents) == 5
     assert [entry.agent for entry in result.metrics.agents] == [
         "planner",
+        "setup",
         "coder",
         "tester",
         "reviewer",
@@ -516,6 +520,7 @@ async def test_one_correction_gets_findings_and_reruns_both(
     assert source in {finding.source for finding in coder_input.findings}
     assert [(entry.agent, entry.attempt) for entry in result.metrics.agents] == [
         ("planner", 1),
+        ("setup", 1),
         ("coder", 1),
         ("tester", 1),
         ("reviewer", 1),
@@ -1054,7 +1059,17 @@ async def test_continue_legacy_report_and_pinned_commit(repo: Path, tmp_path: Pa
     result = await h.pipeline.run("Fix")
     manifest = h.output / result.task_id / "run.json"
     legacy = json.loads(manifest.read_text())
-    for field in ("repo_path", "workspace_kind", "image", "resume_stage", "findings"):
+    for field in (
+        "repo_path",
+        "workspace_kind",
+        "image",
+        "image_override",
+        "environment",
+        "wheelhouse",
+        "python_runner",
+        "resume_stage",
+        "findings",
+    ):
         legacy.pop(field)
     manifest.write_text(json.dumps(legacy))
     (repo / "app.py").write_text("value = 999\n")
@@ -1305,6 +1320,7 @@ async def test_orchestrator_dedicated_setup_turn_executes_dependencies(
         AsyncMock(return_value="oswald-composite:go-node-python-rust-zig"),
     )
     h = Harness(repo, tmp_path / "reports")
+    h.targets = ["package.json"]
     h.dependencies = [
         DependencySpec(ecosystem="python", package="requests", version="2.31.0"),
         DependencySpec(ecosystem="node", package="lodash", version="4.17.21"),
@@ -1317,12 +1333,7 @@ async def test_orchestrator_dedicated_setup_turn_executes_dependencies(
     assert h.runtime is not None
 
     cmds = h.runtime.executed_commands
-    assert ["python3", "-m", "venv", "/workspace/.venv"] in cmds
-    pip_cmd = next(c for c in cmds if len(c) > 0 and c[0] == "/workspace/.venv/bin/pip")
-    assert "install" in pip_cmd
-    assert "--only-binary" in pip_cmd
-    assert ":all:" in pip_cmd
-    assert "requests==2.31.0" in pip_cmd
+    assert not any("pip" in cmd for cmd in cmds)
 
     npm_cmd = next(c for c in cmds if len(c) > 0 and c[0] == "npm")
     assert "install" in npm_cmd
@@ -1356,8 +1367,9 @@ async def test_orchestrator_locks_container_to_network_none_before_coder_and_tes
     cmds = h.runtime.executed_commands
     isolate_idx = cmds.index(["network", "isolate"])
     assert isolate_idx != -1
-    venv_idx = cmds.index(["python3", "-m", "venv", "/workspace/.venv"])
-    assert venv_idx < isolate_idx
+    assert cmds[0][:3] == ["python3", "-I", "-c"]
+    assert isolate_idx == 1
+    assert result.environment and result.environment.network_disabled
 
 
 async def test_orchestrator_airgaps_container_even_when_allow_network_enabled(
@@ -1379,28 +1391,14 @@ async def test_orchestrator_airgaps_container_even_when_allow_network_enabled(
     assert ["network", "isolate"] in cmds
 
 
-async def test_orchestrator_dependency_setup_offline_fallbacks(repo: Path, tmp_path: Path) -> None:
-    """Offline fallbacks are invoked when primary dependency download fails."""
+async def test_orchestrator_non_python_setup_offline_fallback(repo: Path, tmp_path: Path) -> None:
     h = Harness(repo, tmp_path / "reports")
-    h.dependencies = [
-        DependencySpec(ecosystem="python", package="requests"),
-        DependencySpec(ecosystem="node", package="lodash"),
-    ]
-
-    # Intercept sandbox creation to mock responses for failure fallback verification
-    real_sandbox = h.sandbox
+    h.targets = ["package.json"]
+    h.dependencies = [DependencySpec(ecosystem="node", package="lodash")]
 
     def failing_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
-        rt = real_sandbox(config)
-        # venv create succeeds
-        rt.queue_response(exit_code=0)
-        # primary pip fails
-        rt.queue_response(exit_code=1, stderr="Network error: unreachable")
-        # fallback pip with --no-index succeeds
-        rt.queue_response(exit_code=0)
-        # primary npm fails
+        rt = h.sandbox(config)
         rt.queue_response(exit_code=1, stderr="npm error ENOTCACHED")
-        # fallback npm with --offline succeeds
         rt.queue_response(exit_code=0)
         return rt
 
@@ -1409,13 +1407,7 @@ async def test_orchestrator_dependency_setup_offline_fallbacks(repo: Path, tmp_p
     assert result.status == "SUCCEEDED"
     assert h.runtime is not None
 
-    cmds = h.runtime.executed_commands
-    fallback_pip = next(c for c in cmds if len(c) > 0 and "--no-index" in c)
-    assert fallback_pip[0] == "/workspace/.venv/bin/pip"
-    assert "--find-links" in fallback_pip
-    assert "/host-cache/python" in fallback_pip
-
-    fallback_npm = next(c for c in cmds if len(c) > 0 and "--offline" in c)
+    fallback_npm = next(cmd for cmd in h.runtime.executed_commands if "--offline" in cmd)
     assert fallback_npm[0] == "npm"
     assert "/host-cache/node" in fallback_npm
 
@@ -1571,53 +1563,6 @@ async def test_teardown_residual_worktree_does_not_fail_succeeded_run(
 
     assert result.status == "SUCCEEDED"
     assert result.cleanup_errors == []
-
-
-@pytest.mark.parametrize(
-    ("package", "version", "expected"),
-    [
-        ("fastapi", None, "fastapi"),
-        ("fastapi", "", "fastapi"),
-        ("fastapi", "*", "fastapi"),
-        ("fastapi", "latest", "fastapi"),
-        ("fastapi", "0.109.0", "fastapi==0.109.0"),
-        ("fastapi", ">=0.109.0", "fastapi>=0.109.0"),
-        ("uvicorn[standard]", ">=0.27.0,<0.30.0", "uvicorn[standard]>=0.27.0,<0.30.0"),
-        ("pydantic", "==2.5.0", "pydantic==2.5.0"),
-        ("httpx", "~=0.26.0", "httpx~=0.26.0"),
-        ("aiosqlite", "^0.19.0", "aiosqlite>=0.19.0,<0.20.0"),
-        ("pydantic", "^1.2.3", "pydantic>=1.2.3,<2.0.0"),
-        ("anyio", "^0.0.3", "anyio>=0.0.3,<0.0.4"),
-        ("rich", "^1.2", "rich>=1.2,<2.0"),
-    ],
-)
-def test_format_python_requirement_handles_specifiers(
-    package: str, version: str | None, expected: str
-) -> None:
-    from oswald.core.orchestrator.pipeline import _format_python_requirement
-
-    assert _format_python_requirement(package, version) == expected
-
-
-async def test_orchestrator_dependency_setup_preserves_version_operators(
-    repo: Path, tmp_path: Path
-) -> None:
-    """Version specifiers like >=0.109.0 must not be prefixed with ==."""
-    h = Harness(repo, tmp_path / "reports")
-    h.dependencies = [
-        DependencySpec(ecosystem="python", package="fastapi", version=">=0.109.0"),
-        DependencySpec(ecosystem="python", package="pytest", version="7.4.0"),
-    ]
-    result = await h.pipeline.run("Install with operators")
-    assert result.status == "SUCCEEDED"
-    assert h.runtime is not None
-
-    pip_cmd = next(
-        c for c in h.runtime.executed_commands if len(c) > 0 and c[0] == "/workspace/.venv/bin/pip"
-    )
-    assert "fastapi>=0.109.0" in pip_cmd
-    assert "pytest==7.4.0" in pip_cmd
-    assert "fastapi==>=0.109.0" not in pip_cmd
 
 
 async def test_pipeline_does_not_resume_verification_when_sandbox_failed(
@@ -1898,91 +1843,53 @@ async def test_failed_export_or_unsupported_change_retains_worktree(
     assert Path(result.workspace_root).exists()
 
 
-async def test_orchestrator_stops_before_coder_when_venv_creation_fails(
-    repo: Path, tmp_path: Path
+@pytest.mark.parametrize(
+    ("declarations", "message"),
+    [
+        ({"requirements.txt": "requests>=2"}, "requirements.lock or an explicit prepared"),
+        ({".python-version": "3.11"}, "incompatible with Python inputs"),
+        (
+            {"pyproject.toml": "[project]\nrequires-python = '<3.12'"},
+            "incompatible with Python inputs",
+        ),
+        ({"uv.lock": "version = 1"}, "requirements.lock or an explicit prepared"),
+        ({"pytest.ini": "[pytest]"}, "requirements.lock or an explicit prepared"),
+        ({"requirements.lock": "--extra-index-url https://example.com/simple"}, "Invalid Python"),
+        (
+            {
+                "requirements.txt": "requests<2",
+                "requirements.lock": "requests==2.31.0 --hash=sha256:" + "a" * 64,
+            },
+            "requirements.lock does not satisfy requests<2",
+        ),
+        ({"pyproject.toml": "[project]", "package.json": "{}"}, "Mixed Python"),
+    ],
+)
+async def test_invalid_python_projects_fail_before_coder(
+    repo: Path, tmp_path: Path, declarations: dict[str, str], message: str
 ) -> None:
-    """Failed Python venv creation stops in setup stage with zero downstream agent calls."""
+    for name, content in declarations.items():
+        (repo / name).write_text(content)
+    git = shutil.which("git") or "git"
+    for args in (["add", "."], ["commit", "-m", "Declare environment"]):
+        subprocess.run([git, *args], cwd=repo, check=True, capture_output=True)  # noqa: S603, ASYNC221
     h = Harness(repo, tmp_path / "reports")
-    h.dependencies = [DependencySpec(ecosystem="python", package="requests", version="2.31.0")]
+    result = await h.pipeline.run("Fix")
 
-    real_sandbox = h.sandbox
-
-    def failing_venv_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
-        rt = real_sandbox(config)
-        rt.queue_response(exit_code=1, stderr="No module named venv")
-        return rt
-
-    h.pipeline.sandbox = failing_venv_sandbox
-    result = await h.pipeline.run("Install python dependency")
-
-    assert result.status == "FAILED"
-    assert result.stage == "setup"
-    assert "virtual environment creation" in result.reason
-    assert "No module named venv" in result.reason
+    assert (result.status, result.stage) == ("FAILED", "setup")
+    assert message in result.reason
     assert h.events == ["planner"]
-    assert h.runtime is not None
-    assert ["python3", "-m", "venv", "/workspace/.venv"] in h.runtime.executed_commands
-    assert not any(
-        cmd and cmd[0] == "/workspace/.venv/bin/pip" for cmd in h.runtime.executed_commands
-    )
-    assert ["network", "isolate"] not in h.runtime.executed_commands
 
 
-async def test_orchestrator_stops_before_coder_when_python_install_fallbacks_exhausted(
-    repo: Path, tmp_path: Path
-) -> None:
-    """Exhausted Python install fallbacks stop in setup stage before Coder."""
+async def test_isolation_failure_stops_before_coder(repo: Path, tmp_path: Path) -> None:
     h = Harness(repo, tmp_path / "reports")
-    h.dependencies = [DependencySpec(ecosystem="pip", package="requests", version="2.31.0")]
-
-    real_sandbox = h.sandbox
-
-    def failing_pip_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
-        rt = real_sandbox(config)
-        rt.queue_response(exit_code=0)  # venv succeeds
-        rt.queue_response(exit_code=1, stderr="host cache miss")
-        rt.queue_response(exit_code=1, stderr="no matching distribution offline")
-        rt.queue_response(exit_code=2, stdout="ERROR: Could not find a version")
-        return rt
-
-    h.pipeline.sandbox = failing_pip_sandbox
-    result = await h.pipeline.run("Install python dependency")
-
-    assert result.status == "FAILED"
-    assert result.stage == "setup"
-    assert "package installation" in result.reason
-    assert "python" in result.reason
-    assert "ERROR: Could not find a version" in result.reason
+    with patch.object(
+        FakeSandboxRuntime, "isolate_network", side_effect=RuntimeError("inspect failed")
+    ):
+        result = await h.pipeline.run("Fix")
+    assert (result.status, result.stage) == ("FAILED", "setup")
+    assert "inspect failed" in result.reason
     assert h.events == ["planner"]
-    assert h.runtime is not None
-    pip_cmds = [
-        cmd for cmd in h.runtime.executed_commands if cmd and cmd[0] == "/workspace/.venv/bin/pip"
-    ]
-    assert len(pip_cmds) == 3
-
-
-async def test_orchestrator_proceeds_when_python_final_fallback_succeeds(
-    repo: Path, tmp_path: Path
-) -> None:
-    """A successful final Python install fallback allows the pipeline to proceed."""
-    h = Harness(repo, tmp_path / "reports")
-    h.dependencies = [DependencySpec(ecosystem="python", package="requests", version="2.31.0")]
-
-    real_sandbox = h.sandbox
-
-    def fallback_succeeds_sandbox(config: SandboxConfig) -> FakeSandboxRuntime:
-        rt = real_sandbox(config)
-        rt.queue_response(exit_code=0)  # venv succeeds
-        rt.queue_response(exit_code=1, stderr="primary failed")
-        rt.queue_response(exit_code=1, stderr="offline cache failed")
-        rt.queue_response(exit_code=0)  # online fallback succeeds
-        return rt
-
-    h.pipeline.sandbox = fallback_succeeds_sandbox
-    result = await h.pipeline.run("Install python dependency")
-
-    assert result.status == "SUCCEEDED"
-    assert h.events == ["planner", "coder", "tester", "reviewer"]
 
 
 @pytest.mark.parametrize(
@@ -2003,6 +1910,11 @@ async def test_orchestrator_stops_before_coder_on_non_python_installer_failure(
 ) -> None:
     """Supported non-Python plans stop in setup stage on their final installer failure."""
     h = Harness(repo, tmp_path / "reports")
+    h.targets = [
+        {"node": "package.json", "go": "go.mod", "rust": "Cargo.toml", "zig": "build.zig"}[
+            ecosystem
+        ]
+    ]
     h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package, version=version)]
 
     real_sandbox = h.sandbox
@@ -2044,6 +1956,11 @@ async def test_orchestrator_proceeds_when_non_python_fallback_succeeds(
 ) -> None:
     """A successful offline fallback for non-Python ecosystems allows the pipeline to proceed."""
     h = Harness(repo, tmp_path / "reports")
+    h.targets = [
+        {"node": "package.json", "go": "go.mod", "rust": "Cargo.toml", "zig": "build.zig"}[
+            ecosystem
+        ]
+    ]
     h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package, version=version)]
 
     real_sandbox = h.sandbox
@@ -2118,6 +2035,11 @@ async def test_orchestrator_stops_before_coder_when_manifest_bootstrap_fails(
 ) -> None:
     """Failed Go/Rust manifest initialization stops in setup stage before Coder."""
     h = Harness(repo, tmp_path / "reports")
+    h.targets = [
+        {"node": "package.json", "go": "go.mod", "rust": "Cargo.toml", "zig": "build.zig"}[
+            ecosystem
+        ]
+    ]
     h.dependencies = [DependencySpec(ecosystem=ecosystem, package=package)]
 
     real_sandbox = h.sandbox
@@ -2313,7 +2235,9 @@ async def test_orchestrator_prevents_approval_on_out_of_scope_tester_mutation(
     assert expected_extra in review_changes.modified_files
 
 
-@pytest.mark.parametrize("reason", ["image_override", "rebuilt_digest", "network_changed"])
+@pytest.mark.parametrize(
+    "reason", ["image_override", "rebuilt_digest", "runner_changed", "setup_transport_changed"]
+)
 async def test_continue_in_changed_or_rebuilt_environment_reruns_tester(
     repo: Path, tmp_path: Path, reason: str
 ) -> None:
@@ -2325,14 +2249,15 @@ async def test_continue_in_changed_or_rebuilt_environment_reruns_tester(
         h.runtime = FakeSandboxRuntime(config, image_digest=digest)
         return h.runtime
 
-    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    h.pipeline = Orchestrator(
+        repo, h.output, h.store, h.factory, sandbox_factory, image="project:prepared"
+    )
     h.crash = "reviewer"
     first = await h.pipeline.run("Fix")
     assert first.status == "FAILED"
 
     h.crash = ""
     h.events.clear()
-    network_disabled = reason == "network_changed"
     if reason == "rebuilt_digest":
         digest = "sha256:v2-rebuilt"
     h.pipeline = Orchestrator(
@@ -2341,12 +2266,22 @@ async def test_continue_in_changed_or_rebuilt_environment_reruns_tester(
         h.store,
         h.factory,
         sandbox_factory,
-        network_disabled=network_disabled,
+        python_runner="pytest" if reason == "runner_changed" else None,
     )
     image_arg = "python:3.13-slim" if reason == "image_override" else None
-    continued = await h.pipeline.continue_task(first.task_id, image=image_arg)
+    transport_changed = reason == "setup_transport_changed"
+    with (
+        patch("oswald.core.orchestrator.pipeline.verify_python", AsyncMock(return_value={}))
+        if reason == "runner_changed"
+        else contextlib.nullcontext()
+    ):
+        continued = await h.pipeline.continue_task(
+            first.task_id,
+            image=image_arg,
+            network_disabled=True if transport_changed else None,
+        )
     assert continued.status == "SUCCEEDED"
-    assert h.events == ["tester", "reviewer"]
+    assert h.events == (["reviewer"] if transport_changed else ["tester", "reviewer"])
 
 
 async def test_continue_rejects_older_test_results_without_provenance(
@@ -2492,64 +2427,42 @@ async def test_successful_run_patch_recreates_reviewed_candidate_at_base(
     assert (verify_dir / "test_app.py").read_text(encoding="utf-8") == "assert True\n"
 
 
-async def test_continue_with_different_resolved_package_version_reruns_tester(
-    repo: Path, tmp_path: Path
+@pytest.mark.parametrize("new_version", ["0.27.0", None], ids=["updated", "unverifiable"])
+async def test_continue_rechecks_installed_package_inventory(
+    repo: Path, tmp_path: Path, new_version: str | None
 ) -> None:
-    """Unpinned dependencies resolving to a different version on resume must rerun Tester."""
     h = Harness(repo, tmp_path / "reports")
-    h.dependencies = [DependencySpec(ecosystem="python", package="httpx")]
-    resolved_version = "0.26.0"
+    resolved_version: str | None = "0.26.0"
 
-    def sandbox_factory(config: SandboxConfig) -> FakeSandboxRuntime:
-        rt = FakeSandboxRuntime(config)
-        # Queue responses for venv creation, pip install, and pip list
-        rt.queue_response(exit_code=0, stdout="")
-        rt.queue_response(exit_code=0, stdout="Successfully installed httpx")
-        rt.queue_response(
-            exit_code=0,
-            stdout=json.dumps([{"name": "httpx", "version": resolved_version}]),
-        )
-        h.runtime = rt
-        return rt
+    class InventorySandbox(FakeSandboxRuntime):
+        async def exec_command(
+            self,
+            cmd: list[str],
+            timeout_seconds: float = 120,
+            env: dict[str, str] | None = None,
+        ) -> ExecResult:
+            if cmd[-2:] == ["-c", _INVENTORY]:
+                if resolved_version is None:
+                    self.queue_response(exit_code=1, stderr="inventory unavailable")
+                else:
+                    self.queue_response(stdout=json.dumps([["httpx", resolved_version, [], []]]))
+            return await super().exec_command(cmd, timeout_seconds, env)
 
-    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    h.pipeline = Orchestrator(
+        repo, h.output, h.store, h.factory, InventorySandbox, image="project:prepared"
+    )
     h.crash = "reviewer"
     first = await h.pipeline.run("Use httpx")
-    assert first.status == "FAILED"
+    assert (first.status, first.stage) == ("FAILED", "reviewer")
 
     h.crash = ""
     h.events.clear()
-    resolved_version = "0.27.0"
-    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
+    resolved_version = new_version
     continued = await h.pipeline.continue_task(first.task_id)
-    assert continued.status == "SUCCEEDED"
-    assert h.events == ["tester", "reviewer"]
-
-
-async def test_continue_with_unverifiable_package_versions_fails_closed(
-    repo: Path, tmp_path: Path
-) -> None:
-    """When installed package versions cannot be verified, continuation fails closed and reruns Tester."""
-    h = Harness(repo, tmp_path / "reports")
-    h.dependencies = [DependencySpec(ecosystem="python", package="httpx")]
-
-    def sandbox_factory(config: SandboxConfig) -> FakeSandboxRuntime:
-        rt = FakeSandboxRuntime(config)
-        # venv + pip install succeed, pip list fails / returns empty
-        rt.queue_response(exit_code=0, stdout="")
-        rt.queue_response(exit_code=0, stdout="Successfully installed httpx")
-        rt.queue_response(exit_code=1, stderr="pip unavailable")
-        h.runtime = rt
-        return rt
-
-    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
-    h.crash = "reviewer"
-    first = await h.pipeline.run("Use httpx")
-    assert first.status == "FAILED"
-
-    h.crash = ""
-    h.events.clear()
-    h.pipeline = Orchestrator(repo, h.output, h.store, h.factory, sandbox_factory)
-    continued = await h.pipeline.continue_task(first.task_id)
-    assert continued.status == "SUCCEEDED"
-    assert h.events == ["tester", "reviewer"]
+    if new_version is None:
+        assert (continued.status, continued.stage) == ("FAILED", "setup")
+        assert "package inventory" in continued.reason
+        assert h.events == []
+    else:
+        assert continued.status == "SUCCEEDED"
+        assert h.events == ["tester", "reviewer"]

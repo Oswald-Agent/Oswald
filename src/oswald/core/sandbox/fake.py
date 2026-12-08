@@ -1,6 +1,7 @@
 """Fake sandbox runtime for deterministic unit testing without Docker daemon."""
 
 import asyncio
+import json
 import os
 import signal
 import sys
@@ -14,6 +15,7 @@ from oswald.core.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from oswald.core.sandbox.models import ExecResult, SandboxConfig, SandboxStatus
+from oswald.core.sandbox.python_environment import _INVENTORY, _PROBE
 
 
 class FakeSandboxRuntime:
@@ -123,6 +125,8 @@ class FakeSandboxRuntime:
             start = time.perf_counter()
             workspace = Path(self._config.workspace_path)
             merged_env = {**os.environ, **env} if env is not None else None
+            if self._config.python_setup and cmd[0] == "python3":
+                cmd = [sys.executable, *cmd[1:]]
             proc: asyncio.subprocess.Process | None = None
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -158,10 +162,25 @@ class FakeSandboxRuntime:
                 duration_seconds=time.perf_counter() - start,
             )
 
-        # Default fast stub response
+        # Default fast stub responses for Python provisioning probes.
+        output = "Fake stdout"
+        if self._config.python_setup and cmd[-2:] == ["-c", _PROBE]:
+            output = json.dumps(
+                {
+                    "executable": "/usr/local/bin/python3",
+                    "implementation_name": "cpython",
+                    "implementation_version": "3.12.0",
+                    "platform_machine": "x86_64",
+                    "python_full_version": "3.12.0",
+                    "python_version": "3.12",
+                    "sys_platform": "linux",
+                }
+            )
+        if self._config.python_setup and cmd[-2:] == ["-c", _INVENTORY]:
+            output = "[]"
         return ExecResult(
             exit_code=0,
-            stdout="Fake stdout",
+            stdout=output,
             stderr="",
             duration_seconds=0.01,
         )

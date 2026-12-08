@@ -10,13 +10,19 @@ import pytest
 
 from oswald.core.agents.coder import InMemoryEventSink
 from oswald.core.agents.tester import TesterAgent, TesterInput
-from oswald.core.artifacts.models import CodeChanges, PlanSpec, TestAmendmentApproval
+from oswald.core.artifacts.models import (
+    CodeChanges,
+    PlanSpec,
+    ResolvedEnvironment,
+    TestAmendmentApproval,
+)
 from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.llm.exceptions import LLMError
 from oswald.core.llm.types import LLMResponse, StopReason, ToolCall
 from oswald.core.sandbox.exceptions import SandboxError, SandboxTimeoutError
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import ExecResult, SandboxConfig
+from oswald.core.sandbox.python_environment import PythonRunner
 from oswald.core.tools.coder.edit import edit_file
 from oswald.core.tools.test_paths import TestPath as PathKind
 from oswald.core.tools.test_paths import classify_test_path
@@ -84,6 +90,47 @@ async def test_long_test_output_preserves_final_summary_and_metrics(
     assert result.output.endswith("FAILED (failures=1)" if failed else "OK")
     assert len(result.output.encode("utf-8")) <= 8192
     assert TesterAgent._extract_metrics([result]) == (73, int(failed))
+
+
+@pytest.mark.parametrize(
+    ("runner", "command", "arguments"),
+    [
+        ("pytest", ["pytest", "checks/"], ["checks/"]),
+        (
+            "unittest",
+            ["python", "-m", "unittest", "discover", "-p", "test_*"],
+            ["discover", "-s", "tests", "-p", "test_*"],
+        ),
+        (
+            "unittest",
+            ["python", "-m", "unittest", "-q", "tests.test_app"],
+            ["-q", "tests.test_app"],
+        ),
+        ("unittest", ["pytest"], None),
+    ],
+)
+async def test_python_command_uses_resolved_interpreter_and_runner(
+    workspace: Path, runner: PythonRunner, command: list[str], arguments: list[str] | None
+) -> None:
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-1", workspace_path=workspace))
+    await sandbox.start()
+    agent = TesterAgent(FakeLLMClient(), sandbox, workspace)
+    environment = ResolvedEnvironment(
+        interpreter="/opt/python/bin/python",
+        python_runner=runner,
+        discovery=["discover", "-s", "tests"],
+    )
+    _, success, result = await agent._execute_tool(
+        ToolCall(id="test", name="run_test_command", arguments={"command": command}),
+        set(),
+        environment=environment,
+    )
+    if arguments is None:
+        assert not success and result is None and not sandbox.executed_commands
+    else:
+        expected = [environment.interpreter, "-B", "-m", runner, *arguments]
+        assert success and result and result.command == expected
+        assert sandbox.executed_commands == [expected]
 
 
 @pytest.mark.parametrize(

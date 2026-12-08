@@ -324,6 +324,16 @@ class ResolvedEnvironment(BaseModel):
         default="",
         description="Deterministic digest of dependency and environment setup inputs",
     )
+    policy_version: int = 0
+    interpreter: str = ""
+    python_version: str = ""
+    platform: str = ""
+    dependency_inputs: dict[str, str] = Field(default_factory=dict)
+    packages: dict[str, str] = Field(default_factory=dict)
+    wheel_hashes: dict[str, str] = Field(default_factory=dict)
+    python_runner: Literal["pytest", "unittest"] | None = None
+    discovery: list[str] = Field(default_factory=list)
+    source_layout: bool = False
 
 
 class CommandEvidence(BaseModel):
