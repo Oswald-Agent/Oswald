@@ -406,6 +406,34 @@ class DockerSandboxRuntime:
 
         return exit_code, stdout, stderr
 
+    def _ensure_workspace_ownership(self) -> None:
+        """When running as root, align workspace ownership with the non-root container UID:GID."""
+        if getattr(os, "geteuid", lambda: 1000)() != 0:
+            return
+        chown = getattr(os, "chown", None)
+        if chown is None or ":" not in self._config.user:
+            return
+        uid_str, _, gid_str = self._config.user.partition(":")
+        if not (uid_str.isdigit() and gid_str.isdigit()):
+            return
+        uid, gid = int(uid_str), int(gid_str)
+        if uid == 0 and gid == 0:
+            return
+
+        chown(self._workspace_path, uid, gid)
+        for root_dir, dirs, files in os.walk(self._workspace_path, followlinks=False):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for name in dirs:
+                entry = Path(root_dir) / name
+                if not entry.is_symlink():
+                    chown(entry, uid, gid)
+            for name in files:
+                if name == ".git":
+                    continue
+                entry = Path(root_dir) / name
+                if not entry.is_symlink():
+                    chown(entry, uid, gid)
+
     async def start(self) -> None:
         """Create and start the isolated Docker container."""
         if not self._workspace_path.is_dir():
@@ -413,6 +441,8 @@ class DockerSandboxRuntime:
                 f"Workspace path does not exist or is not a directory: {self._workspace_path}",
                 task_id=self._config.task_id,
             )
+
+        await asyncio.to_thread(self._ensure_workspace_ownership)
 
         # Ensure any leftover container from previous runs is purged
         await self._run_docker(["rm", "-f", self.container_name], check=False)
