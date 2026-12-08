@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from oswald.config import Settings
 from oswald.core.agents.budget import check_dispatch_budget, record_budget_usage
@@ -27,7 +27,7 @@ from oswald.core.agents.tool_runner import (
     SHARED_READ_TOOL_NAMES,
     execute_shared_read_tool,
 )
-from oswald.core.artifacts.models import DependencySpec, PlanSpec, TaskItem
+from oswald.core.artifacts.models import DependencySpec, PlanFilePath, PlanSpec, TaskItem
 from oswald.core.codeindex.indexer import CodeIndexer
 from oswald.core.llm.exceptions import LLMError
 from oswald.core.llm.protocol import LLMClient
@@ -44,6 +44,7 @@ from oswald.core.tools.planner import (
 )
 
 logger = structlog.get_logger(component="agent.planner")
+_TARGET_FILES_ADAPTER = TypeAdapter(list[PlanFilePath])
 _DEFAULT_PROMPT_PATH = Path(__file__).parent / "prompts" / "planner_system.md"
 _JSON_BLOCK_REGEX = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -199,7 +200,7 @@ class PlannerAgent:
         content = (
             str(draft.get("content", "")).strip() or f"# Specification for {task_id}\n\n{summary}"
         )
-        target_files = [str(f).strip() for f in draft.get("target_files", []) if str(f).strip()]
+        target_files = _TARGET_FILES_ADAPTER.validate_python(draft.get("target_files", []))
         acceptance_criteria = [
             str(c).strip() for c in draft.get("acceptance_criteria", []) if str(c).strip()
         ]
@@ -207,30 +208,25 @@ class PlannerAgent:
         open_questions = [str(q).strip() for q in draft.get("open_questions", []) if str(q).strip()]
 
         raw_tasks = draft.get("tasks", [])
+        if not isinstance(raw_tasks, list):
+            raise ValueError("tasks must be a list")
         tasks: list[TaskItem] = []
-        if isinstance(raw_tasks, list):
-            for i, item in enumerate(raw_tasks, start=1):
-                if isinstance(item, dict):
-                    step = int(item.get("step", i))
-                    desc = str(item.get("description", f"Step {step}")).strip()
-                    target = str(item.get("target_file", "")).strip()
-                    act = str(item.get("action", "modify")).lower()
-                    if act not in ("create", "modify", "delete"):
-                        act = "modify"
-                    details = str(item.get("details", "")).strip()
-                    if target:
-                        # Ensure target is registered in target_files whitelist
-                        if target not in target_files:
-                            target_files.append(target)
-                        tasks.append(
-                            TaskItem(
-                                step=step,
-                                description=desc or f"Execute step {step}",
-                                target_file=target,
-                                action=act,  # type: ignore[arg-type]
-                                details=details,
-                            )
-                        )
+        for i, item in enumerate(raw_tasks, start=1):
+            if not isinstance(item, dict):
+                raise ValueError("Each task must be an object")
+            step = item.get("step", i)
+            task = TaskItem.model_validate(
+                {
+                    "step": step,
+                    "description": str(item.get("description", "")).strip() or f"Step {step}",
+                    "target_file": item.get("target_file"),
+                    "action": item.get("action"),
+                    "details": str(item.get("details", "")).strip(),
+                }
+            )
+            if task.target_file is not None and task.target_file not in target_files:
+                target_files.append(task.target_file)
+            tasks.append(task)
 
         raw_deps = draft.get("dependencies", [])
         dependencies: list[DependencySpec] = []

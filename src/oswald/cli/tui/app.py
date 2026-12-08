@@ -14,6 +14,7 @@ from textual.widgets import Button, Label
 from oswald.cli.tui.clarification import Draft, QuestionPanel
 from oswald.cli.tui.composer import COMMANDS, Composer
 from oswald.cli.tui.display import ExecutionLog, plain, status
+from oswald.cli.tui.plan import PlanDecision, PlanReviewScreen
 from oswald.cli.tui.resume import RunPicker
 from oswald.cli.tui.review import ReviewScreen, ReviewSession
 from oswald.core.services.interactive import (
@@ -23,6 +24,7 @@ from oswald.core.services.interactive import (
     LogEvent,
     LogLevel,
     Outcome,
+    PlanReview,
     Project,
 )
 
@@ -32,6 +34,7 @@ _HELP = (
     "Tab moves between controls. Focus the log to scroll with Page Up and Page Down.",
     "Ctrl+C cancels a run. Ctrl+Q exits after cleanup. Ctrl+L focuses the log.",
     "Clarification answers support multiple lines. Tab moves to Next, Back, Skip and Answer later.",
+    "Review and approve the saved plan before execution. Use /resume to reopen a deferred plan.",
 )
 
 
@@ -159,30 +162,44 @@ class OswaldApp(App[None]):
             self._start(self.execution.resume(run_id, self._progress))
 
     def _start(
-        self, operation: Coroutine[Any, Any, Outcome], *, submitted_run_id: str | None = None
+        self,
+        operation: Coroutine[Any, Any, Outcome],
+        *,
+        submitted_run_id: str | None = None,
+        approving_plan: bool = False,
     ) -> None:
         self.state, self.attempt = "Starting", None
         self.composer.prompt.disabled = True
         self.composer.suggestions.display = False
         self._execution_task = asyncio.create_task(operation)
         self._refresh_status()
-        self.run_worker(self._finish(self._execution_task, submitted_run_id), exit_on_error=False)
+        self.run_worker(
+            self._finish(self._execution_task, submitted_run_id, approving_plan),
+            exit_on_error=False,
+        )
 
-    async def _finish(self, task: asyncio.Task[Outcome], submitted_run_id: str | None) -> None:
+    async def _finish(
+        self, task: asyncio.Task[Outcome], submitted_run_id: str | None, approving_plan: bool
+    ) -> None:
+        restore_composer = False
         try:
             outcome = await task
         except asyncio.CancelledError:
+            restore_composer = True
             self.state = "Cancelled"
             self.log_view.append(LogEvent("Cancelled"))
         except ExecutionError as exc:
+            restore_composer = approving_plan or self.state == "Cancelling"
             self.state = "Failed"
             self.log_view.append(LogEvent(str(exc), "error"))
         except Exception as exc:
+            restore_composer = self.state == "Cancelling"
             self.state = "Failed"
             self.log_view.append(
                 LogEvent(f"Unexpected execution error ({type(exc).__name__}).", "error")
             )
         else:
+            restore_composer = self.state == "Cancelling" or outcome.state == "Cancelled"
             if submitted_run_id is not None:
                 self._drafts.pop(submitted_run_id, None)
             await self._show_outcome(outcome)
@@ -193,8 +210,8 @@ class OswaldApp(App[None]):
                 self.exit()
             elif (
                 self._panel is None
-                and not isinstance(self.screen, ReviewScreen)
-                and not self.log_view.has_focus
+                and not isinstance(self.screen, (ReviewScreen, PlanReviewScreen))
+                and (restore_composer or not self.log_view.has_focus)
             ):
                 self.composer.prompt.focus()
             self._refresh_status()
@@ -213,6 +230,9 @@ class OswaldApp(App[None]):
             self.log_view.append(
                 LogEvent(f"Patch review unavailable: {outcome.review_error}", "warning")
             )
+        if outcome.plan and not self._exit_when_done:
+            self.log_view.append(LogEvent(f"Plan  {outcome.plan.path}"))
+            self._open_plan(outcome.plan)
         review = outcome.review
         if outcome.state == "Succeeded" and review and not self._exit_when_done:
             if review.run_id not in self._reviews:
@@ -234,6 +254,27 @@ class OswaldApp(App[None]):
             self._panel = QuestionPanel(draft)
             self.composer.display = False
             await self.query_one("#input-area", Vertical).mount(self._panel)
+
+    def _open_plan(self, plan: PlanReview) -> None:
+        async def decided(result: PlanDecision) -> None:
+            if isinstance(result, PlanReview):
+                self._start(
+                    self.execution.resume(
+                        result.run_id,
+                        self._progress,
+                        approval_token=result.approval_token,
+                    ),
+                    approving_plan=True,
+                )
+                return
+            if result is None:
+                self.log_view.append(LogEvent("Plan saved. Reopen it with /resume."))
+            else:
+                await self._show_outcome(result)
+            self.composer.prompt.focus()
+            self._refresh_status()
+
+        self.push_screen(PlanReviewScreen(plan, self.execution), decided)
 
     @on(Button.Pressed, ".patch-action")
     def _review_patch(self, event: Button.Pressed) -> None:
@@ -300,7 +341,7 @@ class OswaldApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "cancel_run":
             return self._execution_task is not None
-        if action == "focus_log" and isinstance(self.screen, ReviewScreen):
+        if action == "focus_log" and isinstance(self.screen, (ReviewScreen, PlanReviewScreen)):
             return False
         return super().check_action(action, parameters)
 
@@ -320,7 +361,7 @@ class OswaldApp(App[None]):
             self._execution_task.cancel()
 
     async def action_quit(self) -> None:
-        if isinstance(self.screen, ReviewScreen) and self.screen.busy:
+        if isinstance(self.screen, (ReviewScreen, PlanReviewScreen)) and self.screen.busy:
             return
         if self._panel is not None:
             self._panel.save_draft()

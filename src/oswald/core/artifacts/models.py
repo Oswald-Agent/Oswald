@@ -9,9 +9,17 @@ Architecture Rules:
 """
 
 from datetime import UTC, datetime
-from typing import Literal
+from pathlib import PurePosixPath, PureWindowsPath
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 
 class BaseArtifact(BaseModel):
@@ -30,6 +38,27 @@ class BaseArtifact(BaseModel):
     )
 
 
+def _validate_plan_file_path(value: str) -> str:
+    path = PurePosixPath(value)
+    if (
+        not path.name
+        or path.is_absolute()
+        or PureWindowsPath(value).anchor
+        or ".." in path.parts
+        or "\0" in value
+        or value.endswith("/")
+    ):
+        raise ValueError("Expected a workspace-relative file path")
+    return value
+
+
+PlanFilePath = Annotated[
+    str,
+    StringConstraints(strict=True, strip_whitespace=True),
+    AfterValidator(_validate_plan_file_path),
+]
+
+
 class TaskItem(BaseModel):
     """Discrete sub-task produced by Planner inside PlanSpec."""
 
@@ -37,13 +66,22 @@ class TaskItem(BaseModel):
 
     step: int = Field(ge=1, description="1-indexed step number")
     description: str = Field(min_length=1, description="Description of the task")
-    target_file: str = Field(
-        min_length=1, description="Relative path of file to create/modify/delete"
+    target_file: PlanFilePath | None = Field(
+        default=None, description="Relative file path for edit actions, null for a read-only check"
     )
-    action: Literal["create", "modify", "delete"] = Field(
-        description="Action to perform on target_file"
+    action: Literal["create", "modify", "delete", "check"] = Field(
+        description="File edit action or read-only check"
     )
     details: str = Field(default="", description="Optional additional instructions or context")
+
+    @model_validator(mode="after")
+    def validate_action_target(self) -> Self:
+        if self.action == "check":
+            if self.target_file is not None:
+                raise ValueError("Read-only checks cannot have a target_file")
+        elif self.target_file is None:
+            raise ValueError("Edit tasks require a target_file")
+        return self
 
 
 class DependencySpec(BaseModel):
@@ -73,9 +111,9 @@ class PlanSpec(BaseArtifact):
         min_length=1,
         description="One-sentence executive summary of the planned work",
     )
-    target_files: list[str] = Field(
+    target_files: list[PlanFilePath] = Field(
         default_factory=list,
-        description="List of file paths the Coder is authorized to create or modify",
+        description="List of file paths authorized for creation, modification, or deletion",
     )
     tasks: list[TaskItem] = Field(
         default_factory=list,
@@ -106,7 +144,7 @@ class PlanSpec(BaseArtifact):
         if self.target_files and self.tasks:
             allowed = set(self.target_files)
             for t in self.tasks:
-                if t.target_file not in allowed:
+                if t.target_file is not None and t.target_file not in allowed:
                     raise ValueError(
                         f"Task target_file '{t.target_file}' not permitted by target_files whitelist"
                     )

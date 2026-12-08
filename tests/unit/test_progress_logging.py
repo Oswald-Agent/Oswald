@@ -1,5 +1,6 @@
 """Readable stderr, parseable stdout, scoped configuration, and bounded disk logs."""
 
+import asyncio
 import json
 import logging
 import sys
@@ -79,6 +80,63 @@ def test_verbose_provider_logs_and_disk_rotation(
         assert path.stat().st_size <= 512
         for line in path.read_text().splitlines():
             assert json.loads(line)["event"] == "llm.completion.started"
+
+
+async def test_processes_reopen_progress_log_after_peer_rotation(tmp_path: Path) -> None:
+    writer = """
+import logging
+import sys
+from pathlib import Path
+
+import structlog
+from oswald.observability.logging import configure_logging
+
+with configure_logging(Path(sys.argv[1]), on_event=lambda event: None):
+    for handler in logging.getLogger("oswald").handlers:
+        handler.maxBytes = 2048
+    for line in sys.stdin:
+        for index in range(int(line)):
+            structlog.get_logger("oswald.test").info(
+                "test.write", writer=sys.argv[2], index=index, detail="x" * 250
+            )
+        print("ready", flush=True)
+"""
+
+    async def write(process: asyncio.subprocess.Process, count: int) -> None:
+        assert process.stdin is not None and process.stdout is not None
+        process.stdin.write(f"{count}\n".encode())
+        await process.stdin.drain()
+        assert await asyncio.wait_for(process.stdout.readline(), timeout=10) == b"ready\n"
+
+    processes = []
+    try:
+        for name in ("first", "second"):
+            processes.append(
+                await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    writer,
+                    str(tmp_path),
+                    name,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                )
+            )
+        first, second = processes
+        await write(first, 1)
+        await write(second, 1)
+        await write(first, 6)
+        await write(second, 1)
+    finally:
+        for process in processes:
+            await process.communicate()
+
+    current = [json.loads(line) for line in (tmp_path / "progress.jsonl").read_text().splitlines()]
+    assert current[-1]["writer"] == "second"
+    files = await asyncio.to_thread(lambda: list(tmp_path.glob("progress.jsonl*")))
+    assert 1 < len(files) <= 3
+    events = [json.loads(line) for path in files for line in path.read_text().splitlines()]
+    assert len(events) == 9
 
 
 def test_renderer_handles_unknown_usage_and_bounds_error_text() -> None:

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import structlog
+from filelock import FileLock
 from structlog.typing import EventDict, Processor
 
 from oswald.core.agents.telemetry import add_progress_context
@@ -50,12 +51,34 @@ class CompactRenderer:
         return " ".join(parts)
 
 
+class _SharedRotatingFileHandler(RotatingFileHandler):
+    """Serialize writes and rotation among processes sharing an output directory."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path, maxBytes=1024 * 1024, backupCount=2, encoding="utf-8", delay=True)
+        self._file_lock = FileLock(path.with_suffix(".lock"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            with self._file_lock:
+                try:
+                    super().emit(record)
+                finally:
+                    # Reopen the current path next time in case a peer rotates it.
+                    if self.stream is not None:
+                        self.stream.close()
+                        self.stream = None
+        except Exception:
+            self.handleError(record)
+
+
 @contextmanager
 def configure_logging(
     output_dir: Path,
     *,
     verbose: bool = False,
     on_event: Callable[[EventDict], None] | None = None,
+    console_output: bool | None = None,
 ) -> Iterator[None]:
     """Write logs to stderr and at most three 1 MiB JSONL files; leave stdout for results."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -91,13 +114,7 @@ def configure_logging(
             ]
         )
     )
-    disk = RotatingFileHandler(
-        output_dir / "progress.jsonl",
-        maxBytes=1024 * 1024,
-        backupCount=2,
-        encoding="utf-8",
-        delay=True,
-    )
+    disk = _SharedRotatingFileHandler(output_dir / "progress.jsonl")
     disk.setFormatter(
         structlog.stdlib.ProcessorFormatter(
             processors=[
@@ -108,7 +125,9 @@ def configure_logging(
     )
     target = logging.getLogger("oswald")
     previous_level, previous_propagate = target.level, target.propagate
-    handlers = (console, disk) if on_event is None else (disk,)
+    if console_output is None:
+        console_output = on_event is None
+    handlers = (console, disk) if console_output else (disk,)
     for handler in handlers:
         target.addHandler(handler)
     target.setLevel(level)

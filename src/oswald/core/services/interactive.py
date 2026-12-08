@@ -6,7 +6,13 @@ from datetime import datetime
 from typing import Literal, Protocol
 
 type RunState = Literal[
-    "Succeeded", "Failed", "Stopped", "Cancelled", "Awaiting clarification", "Recovery required"
+    "Succeeded",
+    "Failed",
+    "Stopped",
+    "Cancelled",
+    "Awaiting clarification",
+    "Awaiting plan approval",
+    "Recovery required",
 ]
 type Stage = Literal["planner", "setup", "coder", "tester", "reviewer"]
 type LogLevel = Literal["info", "warning", "error"]
@@ -68,6 +74,31 @@ class PatchReview:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanStep:
+    number: int
+    action: str
+    description: str
+    target: str | None
+    details: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlanReview:
+    run_id: str
+    approval_token: str
+    path: str
+    repository: str
+    baseline: str
+    summary: str
+    steps: tuple[PlanStep, ...]
+    files: tuple[str, ...]
+    dependencies: tuple[str, ...]
+    acceptance_criteria: tuple[str, ...]
+    specification: str
+    fields_json: str = "{}"
+
+
+@dataclass(frozen=True, slots=True)
 class Outcome:
     state: RunState
     report: str = ""
@@ -76,6 +107,7 @@ class Outcome:
     detail: str = ""
     review: PatchReview | None = None
     review_error: str = ""
+    plan: PlanReview | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,8 +138,19 @@ class InteractiveExecution(Protocol):
     async def submit(self, request: str, progress: ProgressSink) -> Outcome: ...
 
     async def resume(
-        self, run_id: str, progress: ProgressSink, *, answers: tuple[Answer, ...] = ()
+        self,
+        run_id: str,
+        progress: ProgressSink,
+        *,
+        answers: tuple[Answer, ...] = (),
+        approval_token: str | None = None,
     ) -> Outcome: ...
+
+    async def save_plan(
+        self, plan: PlanReview, *, specification: str, fields_json: str
+    ) -> PlanReview: ...
+
+    async def cancel_plan(self, run_id: str, approval_token: str) -> Outcome: ...
 
     async def complete_review(self, run_id: str, decisions: tuple[bool, ...]) -> None:
         """Complete a review with True for accepted and False for rejected, in file order."""

@@ -52,6 +52,9 @@ jobs:
       - name: Run unit tests with coverage
         run: uv run pytest -m "not integration"
 
+      - name: Smoke-test installed wheel
+        run: bash tests/smoke_wheel.sh
+
   integration:
     name: Integration Tests
     runs-on: ubuntu-latest
