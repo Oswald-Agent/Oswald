@@ -38,15 +38,14 @@ oswald/
 │       │   ├── llm/               # LLMClient Protocol, provider adapters, budget
 │       │   ├── sandbox/           # SandboxRuntime Protocol & Docker runtime
 │       │   └── vcs/               # GitProvider Protocol & GitHub implementation
-│       ├── api/
-│       │   └── routes/            # FastAPI endpoints and route handlers
+│       ├── api/                   # FastAPI endpoints and route handlers (stubbed / future)
 │       ├── web/                   # Jinja2 templates & static assets (future)
 │       │   ├── templates/
 │       │   └── static/
-│       ├── cli/                   # Typer CLI commands (future)
-│       │   └── commands/
-│       ├── workers/               # Taskiq background worker & job definitions
-│       ├── db/                    # SQLAlchemy models, repositories, run_events
+│       ├── cli/                   # Local CLI & Textual TUI
+│       │   └── tui/
+│       ├── workers/               # Background worker & job definitions (future)
+│       ├── db/                    # Database models and repositories (stubbed / future)
 │       └── observability/         # Structured logging and OTel setup
 ├── migrations/                    # Alembic schema migrations (future)
 ├── tests/
