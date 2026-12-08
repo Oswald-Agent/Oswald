@@ -135,3 +135,56 @@ async def test_reviewer_agent_enforces_budget_guard(tmp_path: Path) -> None:
 
     with pytest.raises(BudgetExceededError):
         await agent.run(data)
+
+
+def test_exact_exhaustion_rejects_dispatch_but_allows_recording_at_limit() -> None:
+    from oswald.core.agents.budget import check_dispatch_budget
+
+    guard = TokenAndCostBudgetGuard(
+        BudgetConfig(max_tokens=100, max_cost_usd=0.01, input_cost_per_million=100.0)
+    )
+    resp = LLMResponse(
+        content="ok",
+        stop_reason=StopReason.END_TURN,
+        usage=TokenUsage(prompt_tokens=100, completion_tokens=0, total_tokens=100),
+        model="test-model",
+    )
+    # Recording at exact limit succeeds
+    record_budget_usage(guard, "task-exact", resp)
+    # Dispatching another request at exact exhaustion is rejected
+    with pytest.raises(BudgetExceededError, match="exceeded token budget"):
+        check_dispatch_budget(guard, "task-exact")
+
+
+def test_missing_pricing_rejected_when_disallowed() -> None:
+    guard = TokenAndCostBudgetGuard(BudgetConfig(max_cost_usd=1.0, allow_missing_pricing=False))
+    with pytest.raises(BudgetExceededError, match="missing pricing"):
+        guard.record("task-noprice", prompt_tokens=10, completion_tokens=5, model="unknown")
+
+
+def test_unreported_usage_calls_tracked_and_enforced() -> None:
+    from oswald.core.agents.budget import check_dispatch_budget
+
+    guard = TokenAndCostBudgetGuard(BudgetConfig(max_unreported_usage_calls=2))
+    guard.record("task-unrep", prompt_tokens=0, completion_tokens=0)
+    check_dispatch_budget(guard, "task-unrep")
+    usage = guard.record("task-unrep", prompt_tokens=0, completion_tokens=0)
+    assert usage.unreported_usage_calls == 2
+    with pytest.raises(BudgetExceededError, match="unreported usage"):
+        check_dispatch_budget(guard, "task-unrep")
+
+
+def test_restore_usage_persists_across_continuation() -> None:
+    from oswald.core.agents.budget import TaskBudgetUsage, check_dispatch_budget
+
+    guard = TokenAndCostBudgetGuard(BudgetConfig(max_tokens=150))
+    saved = TaskBudgetUsage(
+        prompt_tokens=100,
+        completion_tokens=50,
+        total_tokens=150,
+        cost_usd=0.02,
+    )
+    guard.restore_usage("task-resumed", saved)
+    assert guard.get_usage("task-resumed") == saved
+    with pytest.raises(BudgetExceededError, match="exceeded token budget"):
+        check_dispatch_budget(guard, "task-resumed")

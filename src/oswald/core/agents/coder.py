@@ -20,6 +20,7 @@ from oswald.core.agents.budget import (
     NoOpBudgetGuard as NoOpBudgetGuard,
 )
 from oswald.core.agents.budget import (
+    check_dispatch_budget,
     record_budget_usage,
 )
 from oswald.core.agents.compaction import compact_tool_history
@@ -361,7 +362,7 @@ class CoderAgent:
         turn = 0
         while turn < effective_max_turns:
             turn += 1
-            self.budget_guard.check(input_data.task_id)
+            check_dispatch_budget(self.budget_guard, input_data.task_id)
 
             finalize_only = turn == effective_max_turns
             messages = compact_tool_history(

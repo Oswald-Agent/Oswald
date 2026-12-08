@@ -41,6 +41,19 @@ class BudgetRecorder(BudgetGuard, Protocol):
         ...
 
 
+@runtime_checkable
+class BudgetPersister(BudgetRecorder, Protocol):
+    """Optional extension of BudgetRecorder supporting persistence across continuation."""
+
+    def get_usage(self, task_id: str) -> TaskBudgetUsage:
+        """Return current cumulative usage for a task."""
+        ...
+
+    def restore_usage(self, task_id: str, usage: TaskBudgetUsage) -> None:
+        """Restore previously persisted cumulative usage for a task."""
+        ...
+
+
 class NoOpBudgetGuard:
     """Default pass-through budget guard for testing and unconstrained runs."""
 
@@ -80,6 +93,15 @@ class BudgetConfig(BaseModel):
         default_factory=dict,
         description="Optional per-model (input_per_1m, output_per_1m) USD pricing overrides",
     )
+    allow_missing_pricing: bool = Field(
+        default=True,
+        description="Whether to allow recording usage when max_cost_usd is set but model pricing is zero/missing",
+    )
+    max_unreported_usage_calls: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional ceiling on consecutive/total calls with missing (0-token) usage reports",
+    )
 
 
 class TaskBudgetUsage(BaseModel):
@@ -91,6 +113,7 @@ class TaskBudgetUsage(BaseModel):
     completion_tokens: int = Field(default=0, ge=0)
     total_tokens: int = Field(default=0, ge=0)
     cost_usd: float = Field(default=0.0, ge=0.0)
+    unreported_usage_calls: int = Field(default=0, ge=0)
 
 
 class TokenAndCostBudgetGuard:
@@ -127,23 +150,61 @@ class TokenAndCostBudgetGuard:
         with self._lock:
             return self._usage.get(task_id, TaskBudgetUsage())
 
-    def check(self, task_id: str, est_tokens: int = 0) -> None:
+    def restore_usage(self, task_id: str, usage: TaskBudgetUsage) -> None:
+        """Restore previously persisted cumulative usage for a task."""
+        with self._lock:
+            self._usage[task_id] = usage
+
+    def check_dispatch(self, task_id: str, est_tokens: int = 0) -> None:
+        """Verify task has remaining budget before dispatching a new LLM request."""
+        self.check(task_id, est_tokens=est_tokens, for_dispatch=True)
+
+    def check(self, task_id: str, est_tokens: int = 0, *, for_dispatch: bool = False) -> None:
         """Verify task has remaining token and cost budget; raise BudgetExceededError if exceeded."""
         with self._lock:
             usage = self._usage.get(task_id, TaskBudgetUsage())
 
-        projected_tokens = usage.total_tokens + max(0, est_tokens)
-        if self._config.max_tokens is not None and projected_tokens > self._config.max_tokens:
-            raise BudgetExceededError(
-                f"Task '{task_id}' exceeded token budget: "
-                f"{projected_tokens} > {self._config.max_tokens}"
+        safe_est = max(0, est_tokens)
+        projected_tokens = usage.total_tokens + safe_est
+        if self._config.max_tokens is not None:
+            at_or_over = (
+                projected_tokens >= self._config.max_tokens
+                if (for_dispatch and safe_est == 0)
+                else projected_tokens > self._config.max_tokens
             )
+            if at_or_over:
+                raise BudgetExceededError(
+                    f"Task '{task_id}' exceeded token budget: "
+                    f"{projected_tokens} >= {self._config.max_tokens}"
+                    if (for_dispatch and safe_est == 0)
+                    else f"Task '{task_id}' exceeded token budget: "
+                    f"{projected_tokens} > {self._config.max_tokens}"
+                )
 
-        if self._config.max_cost_usd is not None and usage.cost_usd > self._config.max_cost_usd:
-            raise BudgetExceededError(
-                f"Task '{task_id}' exceeded cost budget: "
-                f"${usage.cost_usd:.4f} > ${self._config.max_cost_usd:.4f}"
+        if self._config.max_cost_usd is not None:
+            cost_exhausted = (
+                usage.cost_usd >= self._config.max_cost_usd
+                if for_dispatch
+                else usage.cost_usd > self._config.max_cost_usd
             )
+            if cost_exhausted:
+                op = ">=" if for_dispatch else ">"
+                raise BudgetExceededError(
+                    f"Task '{task_id}' exceeded cost budget: "
+                    f"${usage.cost_usd:.4f} {op} ${self._config.max_cost_usd:.4f}"
+                )
+
+        if self._config.max_unreported_usage_calls is not None:
+            unreported_exhausted = (
+                usage.unreported_usage_calls >= self._config.max_unreported_usage_calls
+                if for_dispatch
+                else usage.unreported_usage_calls > self._config.max_unreported_usage_calls
+            )
+            if unreported_exhausted:
+                raise BudgetExceededError(
+                    f"Task '{task_id}' exceeded unreported usage call limit: "
+                    f"{usage.unreported_usage_calls} / {self._config.max_unreported_usage_calls}"
+                )
 
     def record(
         self,
@@ -156,9 +217,20 @@ class TokenAndCostBudgetGuard:
         safe_prompt = max(0, prompt_tokens)
         safe_completion = max(0, completion_tokens)
         in_price, out_price = self._pricing_for(model)
+        if (
+            not self._config.allow_missing_pricing
+            and self._config.max_cost_usd is not None
+            and in_price == 0.0
+            and out_price == 0.0
+            and (safe_prompt > 0 or safe_completion > 0)
+        ):
+            raise BudgetExceededError(
+                f"Task '{task_id}' cannot track cost budget: missing pricing for model '{model or 'default'}'"
+            )
         delta_cost = (safe_prompt / 1_000_000.0) * in_price + (
             safe_completion / 1_000_000.0
         ) * out_price
+        unreported_delta = 1 if (safe_prompt == 0 and safe_completion == 0) else 0
 
         with self._lock:
             prev = self._usage.get(task_id, TaskBudgetUsage())
@@ -167,9 +239,19 @@ class TokenAndCostBudgetGuard:
                 completion_tokens=prev.completion_tokens + safe_completion,
                 total_tokens=prev.total_tokens + safe_prompt + safe_completion,
                 cost_usd=prev.cost_usd + delta_cost,
+                unreported_usage_calls=prev.unreported_usage_calls + unreported_delta,
             )
             self._usage[task_id] = updated
             return updated
+
+
+def check_dispatch_budget(guard: BudgetGuard, task_id: str, est_tokens: int = 0) -> None:
+    """Check remaining budget before dispatching an LLM request, rejecting at exact exhaustion."""
+    dispatch_fn = getattr(guard, "check_dispatch", None)
+    if callable(dispatch_fn):
+        dispatch_fn(task_id, est_tokens=est_tokens)
+    else:
+        guard.check(task_id, est_tokens=est_tokens)
 
 
 def record_budget_usage(
