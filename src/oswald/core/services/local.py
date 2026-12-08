@@ -195,7 +195,17 @@ class LocalExecution:
             AgentModelState(
                 role=cast(AgentName, role),
                 entry_id=resolved[role].entry_id,
-                model=resolved[role].model,
+                model=(
+                    resolved[role].model
+                    if (
+                        resolved[role].configured
+                        or resolved[role].entry_id is not None
+                        or role in self._user_models.agent_models
+                        or f"{role}_model" in self._settings.model_fields_set
+                        or "default_model" in self._settings.model_fields_set
+                    )
+                    else ""
+                ),
                 configured=resolved[role].configured,
             )
             for role in AGENT_ROLES

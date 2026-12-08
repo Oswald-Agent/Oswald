@@ -286,8 +286,8 @@ def mask_secret(value: str | None) -> str:
     if not stripped:
         return ""
     if len(stripped) <= 4:
-        return "••••"
-    return f"••••{stripped[-4:]}"
+        return "****"
+    return f"****{stripped[-4:]}"
 
 
 def user_models_config_path() -> Path:
