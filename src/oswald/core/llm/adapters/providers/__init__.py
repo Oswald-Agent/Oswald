@@ -10,6 +10,7 @@ from oswald.core.llm.adapters.providers.ollama import OLLAMA_PROFILE
 from oswald.core.llm.adapters.providers.openai import OPENAI_PROFILE
 from oswald.core.llm.adapters.providers.registry import (
     DEFAULT_PROFILE,
+    list_provider_profiles,
     register_provider_profile,
     resolve_provider_profile,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "OPENAI_PROFILE",
     "SUBQ_PROFILE",
     "ProviderProfile",
+    "list_provider_profiles",
     "register_provider_profile",
     "resolve_provider_profile",
 ]

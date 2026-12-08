@@ -43,6 +43,11 @@ def register_provider_profile(profile: ProviderProfile, *, prepend: bool = True)
         _PROVIDER_PROFILES.append(profile)
 
 
+def list_provider_profiles() -> tuple[ProviderProfile, ...]:
+    """Return all registered provider profiles in resolution order."""
+    return tuple(_PROVIDER_PROFILES)
+
+
 def resolve_provider_profile(model: str) -> ProviderProfile:
     """Resolve the matching ProviderProfile for a model identifier, or DEFAULT_PROFILE."""
     for profile in _PROVIDER_PROFILES:
