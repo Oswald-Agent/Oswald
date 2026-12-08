@@ -2,7 +2,7 @@
 
 import fnmatch
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from oswald.core.tools.coder.read import (
     normalize_workspace_rel_path,
@@ -136,6 +136,14 @@ def edit_file(
             success=False,
             file_path=clean_path,
             message=f"SecurityError: {exc}",
+        )
+
+    # Guard 5: Reject any .git metadata path even if whitelisted
+    if any(part.casefold() == ".git" for part in PurePosixPath(clean_path.replace("\\", "/")).parts):
+        return EditResult(
+            success=False,
+            file_path=clean_path,
+            message=f"SecurityError: Access to '.git' metadata is forbidden ('{clean_path}').",
         )
 
     # Explicit file deletion
