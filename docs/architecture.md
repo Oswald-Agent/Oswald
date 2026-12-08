@@ -94,7 +94,7 @@ flowchart TD
     Sandbox["Docker Sandbox (per run, no network by default)"]
     Git["GitProvider (clone / branch / push)"]
     PG[("Postgres")]
-    Claude["Anthropic API"]
+    LLM["LiteLLM Adapter (LLMClient)"]
     OTel["OTel SDK (every service)"]
     SigNoz["SigNoz — traces / metrics / logs"]
 
@@ -109,10 +109,10 @@ flowchart TD
     API --> Redis
     Redis --> Worker
     Worker --> SM
-    SM --> Planner --> Claude
-    SM --> Coder --> Claude
-    SM --> Tester --> Claude
-    SM --> Reviewer --> Claude
+    SM --> Planner --> LLM
+    SM --> Coder --> LLM
+    SM --> Tester --> LLM
+    SM --> Reviewer --> LLM
     Coder --> Sandbox
     Tester --> Sandbox
     Sandbox --> Git
@@ -197,6 +197,20 @@ sequenceDiagram
    - `core/services` is the exclusive public interface into `core/orchestrator`.
 4. **VCS Segregation**:
    - `core/vcs` is the only component authorized to interact with git.
-5. **Observability**:
+5. **TUI Presentation Isolation**:
+   - `oswald.cli.tui` depends exclusively on `oswald.core.services.interactive`.
+6. **Observability**:
    - Structured logs with `run_id` across all operations.
    - OTel SDK instrumented throughout with stdout export initially, enabling seamless transition to SigNoz or external telemetry collectors when needed.
+
+---
+
+## 5. Architecture Decision Records
+
+- [ADR-0001: Raw Anthropic SDK](adr/0001-raw-anthropic-sdk.md)
+- [ADR-0002: LLMClient Protocol](adr/0002-llmclient-protocol.md)
+- [ADR-0003: Artifacts-Only Context Passing](adr/0003-artifacts-only-context-passing.md)
+- [ADR-0004: Structured Logs, Run Events, and OTel](adr/0004-structured-logs-run-events-otel.md)
+- [ADR-0005: Taskiq Background Jobs](adr/0005-taskiq-background-jobs.md)
+- [ADR-0006: Role Write Boundaries](adr/0006-role-write-boundaries.md)
+- [ADR-0007: V1 Python Environment](adr/0007-v1-python-environment.md)
