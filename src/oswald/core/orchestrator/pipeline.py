@@ -1711,14 +1711,17 @@ class Orchestrator:
                                 "reviewed candidate."
                             )
                         target = report_dir / "final.patch"
-                        await call(
+                        exported_diff = await call(
                             manager.export_patch(
                                 task_id,
                                 target,
                                 base_ref=base_commit or None,
                             )
                         )
-                        patch_path = str(target)
+                        if status == "FAILED" and not exported_diff.patch_bytes:
+                            await asyncio.to_thread(target.unlink, missing_ok=True)
+                        else:
+                            patch_path = str(target)
                     except BaseException as exc:
                         cleanup_errors.append(f"patch: {exc}; worktree retained at {root}")
 
