@@ -18,7 +18,9 @@ from oswald.core.artifacts.storage import FileSystemArtifactStore
 from oswald.core.orchestrator.pipeline import Agent, Agents, Orchestrator, PlannerInput
 from oswald.core.orchestrator.planner import PlannerAdapter
 from oswald.core.sandbox import DockerSandboxRuntime
+from oswald.core.sandbox.docker_runtime import check_docker_available
 from oswald.core.sandbox.protocol import SandboxRuntime
+from oswald.core.services.interactive import ExecutionError
 from oswald.core.vcs.workspace import WorkspaceDiff
 
 
@@ -52,10 +54,43 @@ class RuntimeOptions:
     planner: str | None = None
 
 
+def preflight_check(
+    settings: Settings,
+    options: RuntimeOptions,
+    *,
+    check_llm: bool = True,
+    check_docker: bool = True,
+) -> None:
+    """Validate LLM credentials and Docker daemon availability before running any agent."""
+    models = (
+        settings.planner_model,
+        settings.coder_model,
+        settings.tester_model,
+        settings.reviewer_model,
+    )
+    uses_local_model = bool(settings.llm_base_url) or all(m.startswith("ollama") for m in models)
+    if check_llm and not (options.plan or options.planner or uses_local_model):
+        has_provider_key = any(bool(v and v.strip()) for v in settings.provider_api_keys().values())
+        default_key = settings.llm_provider_key.strip()
+        if not has_provider_key and default_key in {"", "your-llm-provider-key-here"}:
+            raise ExecutionError(
+                "No LLM API key configured (LLM_PROVIDER_KEY is still the default placeholder). "
+                "Set LLM_PROVIDER_KEY or a provider-specific key (e.g. GEMINI_API_KEY, "
+                "OPENAI_API_KEY, ANTHROPIC_API_KEY, GROQ_API_KEY, DEEPSEEK_API_KEY, NVIDIA_API_KEY)."
+            )
+
+    if not check_docker:
+        return
+
+    check_docker_available()
+
+
 def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
     from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
 
     settings = Settings()
+    check_llm = isinstance(LiteLLMAdapter, type)
+    check_docker = isinstance(DockerSandboxRuntime, type)
     budget_guard = TokenAndCostBudgetGuard.from_settings(settings)
     client = LiteLLMAdapter(
         api_key=settings.llm_provider_key,
@@ -137,4 +172,10 @@ def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
         network_disabled=options.network_disabled,
         stage_timeout=options.stage_timeout,
         progress_interval=options.progress_interval,
+        preflight=lambda: preflight_check(
+            settings,
+            options,
+            check_llm=check_llm,
+            check_docker=check_docker,
+        ),
     )

@@ -260,6 +260,7 @@ async def test_adapter_cancellation_persists_before_returning(checkout: Path, fo
             "oswald.core.llm.adapters.litellm_adapter.LiteLLMAdapter", return_value=PendingModel()
         ),
         patch("oswald.core.services.runtime.DockerSandboxRuntime") as sandbox,
+        patch("oswald.core.services.runtime.preflight_check"),
     ):
         task = asyncio.create_task(execution.submit("Task to cancel", lambda event: None))
         await asyncio.wait_for(reached_model.wait(), 5)

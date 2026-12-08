@@ -399,6 +399,7 @@ async def test_cli_continuation_is_busy_until_worktree_removal(
             await release.wait()
         await remove(manager, task_id, delete_branch)
 
+    monkeypatch.setattr("oswald.core.services.runtime.preflight_check", lambda *a, **kw: None)
     monkeypatch.setattr(WorktreeManager, "remove_worktree", pause_removal)
     owner = asyncio.create_task(
         h.pipeline.continue_task(saved.task_id) if continuation else h.pipeline.run("Change value")

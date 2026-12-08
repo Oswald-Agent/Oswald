@@ -435,7 +435,10 @@ async def test_cli_wires_budget_guard_tuned_max_turns_and_reviewer_workspace(
         request="Test",
         base_ref="HEAD",
     )
-    with patch("oswald.core.services.runtime.Orchestrator") as pipeline:
+    with (
+        patch("oswald.core.services.runtime.Orchestrator") as pipeline,
+        patch("oswald.core.services.runtime.preflight_check"),
+    ):
         pipeline.return_value.run = AsyncMock(
             return_value=RunResult(
                 task_id="fixture",
