@@ -14,6 +14,21 @@ The automated flow tests script model responses while exercising all four real
 agents, their tools, and the production CLI composition. They verify the integration
 without API keys; they do not prove a live model will implement arbitrary requests.
 
+## Contents
+
+- [Verify without an API key](#verify-without-an-api-key)
+- [Interactive terminal](#interactive-terminal)
+- [Run a task through the CLI with real models](#run-a-task-through-the-cli-with-real-models)
+- [Reading agent progress logs](#reading-agent-progress-logs)
+- [Saved outputs](#saved-outputs)
+- [Headless plan review and exit codes](#headless-plan-review-and-exit-codes)
+- [Continue a task](#continue-a-task)
+- [Concurrent local CLI runs](#concurrent-local-cli-runs)
+- [Programmatic use and optional Planner overrides](#programmatic-use-and-optional-planner-overrides)
+- [Routing and limits](#routing-and-limits)
+- [Python setup](#python-setup)
+- [Troubleshooting](#troubleshooting)
+
 ## Verify without an API key
 
 From this branch's checkout, in Bash/WSL:
@@ -83,6 +98,16 @@ clarification opens its saved questions. Review answers before continuing, or
 choose **Answer later** to return to the composer. Unsubmitted drafts are kept in
 memory for the current terminal session. Exit and restart the app to select a
 new base snapshot.
+
+Use `/model` (or `Ctrl+M`) or `/api` to open the bottom configuration panel without
+discarding any text in the composer. Press `A` to add a model entry with a LiteLLM
+model identifier, optional display label, masked API key (`password=True`), and
+optional provider base URL. Use `←`/`→` (or `1`–`5`) to switch target agents (`All`,
+`Planner`, `Coder`, `Tester`, `Reviewer`), `↑`/`↓` and `Enter` to assign a saved
+entry, `E` to edit, `D` to delete, and `Done` or `Esc` to close and auto-save to
+`~/.config/oswald/models.json` (`0o600` permissions; override path with
+`OSWALD_MODELS_CONFIG`). If an agent lacks configured LLM credentials when you submit
+a task, Oswald warns in the log and preserves your draft.
 
 Use `/help` for keyboard shortcuts. Ctrl+C cancels the active run. Ctrl+Q waits
 for cancellation, artifact persistence, and cleanup before returning to the
