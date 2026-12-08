@@ -1233,6 +1233,7 @@ class Orchestrator:
         reason = ""
         stop_kind: Literal["plan_approval", "clarification"] | None = None
         patch_path = previous.patch_path if previous else ""
+        patch_exported = False
         cleanup_errors: list[str] = []
         budget_persister: BudgetPersister | None = None
         latest_tests: TestResults | None = None
@@ -1678,7 +1679,7 @@ class Orchestrator:
         finally:
             # Stop even after partial startup; preserve changes if snapshot or teardown fails.
             async def _teardown() -> None:
-                nonlocal root, patch_path, cleanup_errors, status, reason
+                nonlocal root, patch_path, patch_exported, cleanup_errors, status, reason
                 if runtime is not None:
                     try:
                         await call(runtime.stop())
@@ -1718,6 +1719,7 @@ class Orchestrator:
                                 base_ref=base_commit or None,
                             )
                         )
+                        patch_exported = True
                         if status == "FAILED" and not exported_diff.patch_bytes:
                             await asyncio.to_thread(target.unlink, missing_ok=True)
                         else:
@@ -1828,7 +1830,7 @@ class Orchestrator:
                 and root is not None
                 and manager is not None
                 and workspace_restored
-                and patch_path
+                and patch_exported
                 and not cleanup_errors
             ):
                 try:
