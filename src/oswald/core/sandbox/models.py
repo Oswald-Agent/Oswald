@@ -51,6 +51,10 @@ class SandboxConfig(BaseModel):
         default=False,
         description="Whether network access is completely disabled from container start (--network none)",
     )
+    python_setup: bool = Field(
+        default=False,
+        description="Use the trusted Python provisioning entrypoint and image PATH",
+    )
     user: str = Field(
         default_factory=_default_sandbox_user,
         description="UID:GID to run container process as",
