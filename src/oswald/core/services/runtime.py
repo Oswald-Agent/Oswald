@@ -56,7 +56,13 @@ class RuntimeOptions:
     planner: str | None = None
 
 
-def preflight_check(settings: Settings, options: RuntimeOptions) -> None:
+def preflight_check(
+    settings: Settings,
+    options: RuntimeOptions,
+    *,
+    check_llm: bool = True,
+    check_docker: bool = True,
+) -> None:
     """Validate LLM credentials and Docker daemon availability before running any agent."""
     models = (
         settings.planner_model,
@@ -64,13 +70,9 @@ def preflight_check(settings: Settings, options: RuntimeOptions) -> None:
         settings.tester_model,
         settings.reviewer_model,
     )
-    uses_local_model = bool(settings.llm_base_url) or all(
-        m.startswith("ollama") for m in models
-    )
-    if not (options.plan or options.planner or uses_local_model):
-        has_provider_key = any(
-            bool(v and v.strip()) for v in settings.provider_api_keys().values()
-        )
+    uses_local_model = bool(settings.llm_base_url) or all(m.startswith("ollama") for m in models)
+    if check_llm and not (options.plan or options.planner or uses_local_model):
+        has_provider_key = any(bool(v and v.strip()) for v in settings.provider_api_keys().values())
         default_key = settings.llm_provider_key.strip()
         if not has_provider_key and default_key in {"", "your-llm-provider-key-here"}:
             raise ExecutionError(
@@ -78,6 +80,9 @@ def preflight_check(settings: Settings, options: RuntimeOptions) -> None:
                 "Set LLM_PROVIDER_KEY or a provider-specific key (e.g. GEMINI_API_KEY, "
                 "OPENAI_API_KEY, ANTHROPIC_API_KEY, GROQ_API_KEY, DEEPSEEK_API_KEY, NVIDIA_API_KEY)."
             )
+
+    if not check_docker:
+        return
 
     docker_bin = shutil.which("docker")
     if not docker_bin:
@@ -103,7 +108,12 @@ def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
     from oswald.core.llm.adapters.litellm_adapter import LiteLLMAdapter, RetryConfig
 
     settings = Settings()
-    preflight_check(settings, options)
+    preflight_check(
+        settings,
+        options,
+        check_llm=isinstance(LiteLLMAdapter, type),
+        check_docker=isinstance(DockerSandboxRuntime, type),
+    )
     budget_guard = TokenAndCostBudgetGuard.from_settings(settings)
     client = LiteLLMAdapter(
         api_key=settings.llm_provider_key,

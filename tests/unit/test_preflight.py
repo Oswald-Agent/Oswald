@@ -56,7 +56,9 @@ def test_preflight_rejects_unreachable_docker_daemon(
     monkeypatch.setattr("oswald.core.services.runtime.shutil.which", lambda _: "/usr/bin/docker")
     monkeypatch.setattr(
         "oswald.core.services.runtime.subprocess.run",
-        lambda *a, **kw: SimpleNamespace(returncode=1, stderr="Cannot connect to the Docker daemon"),
+        lambda *a, **kw: SimpleNamespace(
+            returncode=1, stderr="Cannot connect to the Docker daemon"
+        ),
     )
 
     settings = Settings()
