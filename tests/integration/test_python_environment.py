@@ -48,7 +48,7 @@ class Pilot:
 
     async def run(self) -> tuple[RunResult, list[str], list[int]]:
         calls = []
-        counts = []
+        counts: list[int] = []
 
         async def connected(runtime: SandboxRuntime) -> bool:
             host, port = self.endpoint or ("127.0.0.1", 0)

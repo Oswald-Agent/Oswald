@@ -16,6 +16,7 @@ from oswald.core.llm.types import LLMResponse, StopReason, ToolCall
 from oswald.core.sandbox.exceptions import SandboxError, SandboxTimeoutError
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import ExecResult, SandboxConfig
+from oswald.core.sandbox.python_environment import PythonRunner
 from oswald.core.tools.tester import (
     WorkspaceSnapshot,
     execute_test_command,
@@ -100,8 +101,8 @@ async def test_long_test_output_preserves_final_summary_and_metrics(
     ],
 )
 async def test_python_command_uses_resolved_interpreter_and_runner(
-    workspace, runner, command, arguments
-):
+    workspace: Path, runner: PythonRunner, command: list[str], arguments: list[str] | None
+) -> None:
     sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-1", workspace_path=workspace))
     await sandbox.start()
     agent = TesterAgent(FakeLLMClient(), sandbox, workspace)
