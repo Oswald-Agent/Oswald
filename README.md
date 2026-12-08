@@ -97,11 +97,11 @@ For the local async agent pipeline and verification commands, see [Running the m
 ### 1. Clone & Global Install
 
 ```bash
-git clone https://github.com/Oswald-Agent/Oswald.git
+git clone -b prototype https://github.com/Oswald-Agent/Oswald.git
 cd Oswald
 ```
 
-Run the global installer to install `oswald` on your `PATH`, initialize `.env` from `.env.example` (if missing), and verify Docker:
+Run the global installer to install `oswald` on your `PATH`, initialize `.env` from `.env.example` (if missing), and verify Docker (pass `-Force` / `--force` to replace an existing `oswald` installation):
 
 **Windows (PowerShell):**
 
