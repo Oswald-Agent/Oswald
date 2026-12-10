@@ -5,6 +5,8 @@ when a live Docker daemon is available. Automatically skipped if Docker is not
 running on the host system.
 """
 
+import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from oswald.core.sandbox import DockerSandboxRuntime, SandboxConfig
+from oswald.core.sandbox.docker_runtime import check_docker_available
 
 
 def _is_docker_running() -> bool:
@@ -102,3 +105,128 @@ async def test_sealed_workspace_allows_host_edits_and_scratch(tmp_path: Path) ->
         assert "Read-only file system" in denied.stderr
         scratch = await runtime.exec_command(["touch", "/tmp/test-cache"])  # noqa: S108
         assert scratch.exit_code == 0
+
+
+_READ_CGROUP_LIMITS_SCRIPT = """
+import json
+from pathlib import Path
+
+cg = Path("/sys/fs/cgroup")
+if (cg / "cpu.max").exists():
+    cpu_parts = (cg / "cpu.max").read_text().strip().split()
+    cpu_quota = None if cpu_parts[0] == "max" else int(cpu_parts[0])
+    cpu_period = int(cpu_parts[1])
+    mem_raw = (cg / "memory.max").read_text().strip()
+    pids_raw = (cg / "pids.max").read_text().strip()
+    version = 2
+else:
+    cpu_quota = int((cg / "cpu/cpu.cfs_quota_us").read_text().strip())
+    cpu_period = int((cg / "cpu/cpu.cfs_period_us").read_text().strip())
+    mem_raw = (cg / "memory/memory.limit_in_bytes").read_text().strip()
+    pids_raw = (cg / "pids/pids.max").read_text().strip()
+    version = 1
+
+print(json.dumps({
+    "cgroup_version": version,
+    "cpu_quota": cpu_quota,
+    "cpu_period": cpu_period,
+    "memory_max": None if mem_raw == "max" else int(mem_raw),
+    "pids_max": None if pids_raw == "max" else int(pids_raw),
+}))
+""".strip()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not has_docker, reason="Live Docker daemon is not available")
+async def test_docker_sandbox_enforces_default_resource_limits(tmp_path: Path) -> None:
+    """Verify Docker host capabilities and effective default CPU, memory, and PID controls."""
+    check_docker_available()
+
+    workspace = tmp_path / "limits_workspace"
+    workspace.mkdir()
+    config = SandboxConfig(
+        task_id="int-resource-limits",
+        workspace_path=workspace,
+        image="python:3.12-slim",
+    )
+    host_cpus = os.cpu_count()
+    expected_cpus = (
+        min(config.cpus, float(host_cpus)) if host_cpus and host_cpus > 0 else config.cpus
+    )
+
+    async with DockerSandboxRuntime(config=config) as runtime:
+        _, inspect_out, _ = await runtime._run_docker(
+            ["inspect", "--format", "{{json .HostConfig}}", runtime.container_name],
+            timeout_seconds=10.0,
+        )
+        host_cfg = json.loads(inspect_out)
+        assert host_cfg["Memory"] == 2 * 1024**3
+        assert host_cfg["NanoCpus"] == round(expected_cpus * 1_000_000_000)
+        assert host_cfg["PidsLimit"] == 512
+
+        probe = await runtime.exec_command(["python3", "-c", _READ_CGROUP_LIMITS_SCRIPT])
+        assert probe.exit_code == 0, probe.stderr
+        limits = json.loads(probe.stdout)
+        assert limits["cpu_quota"] is not None
+        assert limits["cpu_quota"] > 0
+        assert limits["cpu_quota"] / limits["cpu_period"] == pytest.approx(expected_cpus, rel=1e-3)
+        assert limits["memory_max"] == 2 * 1024**3
+        assert limits["pids_max"] == 512
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not has_docker, reason="Live Docker daemon is not available")
+async def test_docker_sandbox_enforces_pids_ceiling_and_custom_limits(tmp_path: Path) -> None:
+    """Verify bounded custom CPU, memory, and PID limits are actively enforced by the kernel."""
+    workspace = tmp_path / "pids_workspace"
+    workspace.mkdir()
+    config = SandboxConfig(
+        task_id="int-pids-enforce",
+        workspace_path=workspace,
+        image="python:3.12-slim",
+        cpus=0.5,
+        memory_limit="64m",
+        pids_limit=32,
+    )
+    host_cpus = os.cpu_count()
+    expected_cpus = (
+        min(config.cpus, float(host_cpus)) if host_cpus and host_cpus > 0 else config.cpus
+    )
+
+    fork_probe = """
+from contextlib import suppress
+import subprocess
+
+procs = []
+hit_limit = False
+try:
+    for _ in range(48):
+        try:
+            procs.append(subprocess.Popen(["sleep", "5"]))
+        except (BlockingIOError, OSError):
+            hit_limit = True
+            break
+finally:
+    for proc in procs:
+        with suppress(ProcessLookupError):
+            proc.terminate()
+    for proc in procs:
+        proc.wait(timeout=2)
+
+assert hit_limit, f"expected pids-limit enforcement before {len(procs)} child processes"
+print(f"enforced:{len(procs)}")
+""".strip()
+
+    async with DockerSandboxRuntime(config=config) as runtime:
+        probe = await runtime.exec_command(["python3", "-c", _READ_CGROUP_LIMITS_SCRIPT])
+        assert probe.exit_code == 0, probe.stderr
+        limits = json.loads(probe.stdout)
+        assert limits["cpu_quota"] is not None
+        assert limits["cpu_quota"] > 0
+        assert limits["cpu_quota"] / limits["cpu_period"] == pytest.approx(expected_cpus, rel=1e-3)
+        assert limits["memory_max"] == 64 * 1024**2
+        assert limits["pids_max"] == 32
+
+        enforced = await runtime.exec_command(["python3", "-c", fork_probe], timeout_seconds=20.0)
+        assert enforced.exit_code == 0, enforced.stderr
+        assert "enforced:" in enforced.stdout

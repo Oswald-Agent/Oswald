@@ -483,9 +483,15 @@ suite can recover without stale failures. Inline Python probes remain diagnostic
 The selected framework comes from the Python lock or prepared image.
 
 Docker must already be running. Oswald uses a read-only image filesystem and
-runs checks inside an isolated task workspace. The documented V1 Python
-environment targets Linux Docker, including Docker under WSL. Native Windows
-execution has not been verified.
+runs checks inside an isolated task workspace. The supported V1 Docker host
+configuration is a **Linux Docker daemon** (native Linux or Docker under WSL2)
+running Linux containers (`OSType=linux`) with active cgroup enforcement for CPU
+quota (`CpuCfsQuota`), memory (`MemoryLimit`), and PID limits (`PidsLimit`),
+allowing the default `2` CPUs (clamped to host CPUs), `2 GiB` memory, and `512`
+PIDs limits to be enforced. Native Windows containers (`OSType!=linux`) and
+hosts lacking cgroup CPU/memory/PID controller support (such as rootless setups
+without controller delegation) fail preflight with an explicit `SandboxError`
+diagnostic and are outside the verified V1 envelope.
 
 `LLM_ENABLE_THINKING` defaults to `True` in `Settings`, while DeepSeek requests
 (`deepseek/` models) force extended thinking off (`force_disable_thinking=True`) because

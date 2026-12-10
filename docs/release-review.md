@@ -10,13 +10,13 @@ The V1 local CLI pilot was validated on the following environment:
 
 - **Host / Shell:** Linux / WSL2 (Ubuntu, Python `3.12.3`)
 - **Package Manager:** `uv 0.9.21`
-- **Container Runtime:** Docker Engine `29.2.1` with `python:3.12-slim`
+- **Container Runtime:** Linux Docker Engine `29.2.1` with `python:3.12-slim` and active cgroup resource controls (`OSType=linux`, `MemoryLimit`, `CpuCfsQuota`, `PidsLimit` enforcing `2` CPUs clamped to host count, `2 GiB` memory, `512` PIDs)
 - **Installation:** Clean wheel build (`uv build --wheel`) installed into an isolated Python `3.12` virtualenv (`oswald-0.1.0-py3-none-any.whl`)
 - **Model Configuration:** `openai/subq-savant-latest` (`LLM_BASE_URL=https://api.subq.ai/v1`, `LLM_TIMEOUT_SECONDS=180`, `LLM_MAX_RETRIES=1`) for Planner, Coder, Tester, and Reviewer
 - **Target Repositories:** Committed Git Python repositories using standard-library `unittest` (`calc-repo` at `da9dbff7cd63ff1eba25b09dab587b1858056d25`, `dep-repo` at `82f477e33a4badcf5a18f3f9c39a936c634bd776`)
 
 > [!NOTE]
-> Native Windows execution without WSL/Linux is not part of the verified V1 envelope.
+> Native Windows containers (`OSType != "linux"`) and Docker hosts without cgroup memory/CPU/PID enforcement (`MemoryLimit`, `CpuCfsQuota`, `PidsLimit`) fail startup preflight in `check_docker_available()` and are outside the verified V1 envelope.
 
 ## Automated Docker Integration Verification
 

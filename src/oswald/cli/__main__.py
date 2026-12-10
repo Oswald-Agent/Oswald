@@ -23,6 +23,8 @@ from oswald.core.orchestrator.pipeline import (
     SavedRunChangedError,
     pending_plan,
 )
+from oswald.core.sandbox.exceptions import SandboxError
+from oswald.core.services.interactive import ExecutionError
 from oswald.core.services.runtime import RuntimeOptions, build_orchestrator
 from oswald.core.vcs.exceptions import WorktreeError
 from oswald.observability.logging import configure_logging
@@ -164,7 +166,7 @@ async def run(args: argparse.Namespace) -> int:
             for entry in exc.errors(include_input=False, include_context=False)
         )
         return _error("invalid_configuration", f"Check the local runtime settings ({locations}).")
-    except (OSError, ValueError, ImportError) as exc:
+    except (OSError, ValueError, ImportError, SandboxError, ExecutionError) as exc:
         return _error("execution_error", str(exc), task_id=requested_id)
     except Exception as exc:
         return _error(

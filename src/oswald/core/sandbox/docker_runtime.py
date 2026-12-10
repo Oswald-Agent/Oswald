@@ -9,6 +9,7 @@ Launches and manages task-scoped Docker containers with restricted capabilities:
 """
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ import uuid
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import structlog
 
@@ -882,8 +883,34 @@ class DockerSandboxRuntime:
         await self.stop()
 
 
+def _validate_docker_host_info(info: dict[str, Any]) -> None:
+    """Validate that the Docker daemon supports Linux containers and resource limits."""
+    os_type = info.get("OSType")
+    if isinstance(os_type, str) and os_type.strip() and os_type.strip().lower() != "linux":
+        raise SandboxError(
+            f"Unsupported Docker host OS '{os_type}': Oswald V1 sandboxes require a Linux "
+            "Docker daemon (native Linux or Docker under WSL2)."
+        )
+
+    missing_controls = [
+        label
+        for key, label in (
+            ("MemoryLimit", "memory limits (--memory)"),
+            ("CpuCfsQuota", "CPU quota limits (--cpus)"),
+            ("PidsLimit", "PID limits (--pids-limit)"),
+        )
+        if info.get(key) is False
+    ]
+    if missing_controls:
+        raise SandboxError(
+            "Unsupported Docker host configuration: daemon lacks cgroup enforcement for "
+            + ", ".join(missing_controls)
+            + ". Enable cgroup v2 controller delegation or cgroup v1 memory/cpu/pids controllers."
+        )
+
+
 def check_docker_available(docker_bin: str = "docker") -> None:
-    """Verify the Docker CLI is installed and the daemon is reachable."""
+    """Verify the Docker CLI is installed, reachable, and supports sandbox resource limits."""
     resolved = shutil.which(docker_bin)
     if not resolved:
         raise SandboxError(
@@ -891,7 +918,7 @@ def check_docker_available(docker_bin: str = "docker") -> None:
         )
     try:
         proc = subprocess.run(  # noqa: S603
-            [resolved, "info"],
+            [resolved, "info", "--format", "{{json .}}"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -902,3 +929,12 @@ def check_docker_available(docker_bin: str = "docker") -> None:
     if proc.returncode != 0:
         detail = proc.stderr.strip() or f"exit code {proc.returncode}"
         raise SandboxError(f"Docker daemon is not reachable: {detail}")
+
+    raw_stdout = getattr(proc, "stdout", "")
+    if isinstance(raw_stdout, str) and raw_stdout.lstrip().startswith("{"):
+        try:
+            info = json.loads(raw_stdout)
+        except json.JSONDecodeError:
+            return
+        if isinstance(info, dict):
+            _validate_docker_host_info(info)

@@ -159,3 +159,67 @@ def test_gateway_credentials_follow_role_binding(tmp_path: Path) -> None:
             RuntimeOptions(repo=tmp_path, output=tmp_path, user_models=catalog),
             check_docker=False,
         )
+
+
+def test_preflight_passes_with_supported_linux_cgroup_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """preflight_check succeeds when docker info confirms Linux OS and all cgroup limits."""
+    import json
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
+    monkeypatch.setattr(
+        "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
+    )
+    info = {
+        "OSType": "linux",
+        "CgroupVersion": "2",
+        "MemoryLimit": True,
+        "CpuCfsQuota": True,
+        "PidsLimit": True,
+    }
+    monkeypatch.setattr(
+        "oswald.core.sandbox.docker_runtime.subprocess.run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(info), stderr=""),
+    )
+
+    preflight_check(Settings(), RuntimeOptions(repo=tmp_path, output=tmp_path / "out"))
+
+
+@pytest.mark.parametrize(
+    ("info", "expected_match"),
+    [
+        (
+            {"OSType": "windows", "MemoryLimit": True, "CpuCfsQuota": True, "PidsLimit": True},
+            "Unsupported Docker host OS 'windows'",
+        ),
+        (
+            {"OSType": "linux", "MemoryLimit": False, "CpuCfsQuota": True, "PidsLimit": True},
+            r"memory limits \(--memory\)",
+        ),
+        (
+            {"OSType": "linux", "MemoryLimit": True, "CpuCfsQuota": False, "PidsLimit": False},
+            r"CPU quota limits \(--cpus\), PID limits \(--pids-limit\)",
+        ),
+    ],
+)
+def test_preflight_rejects_unsupported_docker_host_configurations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    info: dict[str, object],
+    expected_match: str,
+) -> None:
+    """Unsupported Docker OS or disabled cgroup controls yield a clear startup SandboxError."""
+    import json
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
+    monkeypatch.setattr(
+        "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
+    )
+    monkeypatch.setattr(
+        "oswald.core.sandbox.docker_runtime.subprocess.run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(info), stderr=""),
+    )
+
+    with pytest.raises(SandboxError, match=expected_match):
+        preflight_check(Settings(), RuntimeOptions(repo=tmp_path, output=tmp_path / "out"))
