@@ -1,12 +1,18 @@
 """Unit tests for LiteLLMAdapter translation, execution, and error handling."""
 
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import litellm
 import pytest
-from litellm.exceptions import APIError, RateLimitError
+from litellm.exceptions import (
+    APIConnectionError,
+    APIError,
+    MidStreamFallbackError,
+    RateLimitError,
+    ServiceUnavailableError,
+)
 
 from oswald.core.llm.adapters.litellm_adapter import (
     LiteLLMAdapter,
@@ -319,14 +325,17 @@ async def test_litellm_adapter_maps_rate_limit_error_no_headers(
 @pytest.mark.parametrize(
     ("status_code", "expected_retryable"),
     [
+        (408, True),
         (500, True),
         (502, True),
         (503, True),
+        (504, True),
         (529, True),
         (400, False),
         (401, False),
         (403, False),
         (404, False),
+        (422, False),
         (None, False),
         ("invalid_status", False),
     ],
@@ -861,3 +870,252 @@ async def test_litellm_adapter_per_model_and_scoped_endpoints_and_redaction(
     assert (
         redact_secrets("leak sk-a and sk-b", ["sk-a", "sk-b"]) == "leak [REDACTED] and [REDACTED]"
     )
+
+
+@pytest.mark.parametrize(
+    ("header_name", "header_value", "expected"),
+    [
+        ("Retry-After", "7.5", 7.5),
+        ("RETRY-AFTER", "3", 3.0),
+        ("retry-after", "0", 0.0),
+        ("Retry-After", "-1", None),
+        ("Retry-After", "nan", None),
+        ("Retry-After", "inf", None),
+    ],
+)
+async def test_litellm_adapter_parses_retry_after_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch,
+    header_name: str,
+    header_value: str,
+    expected: float | None,
+) -> None:
+    """Verify RateLimitError extracts Retry-After case-insensitively and ignores invalid numbers."""
+    exc = RateLimitError(
+        message="Rate limit reached",
+        llm_provider="openai",
+        model="gpt-4o",
+        headers={header_name: header_value},
+    )
+    monkeypatch.setattr(litellm, "acompletion", AsyncMock(side_effect=exc))
+
+    adapter = LiteLLMAdapter(api_key="sk-key", retry_config=RetryConfig(max_retries=0))
+    req = LLMRequest(model="gpt-4o", messages=[Message(role=Role.USER, content="Hello")])
+
+    with pytest.raises(LLMRateLimitError) as exc_info:
+        await adapter.complete(req)
+
+    assert exc_info.value.retry_after_seconds == expected
+
+
+async def test_litellm_adapter_parses_retry_after_from_response_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify RateLimitError falls back to case-insensitive non-dict response.headers."""
+    exc = RateLimitError(
+        message="Rate limit reached",
+        llm_provider="openai",
+        model="gpt-4o",
+    )
+    exc.headers = None
+    exc.response = SimpleNamespace(headers=MappingProxyType({"Retry-After": "4.25"}))  # type: ignore[assignment]
+    monkeypatch.setattr(litellm, "acompletion", AsyncMock(side_effect=exc))
+
+    adapter = LiteLLMAdapter(api_key="sk-key", retry_config=RetryConfig(max_retries=0))
+    req = LLMRequest(model="gpt-4o", messages=[Message(role=Role.USER, content="Hello")])
+
+    with pytest.raises(LLMRateLimitError) as exc_info:
+        await adapter.complete(req)
+
+    assert exc_info.value.retry_after_seconds == 4.25
+
+
+def _make_transient_error(exc_cls: Any) -> Exception:
+    exc = exc_cls(message="Connection reset", llm_provider="openai", model="gpt-4o")
+    exc.status_code = None
+    assert isinstance(exc, Exception)
+    return exc
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [APIConnectionError, ServiceUnavailableError],
+)
+async def test_transient_transport_error_with_none_status_is_retried_and_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_cls: Any,
+) -> None:
+    """APIConnectionError and ServiceUnavailableError with status_code=None retry up to max_retries."""
+    recovering = AsyncMock(
+        side_effect=[
+            _make_transient_error(exc_cls),
+            _make_transient_error(exc_cls),
+            _make_dummy_response("recovered"),
+        ]
+    )
+    monkeypatch.setattr(litellm, "acompletion", recovering)
+    adapter = LiteLLMAdapter(
+        api_key="sk-key",
+        retry_config=RetryConfig(max_retries=2, base_delay_seconds=0, jitter_factor=0),
+    )
+    req = LLMRequest(model="gpt-4o", messages=[Message(role=Role.USER, content="Hi")])
+
+    resp = await adapter.complete(req)
+    assert resp.content == "recovered"
+    assert recovering.await_count == 3
+
+    exhausting = AsyncMock(side_effect=[_make_transient_error(exc_cls) for _ in range(3)])
+    monkeypatch.setattr(litellm, "acompletion", exhausting)
+    with pytest.raises(LLMProviderError) as exc_info:
+        await adapter.complete(req)
+    assert exc_info.value.is_retryable is True
+    assert exc_info.value.status_code is None
+    assert exhausting.await_count == 3
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [APIConnectionError, ServiceUnavailableError],
+)
+async def test_transient_stream_drop_with_none_status_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_cls: Any,
+) -> None:
+    """Mid-stream APIConnectionError/ServiceUnavailableError with status_code=None retries cleanly."""
+    attempts = 0
+
+    async def broken_stream() -> Any:
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="part"), finish_reason=None)],
+            usage=None,
+        )
+        raise _make_transient_error(exc_cls)
+
+    async def ok_stream() -> Any:
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="done"), finish_reason="stop")],
+            usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+        )
+
+    async def fake_acompletion(**_kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        return broken_stream() if attempts == 1 else ok_stream()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    adapter = LiteLLMAdapter(
+        api_key="sk-key",
+        retry_config=RetryConfig(max_retries=1, base_delay_seconds=0, jitter_factor=0),
+    )
+    resp = await adapter.complete(
+        LLMRequest(model="gpt-4o", messages=[Message(role=Role.USER, content="Hi")], stream=True)
+    )
+    assert resp.content == "done"
+    assert attempts == 2
+
+
+@pytest.mark.parametrize("status_code", [408, 504])
+async def test_timeout_status_codes_are_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    """APIError with status 408 or 504 is retried up to RetryConfig.max_retries."""
+    err = APIError(
+        status_code=status_code,
+        message="Timeout",
+        llm_provider="openai",
+        model="gpt-4o",
+    )
+    completion = AsyncMock(side_effect=[err, _make_dummy_response("after-timeout")])
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    adapter = LiteLLMAdapter(
+        api_key="sk-key",
+        retry_config=RetryConfig(max_retries=1, base_delay_seconds=0, jitter_factor=0),
+    )
+    resp = await adapter.complete(
+        LLMRequest(model="gpt-4o", messages=[Message(role=Role.USER, content="Hi")])
+    )
+    assert resp.content == "after-timeout"
+    assert completion.await_count == 2
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+async def test_permanent_4xx_errors_do_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    """Non-transient 4xx errors fail immediately without consuming retry attempts."""
+    err = APIError(
+        status_code=status_code,
+        message="Client error",
+        llm_provider="openai",
+        model="gpt-4o",
+    )
+    completion = AsyncMock(side_effect=err)
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    adapter = LiteLLMAdapter(
+        api_key="sk-key",
+        retry_config=RetryConfig(max_retries=3, base_delay_seconds=0, jitter_factor=0),
+    )
+    with pytest.raises(LLMProviderError) as exc_info:
+        await adapter.complete(
+            LLMRequest(model="gpt-4o", messages=[Message(role=Role.USER, content="Hi")])
+        )
+    assert exc_info.value.is_retryable is False
+    assert exc_info.value.status_code == status_code
+    assert completion.await_count == 1
+
+
+async def test_midstream_429_fallback_maps_to_rate_limit_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MidStreamFallbackError wrapping a 429 extracts Retry-After and retries via LLMRateLimitError."""
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(duration: float) -> None:
+        sleep_calls.append(duration)
+
+    monkeypatch.setattr("asyncio.sleep", fake_sleep)
+
+    orig = RateLimitError(
+        message="Mid-stream 429",
+        llm_provider="openai",
+        model="gpt-4o",
+        headers={"Retry-After": "1.5"},
+    )
+    fallback = MidStreamFallbackError(
+        message="Mid-stream 429",
+        model="gpt-4o",
+        llm_provider="openai",
+        original_exception=orig,
+    )
+    attempts = 0
+
+    async def broken_stream() -> Any:
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="part"), finish_reason=None)],
+            usage=None,
+        )
+        raise fallback
+
+    async def ok_stream() -> Any:
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="ok"), finish_reason="stop")],
+            usage=SimpleNamespace(prompt_tokens=3, completion_tokens=1, total_tokens=4),
+        )
+
+    async def fake_acompletion(**_kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        return broken_stream() if attempts == 1 else ok_stream()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    adapter = LiteLLMAdapter(
+        api_key="sk-key",
+        retry_config=RetryConfig(max_retries=1, base_delay_seconds=0, jitter_factor=0),
+    )
+    resp = await adapter.complete(
+        LLMRequest(model="gpt-4o", messages=[Message(role=Role.USER, content="Hi")], stream=True)
+    )
+    assert resp.content == "ok"
+    assert attempts == 2
+    assert sleep_calls == [1.5]
