@@ -12,6 +12,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Vertical
 from textual.message import Message
+from textual.reactive import reactive
 from textual.widgets import OptionList, TextArea
 from textual.widgets.option_list import Option
 
@@ -63,6 +64,8 @@ def _rank(path: str, query: str) -> tuple[int, int, int, str] | None:
 
 
 class Composer(Vertical):
+    suggesting = reactive(False)
+    drafting = reactive(False)
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("enter", "submit", show=False, priority=True),
         Binding("shift+enter", "new_line", show=False, priority=True),
@@ -101,6 +104,7 @@ class Composer(Vertical):
 
     def refresh_suggestions(self) -> None:
         value = self.prompt.text
+        self.drafting = bool(value)
         cursor = self.prompt.document_index(self.prompt.cursor_location)
         previous_mention = self._mention
         self._mention = active_mention(value, cursor)
@@ -112,7 +116,9 @@ class Composer(Vertical):
                 for command, description in COMMANDS.items():
                     if command.startswith(stripped):
                         self._matches.append(command)
-                        options.append(Option(Text(f"{command}  {description}")))
+                        options.append(
+                            Option(Text.assemble((f"{command:<9}", "bold"), description))
+                        )
                 self._mention = None
             elif self._mention is not None:
                 if previous_mention is None or previous_mention.start != self._mention.start:
@@ -131,6 +137,7 @@ class Composer(Vertical):
         self.suggestions.set_options(options)
         self.suggestions.highlighted = 0 if options else None
         self.suggestions.display = bool(options)
+        self.suggesting = bool(options)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action in {"submit", "new_line"}:
@@ -144,6 +151,10 @@ class Composer(Vertical):
         self.refresh_suggestions()
 
     def action_submit(self) -> None:
+        # Priority bindings run before the editor processes earlier keys in a terminal burst.
+        self.prompt.call_later(self._submit_current)
+
+    def _submit_current(self) -> None:
         if self._matches and self.prompt.text not in COMMANDS:
             self.action_complete()
         else:

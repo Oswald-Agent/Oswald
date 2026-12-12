@@ -1256,3 +1256,82 @@ async def test_slash_model_and_api_commands_and_narrow_layout() -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert not app.query(ModelPanel)
+
+
+async def test_welcome_completion_and_log_focus_follow_the_draft() -> None:
+    app = OswaldApp(FakeExecution())
+    async with app.run_test(size=(86, 23)) as pilot:
+        await app.workers.wait_for_complete()
+        assert app.welcome.display
+        assert "test-repo" in str(app.heading.content)
+        assert "prototype" in str(app.heading.content)
+        await pilot.press("slash")
+        assert not app.welcome.display
+        assert "Tab Select" in str(app.hints.content)
+        await pilot.press("escape", "backspace")
+        assert app.welcome.display
+        await _type_request(app, pilot, "/help")
+        assert not app.welcome.display
+        await pilot.press("ctrl+l")
+        assert app.log_view.has_focus
+        assert "End Latest" in str(app.hints.content)
+        await pilot.press("ctrl+l")
+        assert app.composer.prompt.has_focus
+        await _type_request(app, pilot, "/clear")
+        assert app.welcome.display
+        await pilot.resize_terminal(36, 12)
+        await pilot.pause()
+        assert not app.welcome.display
+        assert app.hints.region.height == 1
+
+
+async def test_narrow_run_prioritizes_progress_over_long_workspace_names() -> None:
+    fake = FakeExecution()
+    fake.block = True
+    fake.release_cleanup.set()
+    app = OswaldApp(fake)
+    async with app.run_test(size=(90, 24)) as pilot:
+        await _type_request(app, pilot, "Fix timeouts")
+        assert fake.sink is not None
+        fake.sink(Project("project" * 12, "branch" * 20))
+        fake.sink(AttemptProgress("coder", 2, 12480, 2146))
+        fake.sink(LogEvent("first line\nsecond line", stage="coder"))
+        await pilot.resize_terminal(42, 13)
+        await pilot.pause()
+        assert app.heading.region.height == 1
+        assert app.log_view.region.height == 10
+        assert "first line\nsecond line" in _log(app)
+        assert "Coder | ↑ 12,480 | ↓ 2,146" in app.status_line.render_line(0).text
+        assert "Exit" in app.hints.render_line(0).text
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert app.composer.prompt.has_focus
+
+
+@pytest.mark.parametrize("size", [(36, 12), (42, 13), (80, 24)])
+async def test_model_controls_fit_and_hints_track_editing(size: tuple[int, int]) -> None:
+    app = OswaldApp(FakeExecution())
+    async with app.run_test(size=size) as pilot:
+        await pilot.press("ctrl+m")
+        panel = app.query_one(ModelPanel)
+        for button in panel.agent_buttons.values():
+            assert button.region.right <= size[0]
+        await pilot.press("a")
+        assert "Tab Next" in str(app.hints.content)
+        assert panel.entry_save_btn.region.bottom <= app.hints.region.y
+        await pilot.press("escape")
+        assert "Agent" in str(app.hints.content)
+        await pilot.press("escape")
+        assert app.composer.prompt.has_focus
+
+
+async def test_command_enter_in_same_terminal_burst_uses_latest_text() -> None:
+    app = OswaldApp(FakeExecution())
+    async with app.run_test() as pilot:
+        await pilot.press("slash")
+        for char in "help":
+            app.post_message(events.Key(char, char))
+        app.post_message(events.Key("enter", "\r"))
+        await pilot.pause()
+        assert "Enter submits a task." in _log(app)
+        assert app.composer.prompt.text == ""

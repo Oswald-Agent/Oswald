@@ -7,7 +7,7 @@ from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.events import Key
+from textual.events import Key, Resize
 from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static, TextArea
 
@@ -116,6 +116,21 @@ class PlanReviewScreen(ModalScreen[PlanDecision]):
             with Horizontal(id="plan-confirm-actions"):
                 yield Button("Keep plan", id="plan-keep")
                 yield Button("Confirm cancellation", id="plan-confirm", variant="error")
+
+    def on_resize(self, event: Resize) -> None:
+        compact = event.size.width < 76
+        for action, short, full in (
+            ("approve", "Run", "Approve and run"),
+            ("later", "Later", "Review later"),
+            ("cancel", "Cancel", "Cancel run"),
+            ("edit", "Edit", "Edit plan"),
+            ("switch", "Switch", "Switch field"),
+            ("save", "Save", "Save edits"),
+            ("confirm", "Confirm cancel", "Confirm cancellation"),
+        ):
+            button = self.query_one(f"#plan-{action}", Button)
+            button.label = short if compact else full
+            button.tooltip = full
 
     def on_mount(self) -> None:
         for button in self.query(Button):

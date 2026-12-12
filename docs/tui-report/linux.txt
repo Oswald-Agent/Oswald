@@ -1,0 +1,117 @@
+/tmp/oswald-tui.9xzOBw/Oswald/.venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+..............ss........................................................ [  9%]
+........................................................................ [ 18%]
+........................................................................ [ 27%]
+........................................................................ [ 37%]
+........................................................................ [ 46%]
+........................................................................ [ 55%]
+........................................................................ [ 65%]
+........................................................................ [ 74%]
+........................................................................ [ 83%]
+........................................................................ [ 93%]
+....................................................                     [100%]
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.12.3-final-0 ________________
+
+Name                                                  Stmts   Miss Branch BrPart  Cover   Missing
+-------------------------------------------------------------------------------------------------
+src/oswald/__init__.py                                    2      0      0      0   100%
+src/oswald/cli/__main__.py                              162     38     58     15    71%   94->exit, 110, 136-146, 148, 150, 153-154, 162-166, 169-170, 177, 192, 227->229, 229->231, 311-312, 314, 318, 320-325, 330, 332, 336-341, 349
+src/oswald/cli/tui/app.py                               409     32    142     22    90%   115-117, 120, 127-129, 133->exit, 244->246, 255, 256->258, 265-268, 281, 296, 306, 309-311, 325->328, 334-335, 343-345, 346->exit, 350->exit, 385-388, 422, 430->439, 474->exit, 485, 507->510, 516, 529, 555, 558, 589
+src/oswald/cli/tui/clarification.py                     123      1     24      1    99%   128, 137->140
+src/oswald/cli/tui/composer.py                          146      5     42      3    96%   147, 162->exit, 172-173, 176, 191
+src/oswald/cli/tui/display.py                           102      1     26      4    96%   61->exit, 65, 90->exit, 112->exit
+src/oswald/cli/tui/editor.py                            119      7     30      5    92%   37, 110-111, 115, 116->exit, 119-120, 153
+src/oswald/cli/tui/models.py                            344     43     96     21    85%   244->246, 324->exit, 326->exit, 333, 335, 337, 338->exit, 349, 352-355, 358, 360, 362, 364-365, 366->exit, 374->exit, 379->exit, 387-390, 419-420, 446-447, 454, 463-466, 468-471, 475-483, 485-489
+src/oswald/cli/tui/plan.py                              246     11     72     16    92%   63->exit, 68->70, 80->93, 90, 170, 195->exit, 205-206, 209->exit, 265, 285, 291, 293, 295, 297, 299, 304->exit
+src/oswald/cli/tui/resume.py                             66      6     14      4    85%   86, 95->exit, 97->exit, 103-108
+src/oswald/cli/tui/review.py                            201      9     48     10    92%   131, 152->exit, 184, 192, 200->exit, 207, 210, 226, 229, 235-236
+src/oswald/config.py                                    124     16     24      8    82%   207, 213, 219, 225, 231, 249-256, 287, 298-300, 322->324, 325-327
+src/oswald/core/agents/__init__.py                        5      0      0      0   100%
+src/oswald/core/agents/budget.py                         95      0     20      0   100%
+src/oswald/core/agents/coder.py                         287     26     90     17    88%   159, 194, 236, 257, 293, 297-300, 320->317, 365-368, 377->613, 392, 451-461, 561-569, 582-588, 605-611, 614, 702, 706-723
+src/oswald/core/agents/compaction.py                    144     33     58      1    75%   162-202, 278
+src/oswald/core/agents/planner.py                       198     14     52      8    91%   109, 152-154, 159-166, 193->188, 212, 216, 233->249, 410->423, 424-425
+src/oswald/core/agents/reviewer.py                      240     17    100     10    91%   135-142, 204->345, 217, 286-287, 343, 346, 361->363, 440, 443, 449, 460, 473->475
+src/oswald/core/agents/scope.py                          73      4     40      4    91%   20-21, 38, 48->51, 117
+src/oswald/core/agents/telemetry.py                     197      2     42      7    96%   171->169, 250-251, 257->260, 268->271, 279->281, 292->301, 314->318, 335->exit
+src/oswald/core/agents/tester.py                        682    116    320     50    80%   180, 186-187, 206-213, 218, 227-228, 230-231, 239, 241, 245, 248, 251-261, 326, 350, 370, 404-405, 408-412, 415-441, 471, 568, 572->581, 632, 654-658, 668, 673->677, 682-683, 684->679, 690-692, 736-740, 747-751, 809-821, 901->1206, 1037-1039, 1158-1166, 1178-1203, 1207, 1254, 1390, 1450-1452, 1528->1527, 1530->1527, 1538, 1542, 1558->1560, 1572, 1575-1577, 1579-1581, 1583, 1613, 1623
+src/oswald/core/agents/tool_batching.py                  32      3     12      2    89%   40, 47-48
+src/oswald/core/agents/tool_runner.py                    56      4     18      2    92%   68-70, 77
+src/oswald/core/artifacts/__init__.py                     4      0      0      0   100%
+src/oswald/core/artifacts/identifiers.py                 26      0      2      0   100%
+src/oswald/core/artifacts/models.py                     216      6     34      5    95%   127, 181, 183-184, 259, 261
+src/oswald/core/artifacts/storage.py                    202     18     42      9    87%   80, 99, 198, 224, 279, 284, 289-290, 294, 333-340, 373, 378-379
+src/oswald/core/codeindex/__init__.py                     6      0      0      0   100%
+src/oswald/core/codeindex/indexer.py                     59      0     14      0   100%
+src/oswald/core/codeindex/parser.py                      77      3     28      2    95%   40->44, 121-122, 152
+src/oswald/core/codeindex/skeleton.py                    48      0     36      1    99%   64->62
+src/oswald/core/codeindex/storage.py                     79      2     10      1    97%   66-67
+src/oswald/core/codeindex/types.py                       31      0      0      0   100%
+src/oswald/core/llm/__init__.py                           8      0      0      0   100%
+src/oswald/core/llm/adapters/__init__.py                  3      0      0      0   100%
+src/oswald/core/llm/adapters/fake.py                     22      0      4      0   100%
+src/oswald/core/llm/adapters/litellm_adapter.py         335      9    126     11    96%   265->267, 272->274, 451, 648, 654, 666->660, 669->660, 678, 684, 691, 695-696, 702
+src/oswald/core/llm/adapters/providers/__init__.py       11      0      0      0   100%
+src/oswald/core/llm/adapters/providers/anthropic.py       2      0      0      0   100%
+src/oswald/core/llm/adapters/providers/base.py           35      0      8      0   100%
+src/oswald/core/llm/adapters/providers/deepseek.py        2      0      0      0   100%
+src/oswald/core/llm/adapters/providers/gemini.py          2      0      0      0   100%
+src/oswald/core/llm/adapters/providers/groq.py            2      0      0      0   100%
+src/oswald/core/llm/adapters/providers/nvidia.py          2      0      0      0   100%
+src/oswald/core/llm/adapters/providers/ollama.py          2      0      0      0   100%
+src/oswald/core/llm/adapters/providers/openai.py          2      0      0      0   100%
+src/oswald/core/llm/adapters/providers/registry.py       23      3      6      0    83%   40-43
+src/oswald/core/llm/adapters/providers/subq.py            2      0      0      0   100%
+src/oswald/core/llm/exceptions.py                        13      0      0      0   100%
+src/oswald/core/llm/protocol.py                           5      0      0      0   100%
+src/oswald/core/llm/types.py                             50      0      0      0   100%
+src/oswald/core/orchestrator/__init__.py                  3      0      0      0   100%
+src/oswald/core/orchestrator/pipeline.py                917    110    372     66    85%   181, 189, 196, 199, 232, 237, 241-243, 247-249, 252, 260->267, 264-265, 270-271, 274, 277, 280-282, 285, 290, 302, 326, 332, 410, 434-435, 437, 442-445, 468, 472-473, 475, 485-486, 488, 530, 569, 571, 576, 580, 582, 584, 592, 594, 596, 624, 650-653, 661, 669-672, 677-678, 682, 693, 746, 786, 798, 801, 803, 841, 896, 903, 910, 954, 982, 1085->979, 1121, 1191, 1199->1216, 1216->1226, 1250, 1252-1255, 1282, 1295->1298, 1348-1354, 1362, 1389, 1403, 1472->1692, 1524->1536, 1539, 1613->1626, 1636-1648, 1700-1705, 1720-1721, 1743-1744, 1802-1808, 1810, 1816->1820, 1818->1820, 1820->1827, 1837->exit, 1866->1873
+src/oswald/core/orchestrator/planner.py                  36      1     12      1    96%   37
+src/oswald/core/sandbox/__init__.py                       8      0      0      0   100%
+src/oswald/core/sandbox/composite.py                     69      7     24      4    86%   26-28, 33, 63->62, 73->79, 128-130
+src/oswald/core/sandbox/docker_runtime.py               418     65    160     27    82%   127, 137, 150-151, 159, 173->exit, 178->180, 228-255, 301, 312, 391-394, 418, 421, 424, 431->429, 437->433, 497->500, 500->503, 504->503, 508-515, 624->629, 632, 692, 701-702, 717, 745-746, 763-764, 767, 776-778, 780-781, 793, 801-803, 813, 836, 864-865, 895-896
+src/oswald/core/sandbox/exceptions.py                     8      0      0      0   100%
+src/oswald/core/sandbox/fake.py                         101      4     28      4    92%   43-54, 55->58, 146->148, 155->158
+src/oswald/core/sandbox/manifest.py                      66     11     24      0    81%   203-216
+src/oswald/core/sandbox/models.py                        39      0      0      0   100%
+src/oswald/core/sandbox/protocol.py                      16      0      0      0   100%
+src/oswald/core/sandbox/python_environment.py           208     27     76     22    81%   95, 121, 127, 133, 138-145, 154, 157, 170, 182, 185, 191, 228, 302, 306, 336->340, 339, 348-357, 372, 374, 380, 394, 400, 401->397
+src/oswald/core/services/interactive.py                 130      0      0      0   100%
+src/oswald/core/services/local.py                       485    116    154     37    74%   102, 108, 111, 113, 122, 127, 147, 151-153, 163, 228, 246, 271, 289, 308-332, 337-338, 349, 352-357, 363-364, 373, 378, 442, 464-465, 478-479, 486-488, 494, 506, 544, 549-552, 560-561, 565, 578, 580, 585, 589, 632-652, 655-668, 677, 686-687, 703, 706-711, 722, 727, 738, 766, 771, 776, 780, 794, 813, 825, 855-856, 860-861, 870, 872, 880-881
+src/oswald/core/services/progress.py                     40      2     22      2    94%   58, 68
+src/oswald/core/services/runtime.py                     137      8     36      5    91%   90, 112-114, 189->197, 191->190, 229-232
+src/oswald/core/tools/coder/__init__.py                   7      0      0      0   100%
+src/oswald/core/tools/coder/checks.py                    35      7      8      1    81%   91, 105-122
+src/oswald/core/tools/coder/edit.py                     128     21     50     10    83%   51, 71-72, 94-95, 197, 210-211, 227, 239, 245, 249-250, 265, 273-274, 284, 295, 312, 328-329
+src/oswald/core/tools/coder/imports.py                   78     13     54      8    78%   35-36, 44->42, 50-55, 76->71, 78->77, 85, 89, 93-94, 110, 122->104
+src/oswald/core/tools/coder/read.py                     211     46    122     18    77%   128->134, 142-143, 163-164, 167-168, 195, 201->203, 204, 224-226, 250-253, 265, 306, 308, 323, 325, 330-333, 362, 365-366, 388-389, 400, 406-407, 414, 416, 418, 433-444, 454-456
+src/oswald/core/tools/packages.py                       118     51     50     14    51%   43, 46->45, 60, 63, 74, 82-84, 88-91, 101, 107-108, 112-114, 127-145, 155-181, 192, 198->205, 205->212
+src/oswald/core/tools/planner/__init__.py                 2      0      0      0   100%
+src/oswald/core/tools/planner/read.py                    23      2      0      0    91%   91, 104
+src/oswald/core/tools/test_paths.py                      30      1     10      1    95%   85
+src/oswald/core/tools/tester/__init__.py                  3      0      0      0   100%
+src/oswald/core/tools/tester/runtime.py                 340     71    138     18    76%   113-149, 244, 249, 278-279, 291, 297-307, 359, 507, 518, 529, 566-569, 573-574, 580-582, 591->593, 594, 595->597, 598-601, 665-666, 680-685, 733-738, 744->747, 928-931, 936
+src/oswald/core/vcs/__init__.py                           5      0      0      0   100%
+src/oswald/core/vcs/exceptions.py                        11      0      0      0   100%
+src/oswald/core/vcs/folder.py                           116     22     32      6    76%   60-61, 84-91, 97, 104, 109, 114, 129-135, 188
+src/oswald/core/vcs/models.py                            14      0      0      0   100%
+src/oswald/core/vcs/patch.py                            229     32    118     28    83%   46, 49, 76, 80, 93, 102, 106, 110, 117, 124, 135, 138, 142, 144, 160, 167, 175, 180, 182, 192, 195, 249-250, 257, 268, 298, 327, 330, 335, 343, 369-370
+src/oswald/core/vcs/snapshot.py                          81      3     36      3    95%   92, 105, 112
+src/oswald/core/vcs/workspace.py                         27      2      0      0    93%   49-50
+src/oswald/core/vcs/worktree.py                         341     60    112     24    78%   65-72, 79-85, 104-109, 116, 120-124, 167->exit, 169->exit, 182, 194->198, 203-205, 207->224, 214-222, 259->261, 277->279, 284, 288->290, 291-298, 300->303, 382->384, 408, 424-427, 464, 467, 470->473, 482, 578, 673->exit, 708->685, 713-715, 749, 759-760
+src/oswald/observability/__init__.py                      2      0      0      0   100%
+src/oswald/observability/logging.py                      92      2     28      2    97%   68->exit, 71-72, 148->150
+src/oswald/observability/otel.py                         18      0      0      0   100%
+-------------------------------------------------------------------------------------------------
+TOTAL                                                  9914   1113   3304    540    86%
+
+8 empty files skipped.
+=========================== short test summary info ============================
+SKIPPED [1] tests/integration/test_python_environment.py:207: Set OSWALD_TEST_PYPI=1 to exercise the public index
+SKIPPED [1] tests/integration/test_python_environment.py:303: Set OSWALD_TEST_UPSTREAM_TREE and OSWALD_TEST_UPSTREAM_IMAGE for the prepared pilot
+770 passed, 2 skipped in 142.66s (0:02:22)

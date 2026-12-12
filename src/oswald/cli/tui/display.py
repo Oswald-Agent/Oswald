@@ -9,26 +9,27 @@ from rich.padding import Padding
 from rich.table import Column, Table
 from rich.text import Text
 from textual.events import Resize
+from textual.reactive import reactive
 from textual.widgets import RichLog
 
-from oswald.core.services.interactive import AttemptProgress, LogEvent, Project, Stage
+from oswald.core.services.interactive import AttemptProgress, LogEvent, Stage
 
 _AGENT_COLORS: dict[Stage, str] = {
-    "planner": "cyan",
-    "setup": "bright_blue",
-    "coder": "bright_magenta",
-    "tester": "bright_cyan",
-    "reviewer": "bright_blue",
+    "planner": "#85dafa",
+    "setup": "#92bfff",
+    "coder": "#d9afff",
+    "tester": "#74e5dd",
+    "reviewer": "#92bfff",
 }
 _STATE_COLORS = {
-    "Succeeded": "green",
-    "Failed": "red",
-    "Recovery required": "red",
-    "Awaiting clarification": "yellow",
-    "Awaiting plan approval": "yellow",
-    "Cancelling": "yellow",
-    "Stopped": "yellow",
-    "Cancelled": "yellow",
+    "Succeeded": "#89e6ae",
+    "Failed": "#ff9299",
+    "Recovery required": "#ff9299",
+    "Awaiting clarification": "#ffce80",
+    "Awaiting plan approval": "#ffce80",
+    "Cancelling": "#ffce80",
+    "Stopped": "#ffce80",
+    "Cancelled": "#ffce80",
 }
 
 
@@ -38,6 +39,7 @@ def plain(value: str, *, multiline: bool = False, tabs: bool = False) -> str:
 
 
 class ExecutionLog(RichLog):
+    empty = reactive(True)
     COMPONENT_CLASSES: ClassVar[set[str]] = {"execution-log--task"}
 
     def __init__(self, *, max_entries: int = 5000) -> None:
@@ -95,6 +97,7 @@ class ExecutionLog(RichLog):
             self.scroll_to(x=0, y=row, animate=False)
 
     def clear(self) -> Self:
+        self.empty = True
         self._entries.clear()
         self._entry_rows.clear()
         return super().clear()
@@ -104,6 +107,7 @@ class ExecutionLog(RichLog):
         self.write(text, width=self._wrap_width)
 
     def _append(self, text: RenderableType) -> None:
+        self.empty = False
         self._entries.append(text)
         if self._wrap_width:
             if self._at_bottom():
@@ -114,7 +118,7 @@ class ExecutionLog(RichLog):
     def append_task(self, request: str) -> None:
         task = Table.grid(Column(width=1), Column(ratio=1), padding=(0, 1), expand=True)
         task.add_row(
-            Text("→", style="bold bright_cyan"), Text(plain(request, multiline=True, tabs=True))
+            Text("→", style="bold #74e5dd"), Text(plain(request, multiline=True, tabs=True))
         )
         style = self.get_component_rich_style("execution-log--task")
         self._append(Padding(task, (1, 1), style=style))
@@ -125,38 +129,36 @@ class ExecutionLog(RichLog):
             line.append(event.stage.upper() + "  ", style=_AGENT_COLORS[event.stage])
         if event.level != "info":
             line.append(
-                event.level.upper() + "  ", style="red" if event.level == "error" else "yellow"
+                event.level.upper() + "  ", style="#ff9299" if event.level == "error" else "#ffce80"
             )
-        line.append(plain(event.text[:4096]))
+        line.append(plain(event.text[:4096], multiline=True))
         self._append(line)
 
 
 def status(
-    project: Project,
     state: str,
     attempt: AttemptProgress | None,
     *,
     model_label: str = "",
 ) -> Text:
-    result = Text()
-    result.append(plain(project.name), style="bold bright_cyan")
-    result.append(" | ", style="dim")
-    result.append(plain(project.reference), style="bright_magenta")
-    result.append(" | ", style="dim")
+    result = Text("● ", style="bold")
     active = attempt is not None and state == attempt.stage.title()
     result.append(
         state,
         style=_AGENT_COLORS[attempt.stage]
         if attempt and active
-        else _STATE_COLORS.get(state, "cyan"),
+        else _STATE_COLORS.get(state, "#85dafa"),
     )
-    incoming = f"{attempt.tokens_in:,}" if attempt and attempt.tokens_in is not None else "—"
-    outgoing = f"{attempt.tokens_out:,}" if attempt and attempt.tokens_out is not None else "—"
-    result.append(" | ", style="dim")
-    result.append(f"↑ {incoming}", style="bright_blue")
-    result.append(" | ", style="dim")
-    result.append(f"↓ {outgoing}", style="bright_green")
+    if attempt:
+        incoming = f"{attempt.tokens_in:,}" if attempt.tokens_in is not None else "—"
+        outgoing = f"{attempt.tokens_out:,}" if attempt.tokens_out is not None else "—"
+        result.append(" | ", style="dim")
+        result.append(f"↑ {incoming}", style="#92bfff")
+        result.append(" | ", style="dim")
+        result.append(f"↓ {outgoing}", style="#89e6ae")
+        if active:
+            result.append(f"  ·  Try {attempt.attempt}")
     if model_label:
         result.append(" | ", style="dim")
-        result.append(plain(model_label), style="cyan")
+        result.append(plain(model_label), style="#85dafa")
     return result
