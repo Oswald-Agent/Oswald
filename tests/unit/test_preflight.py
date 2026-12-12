@@ -1,14 +1,27 @@
 """Unit tests for preflight validation of LLM API keys and Docker availability."""
 
+import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from oswald.config import ModelEndpointConfig, Settings, UserModelConfig
+from oswald.core.sandbox.docker_runtime import check_docker_available
 from oswald.core.sandbox.exceptions import SandboxError
 from oswald.core.services.interactive import ExecutionError
 from oswald.core.services.runtime import RuntimeOptions, preflight_check, resolve_agent_configs
+
+_HEALTHY_DOCKER_INFO_JSON = json.dumps(
+    {
+        "OSType": "linux",
+        "CgroupVersion": "2",
+        "MemoryLimit": True,
+        "CpuCfsQuota": True,
+        "PidsLimit": True,
+    }
+)
 
 
 def test_preflight_rejects_placeholder_api_key(
@@ -73,14 +86,14 @@ def test_preflight_rejects_unreachable_docker_daemon(
 def test_preflight_passes_with_key_and_healthy_docker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """preflight_check succeeds when an API key is configured and docker info returns 0."""
+    """preflight_check succeeds when an API key is configured and docker info verifies host."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
     monkeypatch.setattr(
         "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
     )
     monkeypatch.setattr(
         "oswald.core.sandbox.docker_runtime.subprocess.run",
-        lambda *a, **kw: SimpleNamespace(returncode=0, stderr=""),
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=_HEALTHY_DOCKER_INFO_JSON, stderr=""),
     )
 
     settings = Settings()
@@ -111,7 +124,7 @@ def test_preflight_passes_with_user_model_entry_endpoint(
     )
     monkeypatch.setattr(
         "oswald.core.sandbox.docker_runtime.subprocess.run",
-        lambda *a, **kw: SimpleNamespace(returncode=0, stderr=""),
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=_HEALTHY_DOCKER_INFO_JSON, stderr=""),
     )
 
     user_models = UserModelConfig(
@@ -161,23 +174,34 @@ def test_gateway_credentials_follow_role_binding(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "info",
+    [
+        {
+            "OSType": "linux",
+            "CgroupVersion": "2",
+            "MemoryLimit": True,
+            "CpuCfsQuota": True,
+            "PidsLimit": True,
+        },
+        {
+            "OSType": "Linux",
+            "MemoryLimit": True,
+            "CpuCfsQuota": True,
+            "PidsLimit": True,
+        },
+    ],
+)
 def test_preflight_passes_with_supported_linux_cgroup_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    info: dict[str, object],
 ) -> None:
     """preflight_check succeeds when docker info confirms Linux OS and all cgroup limits."""
-    import json
-
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
     monkeypatch.setattr(
         "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
     )
-    info = {
-        "OSType": "linux",
-        "CgroupVersion": "2",
-        "MemoryLimit": True,
-        "CpuCfsQuota": True,
-        "PidsLimit": True,
-    }
     monkeypatch.setattr(
         "oswald.core.sandbox.docker_runtime.subprocess.run",
         lambda *a, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(info), stderr=""),
@@ -201,6 +225,46 @@ def test_preflight_passes_with_supported_linux_cgroup_host(
             {"OSType": "linux", "MemoryLimit": True, "CpuCfsQuota": False, "PidsLimit": False},
             r"CPU quota limits \(--cpus\), PID limits \(--pids-limit\)",
         ),
+        (
+            {"OSType": "linux"},
+            r"MemoryLimit.*CpuCfsQuota.*PidsLimit",
+        ),
+        (
+            {"OSType": "linux", "MemoryLimit": True, "CpuCfsQuota": True},
+            r"PidsLimit",
+        ),
+        (
+            {"OSType": "linux", "MemoryLimit": True, "PidsLimit": True},
+            r"CpuCfsQuota",
+        ),
+        (
+            {"OSType": "linux", "CpuCfsQuota": True, "PidsLimit": True},
+            r"MemoryLimit",
+        ),
+        (
+            {"OSType": "linux", "MemoryLimit": False, "CpuCfsQuota": True},
+            r"PidsLimit.*memory limits",
+        ),
+        (
+            {"OSType": "linux", "MemoryLimit": 1, "CpuCfsQuota": "true", "PidsLimit": None},
+            r"boolean true",
+        ),
+        (
+            {"MemoryLimit": True, "CpuCfsQuota": True, "PidsLimit": True},
+            r"OSType",
+        ),
+        (
+            {"OSType": "", "MemoryLimit": True, "CpuCfsQuota": True, "PidsLimit": True},
+            r"OSType",
+        ),
+        (
+            {"OSType": 123, "MemoryLimit": True, "CpuCfsQuota": True, "PidsLimit": True},
+            r"OSType",
+        ),
+        (
+            {},
+            r"OSType",
+        ),
     ],
 )
 def test_preflight_rejects_unsupported_docker_host_configurations(
@@ -209,9 +273,7 @@ def test_preflight_rejects_unsupported_docker_host_configurations(
     info: dict[str, object],
     expected_match: str,
 ) -> None:
-    """Unsupported Docker OS or disabled cgroup controls yield a clear startup SandboxError."""
-    import json
-
+    """Unsupported, missing, or disabled Docker host capabilities fail closed."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
     monkeypatch.setattr(
         "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
@@ -223,3 +285,62 @@ def test_preflight_rejects_unsupported_docker_host_configurations(
 
     with pytest.raises(SandboxError, match=expected_match):
         preflight_check(Settings(), RuntimeOptions(repo=tmp_path, output=tmp_path / "out"))
+
+
+@pytest.mark.parametrize(
+    ("proc", "expected_match"),
+    [
+        (SimpleNamespace(returncode=0, stderr=""), "empty or unreadable output"),
+        (SimpleNamespace(returncode=0, stdout=None, stderr=""), "empty or unreadable output"),
+        (SimpleNamespace(returncode=0, stdout="", stderr=""), "empty or unreadable output"),
+        (SimpleNamespace(returncode=0, stdout="   \n", stderr=""), "empty or unreadable output"),
+        (SimpleNamespace(returncode=0, stdout="not json at all", stderr=""), "malformed JSON"),
+        (SimpleNamespace(returncode=0, stdout='{"OSType": "linux"', stderr=""), "malformed JSON"),
+        (SimpleNamespace(returncode=0, stdout="[]", stderr=""), "expected a JSON object"),
+        (SimpleNamespace(returncode=0, stdout="null", stderr=""), "expected a JSON object"),
+        (SimpleNamespace(returncode=0, stdout='"linux"', stderr=""), "expected a JSON object"),
+        (SimpleNamespace(returncode=0, stdout="123", stderr=""), "expected a JSON object"),
+    ],
+)
+def test_check_docker_available_rejects_unreadable_or_non_object_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+    proc: SimpleNamespace,
+    expected_match: str,
+) -> None:
+    """check_docker_available fails closed when docker info output cannot be parsed cleanly."""
+    monkeypatch.setattr(
+        "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
+    )
+    monkeypatch.setattr("oswald.core.sandbox.docker_runtime.subprocess.run", lambda *a, **kw: proc)
+
+    with pytest.raises(SandboxError, match=expected_match):
+        check_docker_available()
+
+
+@pytest.mark.parametrize(
+    ("effect", "expected_match"),
+    [
+        (subprocess.TimeoutExpired(cmd=["docker", "info"], timeout=10), "availability"),
+        (OSError("exec format error"), "availability"),
+        (SimpleNamespace(returncode=2, stderr=None), "exit code 2"),
+    ],
+)
+def test_check_docker_available_handles_subprocess_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    effect: BaseException | SimpleNamespace,
+    expected_match: str,
+) -> None:
+    """check_docker_available wraps subprocess timeouts, OS errors, and empty-stderr exits."""
+    monkeypatch.setattr(
+        "oswald.core.sandbox.docker_runtime.shutil.which", lambda _: "/usr/bin/docker"
+    )
+
+    def _run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        if isinstance(effect, BaseException):
+            raise effect
+        return effect
+
+    monkeypatch.setattr("oswald.core.sandbox.docker_runtime.subprocess.run", _run)
+
+    with pytest.raises(SandboxError, match=expected_match):
+        check_docker_available()
