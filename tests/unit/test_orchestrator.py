@@ -175,7 +175,7 @@ async def test_review_checkpoint_resumes_exact_plan(
     repo: Path, tmp_path: Path, folder: bool
 ) -> None:
     if folder:
-        shutil.rmtree(repo / ".git")
+        (repo / ".git").rename(tmp_path / "saved-git-metadata")
     h = Harness(repo, tmp_path / "reports")
     h.pipeline.network_disabled = True
     h.dependencies = [DependencySpec(ecosystem="python", package="urllib3")]

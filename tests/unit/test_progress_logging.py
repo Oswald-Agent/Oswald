@@ -106,7 +106,8 @@ with configure_logging(Path(sys.argv[1]), on_event=lambda event: None):
         assert process.stdin is not None and process.stdout is not None
         process.stdin.write(f"{count}\n".encode())
         await process.stdin.drain()
-        assert await asyncio.wait_for(process.stdout.readline(), timeout=10) == b"ready\n"
+        line = await asyncio.wait_for(process.stdout.readline(), timeout=10)
+        assert line in (b"ready\n", b"ready\r\n")
 
     processes = []
     try:

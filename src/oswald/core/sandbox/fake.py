@@ -125,7 +125,7 @@ class FakeSandboxRuntime:
             start = time.perf_counter()
             workspace = Path(self._config.workspace_path)
             merged_env = {**os.environ, **env} if env is not None else None
-            if self._config.python_setup and cmd[0] == "python3":
+            if cmd[0] == "python" or (self._config.python_setup and cmd[0] == "python3"):
                 cmd = [sys.executable, *cmd[1:]]
             proc: asyncio.subprocess.Process | None = None
             try:
@@ -155,9 +155,15 @@ class FakeSandboxRuntime:
                 if proc is not None:
                     self._active_procs.discard(proc)
 
+            stdout = stdout_b.decode("utf-8", errors="replace")
+            if self._config.python_setup and cmd[-2:] == ["-c", _PROBE] and proc.returncode == 0:
+                # The fake image models Linux, but runs the host interpreter for local tests.
+                probe = json.loads(stdout)
+                probe.update(sys_platform="linux", os_name="posix", platform_system="Linux")
+                stdout = json.dumps(probe)
             return ExecResult(
                 exit_code=proc.returncode if proc.returncode is not None else 0,
-                stdout=stdout_b.decode("utf-8", errors="replace"),
+                stdout=stdout,
                 stderr=stderr_b.decode("utf-8", errors="replace"),
                 duration_seconds=time.perf_counter() - start,
             )

@@ -1119,3 +1119,77 @@ async def test_midstream_429_fallback_maps_to_rate_limit_and_retries(
     assert resp.content == "ok"
     assert attempts == 2
     assert sleep_calls == [1.5]
+
+
+@pytest.mark.parametrize(
+    "model_id", ["Vendor/Mixed:free", "anthropic/example", "openai/example", "plain"]
+)
+async def test_gateway_preserves_wire_model_id(
+    model_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import httpx
+
+    sent = []
+
+    async def capture(
+        self: httpx.AsyncClient, request: httpx.Request, **kwargs: Any
+    ) -> httpx.Response:
+        sent.append(
+            (
+                str(request.url),
+                request.headers["authorization"],
+                json.loads(request.content)["model"],
+            )
+        )
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": model_id,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
+    client = LiteLLMAdapter(
+        api_base="https://gateway.invalid/v1",
+        api_key="gateway-key",
+        provider_api_keys={"OPENAI_API_KEY": "direct-key"},
+        retry_config=RetryConfig(max_retries=0),
+    )
+    request = LLMRequest(
+        model=f"gateway/{model_id}", messages=[Message(role=Role.USER, content="ping")]
+    )
+    await client.complete(request)
+    assert sent == [("https://gateway.invalid/v1/chat/completions", "Bearer gateway-key", model_id)]
+
+
+def test_gateway_endpoint_requires_its_own_credentials() -> None:
+    client = LiteLLMAdapter(
+        api_base="https://gateway.invalid/v1", api_key="gateway-key", gateway_provider="custom"
+    )
+    request = LLMRequest(
+        model="gateway/Org/Model", messages=[Message(role=Role.USER, content="ping")]
+    )
+    with pytest.raises(LLMProviderError, match="Gateway URL and API key"):
+        client._build_litellm_kwargs(
+            request, endpoint_override=ModelEndpoint(api_base="https://other.invalid")
+        )
+    kwargs = client._build_litellm_kwargs(
+        request,
+        endpoint_override=ModelEndpoint(api_base="https://other.invalid", api_key="other-key"),
+    )
+    assert kwargs["model"] == "custom/Org/Model"
+    assert kwargs["api_base"] == "https://other.invalid"
+    assert kwargs["api_key"] == "other-key"

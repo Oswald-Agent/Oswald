@@ -108,18 +108,19 @@ def resolve_agent_configs(
             entry = entries_by_id.get(entry_id)
         if entry is not None:
             model = entry.model
-        elif user_models and role in user_models.agent_models:
-            model = user_models.agent_models[role]
-            entry_id = None
-            entry = _first_entry_for_model(user_models, model)
         else:
             model = getattr(settings, f"{role}_model")
+            if user_models:
+                model = user_models.agent_models.get(role, model)
             entry_id = None
-            entry = _first_entry_for_model(user_models, model)
 
+        profile = resolve_provider_profile(model)
+        # A gateway ID can exist on several hosts. Only an explicit role binding
+        # can select a saved endpoint for that ID.
+        if entry is None and not profile.gateway_url_env:
+            entry = _first_entry_for_model(user_models, model)
         api_key = entry.api_key.strip() if entry and entry.api_key else None
         api_base = entry.base_url.strip() if entry and entry.base_url else None
-        profile = resolve_provider_profile(model)
         provider_key = (
             (env_keys.get(profile.api_key_env) or os.getenv(profile.api_key_env))
             if profile.api_key_env
@@ -133,6 +134,16 @@ def resolve_agent_configs(
             or (provider_key and provider_key.strip())
             or default_key_set
         )
+        if profile.gateway_url_env:
+            key = (
+                provider_key
+                if profile.api_key_env
+                else (settings.llm_provider_key if default_key_set else None)
+            )
+            gateway_url, gateway_key = profile.gateway_endpoint(
+                settings.gateway_urls(), key, api_base, api_key
+            )
+            configured = bool(gateway_key and gateway_url and model.partition("/")[2].strip())
         resolved[role] = ResolvedAgentConfig(
             role=role,
             entry_id=entry.id if entry and entry_id == entry.id else None,
@@ -153,6 +164,16 @@ def preflight_check(
 ) -> None:
     """Validate LLM credentials and Docker daemon availability before running any agent."""
     resolved = resolve_agent_configs(settings, options.user_models)
+    if check_llm:
+        for cfg in resolved.values():
+            if cfg.role == "planner" and (options.plan or options.planner):
+                continue
+            profile = resolve_provider_profile(cfg.model)
+            if profile.gateway_url_env and not cfg.configured:
+                raise ExecutionError(
+                    f"Configure a model ID, URL and key for {cfg.role} via /model or "
+                    f"{profile.gateway_url_env} and {profile.api_key_env or 'LLM_PROVIDER_KEY'}."
+                )
     models = tuple(cfg.model for cfg in resolved.values())
     has_entry_endpoint = any(bool(cfg.api_key or cfg.api_base) for cfg in resolved.values())
     uses_local_model = (
@@ -185,14 +206,6 @@ def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
     settings = options.settings or Settings()
     user_models = options.user_models
     resolved = resolve_agent_configs(settings, user_models)
-    model_endpoints: dict[str, ModelEndpoint] = {}
-    if user_models is not None:
-        for entry in user_models.entries:
-            if entry.model not in model_endpoints and (entry.api_key or entry.base_url):
-                model_endpoints[entry.model] = ModelEndpoint(
-                    api_key=entry.api_key,
-                    api_base=entry.base_url,
-                )
 
     check_llm = isinstance(LiteLLMAdapter, type)
     check_docker = isinstance(DockerSandboxRuntime, type)
@@ -208,7 +221,8 @@ def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
         enable_thinking=settings.llm_enable_thinking,
         default_max_tokens=settings.llm_max_tokens,
         provider_api_keys=settings.provider_api_keys(),
-        model_endpoints=model_endpoints,
+        gateway_urls=settings.gateway_urls(),
+        gateway_provider=settings.llm_gateway_provider,
         retry_config=RetryConfig(max_retries=settings.llm_max_retries),
     )
 

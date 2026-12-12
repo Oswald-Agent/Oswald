@@ -130,10 +130,17 @@ default.
 Create `.env` in your working directory (or export the corresponding environment variables)
 with your provider API key (`LLM_PROVIDER_KEY`, or a provider-specific key such as
 `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`,
-`GROQ_API_KEY`, `NVIDIA_API_KEY`, or `SUBQ_API_KEY`), `PLANNER_MODEL`, `CODER_MODEL`,
+`GROQ_API_KEY`, `NVIDIA_API_KEY`, `SUBQ_API_KEY`, or `EXPLABS_API_KEY`), `PLANNER_MODEL`, `CODER_MODEL`,
 `TESTER_MODEL`, and `REVIEWER_MODEL`. Use supported LiteLLM model identifiers (and set
 `LLM_BASE_URL` if using a custom endpoint or proxy). A Git worktree does not
 automatically inherit another checkout's ignored `.env`.
+
+For a gateway, set `LLM_BASE_URL`, `LLM_PROVIDER_KEY`, and
+`DEFAULT_MODEL=gateway/<exact-model-id>`. Role-specific model variables override
+the default, and saved role assignments take precedence. The optional
+`experiential/` route uses `EXPLABS_BASE_URL` and `EXPLABS_API_KEY`.
+See [endpoint and model selection](../README.md#choose-an-endpoint-and-model)
+for transport settings and multiple endpoints.
 
 The following Bash example creates a separate demo repository and runs the two-step
 headless approval flow (or pass `--auto-approve` to execute immediately when no

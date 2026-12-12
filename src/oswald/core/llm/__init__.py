@@ -48,6 +48,8 @@ def create_llm_client(
         enable_thinking=settings.llm_enable_thinking,
         default_max_tokens=settings.llm_max_tokens,
         provider_api_keys=settings.provider_api_keys(),
+        gateway_urls=settings.gateway_urls(),
+        gateway_provider=settings.llm_gateway_provider,
         use_profile_timeout="llm_timeout_seconds" not in settings.model_fields_set,
         use_profile_interval="llm_min_request_interval_seconds" not in settings.model_fields_set,
         retry_config=RetryConfig(max_retries=settings.llm_max_retries),

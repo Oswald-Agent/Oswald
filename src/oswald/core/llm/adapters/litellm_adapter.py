@@ -19,6 +19,7 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 import structlog
 
+from oswald.config import DEFAULT_GATEWAY_PROVIDER
 from oswald.core.llm.adapters.providers import resolve_provider_profile
 from oswald.core.llm.exceptions import (
     LLMProviderError,
@@ -183,6 +184,8 @@ class LiteLLMAdapter:
         enable_thinking: bool | None = None,
         default_max_tokens: int | None = None,
         provider_api_keys: dict[str, str] | None = None,
+        gateway_urls: dict[str, str] | None = None,
+        gateway_provider: str = DEFAULT_GATEWAY_PROVIDER,
         model_endpoints: dict[str, ModelEndpoint] | None = None,
         use_profile_timeout: bool = False,
         use_profile_interval: bool = False,
@@ -221,6 +224,10 @@ class LiteLLMAdapter:
         self._last_request_started_by_provider: dict[str, float] = {}
         self._api_key = api_key
         self._api_base = api_base
+        self._gateway_provider = gateway_provider
+        self._gateway_urls = dict(gateway_urls or {})
+        if api_base:
+            self._gateway_urls["LLM_BASE_URL"] = api_base
         self._retry_config = retry_config or RetryConfig()
         self._run_id = run_id
         self._fixed_temp_models: dict[str, float] = {}
@@ -445,8 +452,18 @@ class LiteLLMAdapter:
             else None
         )
         effective_base = endpoint_base or self._api_base
-        if endpoint_key:
-            api_key: str | None = endpoint_key
+        api_key: str | None
+        if profile.gateway_url_env:
+            effective_base, api_key = profile.gateway_endpoint(
+                self._gateway_urls,
+                provider_key if profile.api_key_env else self._api_key,
+                endpoint_base,
+                endpoint_key,
+            )
+            if not effective_base or not api_key or api_key == _DEFAULT_PLACEHOLDER_KEY:
+                raise LLMProviderError("Gateway URL and API key are required", model=request.model)
+        elif endpoint_key:
+            api_key = endpoint_key
         elif provider_key:
             api_key = provider_key
         elif effective_base and self._api_key == _DEFAULT_PLACEHOLDER_KEY:
@@ -468,6 +485,14 @@ class LiteLLMAdapter:
             "num_retries": 0,
             "drop_params": True,
         }
+        if profile.gateway_url_env:
+            # Strip only the routing namespace. Gateway model IDs can contain slashes.
+            model_id = request.model.partition("/")[2].strip()
+            if not model_id:
+                raise LLMProviderError("Missing gateway model ID", model=request.model)
+            # LiteLLM consumes one protocol prefix. Always prepend it, even when
+            # the gateway ID itself begins with the same namespace.
+            kwargs["model"] = f"{self._gateway_provider}/{model_id}"
         if api_key is not None:
             kwargs["api_key"] = api_key
 

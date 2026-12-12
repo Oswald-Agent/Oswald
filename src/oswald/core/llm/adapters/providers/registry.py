@@ -5,6 +5,8 @@ from __future__ import annotations
 from oswald.core.llm.adapters.providers.anthropic import ANTHROPIC_PROFILE
 from oswald.core.llm.adapters.providers.base import ProviderProfile
 from oswald.core.llm.adapters.providers.deepseek import DEEPSEEK_PROFILE
+from oswald.core.llm.adapters.providers.experiential import EXPERIENTIAL_PROFILE
+from oswald.core.llm.adapters.providers.gateway import GATEWAY_PROFILE
 from oswald.core.llm.adapters.providers.gemini import GEMINI_PROFILE
 from oswald.core.llm.adapters.providers.groq import GROQ_PROFILE
 from oswald.core.llm.adapters.providers.nvidia import NVIDIA_PROFILE
@@ -27,6 +29,8 @@ _PROVIDER_PROFILES: list[ProviderProfile] = [
     SUBQ_PROFILE,
     NVIDIA_PROFILE,
     DEEPSEEK_PROFILE,
+    EXPERIENTIAL_PROFILE,
+    GATEWAY_PROFILE,
     OPENAI_PROFILE,
     ANTHROPIC_PROFILE,
     GEMINI_PROFILE,

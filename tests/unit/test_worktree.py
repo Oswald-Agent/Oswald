@@ -644,3 +644,13 @@ async def test_get_diff_rejects_unmerged_index_conflict(
         await manager.get_diff("task-unmerged")
 
     await manager.remove_worktree("task-unmerged")
+
+
+async def test_diff_inventory_uses_rename_destination(manager: WorktreeManager) -> None:
+    ctx = await manager.create_worktree("rename")
+    assert not (await manager.get_diff("rename")).files_changed
+    destination = "new name ü.md"
+    (ctx.worktree_path / "README.md").rename(ctx.worktree_path / destination)
+    diff = await manager.get_diff("rename")
+    assert diff.files_changed == [destination]
+    assert "rename to" in diff.diff

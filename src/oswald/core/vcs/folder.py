@@ -71,8 +71,9 @@ async def folder_paths(source: Path, output: Path) -> tuple[tuple[str, bool], ..
 
 def _open_source(source: Path, relative: Path, stack: ExitStack) -> int:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
-        directory_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    directory = getattr(os, "O_DIRECTORY", None)
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and directory is not None:
+        directory_flags = os.O_RDONLY | os.O_NOFOLLOW | directory
         parent_fd = os.open(source, directory_flags)
         stack.callback(os.close, parent_fd)
         for part in relative.parts[:-1]:

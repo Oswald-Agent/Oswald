@@ -23,6 +23,21 @@ class ProviderProfile:
     api_key_env: str | None = None
     fixed_temperature: float | None = None
     fixed_temperature_prefixes: tuple[str, ...] = ()
+    gateway_url_env: str | None = None
+
+    def gateway_endpoint(
+        self,
+        urls: dict[str, str],
+        key: str | None,
+        entry_url: str | None,
+        entry_key: str | None,
+    ) -> tuple[str, str]:
+        """Never forward a configured gateway key to a different saved endpoint."""
+        url = urls.get(self.gateway_url_env or "", "").strip().rstrip("/")
+        override = (entry_url or "").strip().rstrip("/")
+        if override and override != url:
+            return override, (entry_key or "").strip()
+        return url, (entry_key or key or "").strip()
 
     def matches(self, model: str) -> bool:
         """Return True if this profile applies to the given LiteLLM model identifier."""
