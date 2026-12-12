@@ -1,0 +1,8 @@
+PASS launch installed CLI
+PASS local folder discovery
+PASS command menu
+PASS help transcript
+PASS resize 42x13
+PASS saved run picker
+PASS return from picker
+PASS Ctrl+Q exited with status 0

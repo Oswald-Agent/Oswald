@@ -5,10 +5,11 @@ from collections.abc import Coroutine
 from typing import Any, ClassVar
 
 from rich.text import Text
-from textual import on, work
+from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.theme import Theme
 from textual.widgets import Button, Label
 
 from oswald.cli.tui.clarification import Draft, QuestionPanel
@@ -52,6 +53,22 @@ class OswaldApp(App[None]):
 
     def __init__(self, execution: InteractiveExecution) -> None:
         super().__init__()
+        self.register_theme(
+            Theme(
+                name="oswald",
+                primary="#638bec",
+                accent="#77e3d4",
+                background="#10141d",
+                surface="#151b26",
+                panel="#222c3e",
+                foreground="#f2f5ff",
+                warning="#ffce80",
+                error="#ff9299",
+            )
+        )
+        self.theme = "oswald"
+        self.heading = Label(id="heading")
+        self.welcome = Label(id="welcome")
         self.execution = execution
         self.composer = Composer()
         self.log_view = ExecutionLog()
@@ -72,7 +89,8 @@ class OswaldApp(App[None]):
         self._review_actions.display = False
 
     def compose(self) -> ComposeResult:
-        yield Label("Oswald", id="heading")
+        yield self.heading
+        yield self.welcome
         yield self.log_view
         yield self._review_actions
         with Vertical(id="input-area"):
@@ -81,6 +99,10 @@ class OswaldApp(App[None]):
         yield self.status_line
 
     def on_mount(self) -> None:
+        self.watch(self.log_view, "empty", self._refresh_workspace)
+        self.watch(self.log_view, "has_focus", self._refresh_hints)
+        self.watch(self.composer, "suggesting", self._refresh_hints)
+        self.watch(self.composer, "drafting", self._refresh_workspace)
         self._refresh_status()
         self.composer.prompt.focus()
         self._load_workspace()
@@ -131,25 +153,84 @@ class OswaldApp(App[None]):
         )
         return base if view.providers_ready else f"{base} !"
 
-    def _refresh_status(self) -> None:
-        self.status_line.update(
-            status(self.project, self.state, self.attempt, model_label=self._model_label())
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 56, "narrow")
+        self.set_class(event.size.height < 18, "short")
+        self.call_after_refresh(self._refresh_status)
+
+    def _refresh_workspace(self) -> None:
+        heading = Text("◆ Oswald", style="bold #77e3d4")
+        heading.append("  /  " + plain(self.project.name), style="bold #f2f5ff")
+        heading.append("  ·  " + plain(self.project.reference), style="#c3ceec")
+        self.heading.update(heading)
+        self.welcome.display = (
+            self.log_view.empty
+            and self.size.height >= 18
+            and self.size.width >= 36
+            and not self._model_panel
+            and not self._panel
+            and not self.composer.drafting
+            and not self._reviews
+            and not self._execution_task
         )
+        if self.welcome.display:
+            ready = self._model_view is None or self._model_view.providers_ready
+            intro = Text(
+                "What should we work on?" if ready else "Set up a model to start", style="bold"
+            )
+            intro.append("\n\n/model   ", style="bold #77e3d4")
+            intro.append("Models and API keys")
+            intro.append("\n/resume  ", style="bold #77e3d4")
+            intro.append("Continue a saved run")
+            intro.append("\n/help    ", style="bold #77e3d4")
+            intro.append("Commands and shortcuts")
+            self.welcome.update(intro)
+
+    def _refresh_status(self) -> None:
+        self._refresh_workspace()
+        model = "" if self.size.width < 56 and self.attempt else self._model_label()
+        self.status_line.update(status(self.state, self.attempt, model_label=model))
         self._review_actions.disabled = (
             self._execution_task is not None
             or self._panel is not None
             or self._model_panel is not None
         )
+        self._refresh_hints()
+
+    def _refresh_hints(self) -> None:
+        narrow = self.size.width < 56
         if self._confirm_discard:
-            hint = "Ctrl+Q again to discard draft answers and exit"
+            hint = (
+                "^Q again to discard draft answers"
+                if narrow
+                else "Ctrl+Q again to discard draft answers and exit"
+            )
+        elif self.log_view.has_focus:
+            hint = "PgUp/PgDn · End Latest"
+            hint += " · ^C Stop" if self._execution_task else " · ^L Back"
         elif self._execution_task is not None:
-            hint = "Ctrl+C Cancel · Ctrl+Q Cancel and exit · Ctrl+L Log"
+            hint = (
+                "^C Cancel · ^L Log · ^Q Exit"
+                if narrow
+                else "Ctrl+C Cancel · Ctrl+L Log · Ctrl+Q Cancel and exit"
+            )
         elif self._model_panel is not None:
-            hint = "↑↓ Model · ←→ Agent · Enter Assign · A Add · E Edit · D Del · Esc Done"
+            if self._model_panel.form_container.display:
+                hint = "Tab Next · Esc Back"
+            elif self.size.width < 74:
+                hint = "←→ Agent · A Add · E Edit · Esc"
+            else:
+                hint = "↑↓ Model · ←→ Agent · Enter Assign · A Add · E Edit · D Del · Esc Done"
         elif self._panel is not None:
-            hint = "Tab Move between controls · Ctrl+L Log · Ctrl+Q Exit"
+            hint = "Tab Move · ^L Log · ^Q Exit"
+        elif self.composer.suggesting:
+            hint = "↑↓ Move · Tab Select · Esc Close"
+        elif narrow:
+            hint = "Enter Send · / Menu · @ Path · ^Q"
+        elif self.size.width < 82:
+            hint = "Enter Send · @ Paths · / Menu · ^M Models · ^L Log"
         else:
-            hint = "Enter Send · @ Paths · / Cmds · ^M Models · ^L Log · ^Q Exit"
+            hint = "Enter Send · Shift+Enter New line · @ Paths · / Menu · Ctrl+L Log · Ctrl+Q Exit"
         self.hints.update(hint)
 
     def _progress(self, event: Project | AttemptProgress | LogEvent) -> None:
@@ -234,6 +315,10 @@ class OswaldApp(App[None]):
         await self.query_one("#input-area", Vertical).mount(self._model_panel)
         self._refresh_status()
 
+    @on(ModelPanel.ModeChanged)
+    def _model_mode_changed(self) -> None:
+        self._refresh_hints()
+
     @on(ModelPanel.Closed)
     async def _close_model_panel(self, event: ModelPanel.Closed) -> None:
         self._model_view = event.view
@@ -273,6 +358,7 @@ class OswaldApp(App[None]):
         approving_plan: bool = False,
     ) -> None:
         self.state, self.attempt = "Starting", None
+        self.composer.display = False
         self.composer.prompt.disabled = True
         self.composer.suggestions.display = False
         self._execution_task = asyncio.create_task(operation)
@@ -309,6 +395,7 @@ class OswaldApp(App[None]):
             await self._show_outcome(outcome)
         finally:
             self._execution_task = None
+            self.composer.display = self._panel is None
             self.composer.prompt.disabled = False
             if self._exit_when_done:
                 self.exit()
@@ -466,7 +553,13 @@ class OswaldApp(App[None]):
     def action_focus_log(self) -> None:
         if isinstance(self.screen, RunPicker):
             return
-        self.log_view.focus()
+        if self.log_view.has_focus and self._execution_task is None:
+            if self._model_panel or self._panel:
+                self.screen.focus_next()
+            else:
+                self.composer.prompt.focus()
+        else:
+            self.log_view.focus()
 
     def action_cancel_run(self) -> None:
         if (

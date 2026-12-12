@@ -35,7 +35,10 @@ Screen {
 }
 
 #suggestions {
-    max-height: 5;
+    max-height: 6;
+    margin: 0 1;
+    background: $panel;
+    scrollbar-size: 1 1;
     padding: 0 1;
     border: none;
 }
@@ -70,16 +73,12 @@ Screen {
     padding: 0 1;
 }
 
-#hints {
-    color: $text-muted;
-}
-
 #status {
     dock: bottom;
     height: 1;
     text-wrap: nowrap;
     text-overflow: ellipsis;
-    background: $boost;
+    background: $panel;
 }
 
 #questions {
@@ -470,4 +469,111 @@ PlanReviewScreen {
 
 #model-feedback.error {
     color: $error;
+}
+
+#heading, #hints {
+    height: 1;
+    width: 100%;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#heading {
+    background: $panel;
+}
+
+#welcome {
+    height: auto;
+    margin: 2 2 0 2;
+    padding-left: 2;
+    border-left: thick $accent;
+}
+
+#hints, #model-agent-summary, .model-field-label, #model-feedback {
+    color: #c3ceec;
+}
+
+#task-input, #answer {
+    background: $panel;
+}
+
+#task-input .text-area--placeholder, #answer .text-area--placeholder {
+    color: #c3ceec;
+}
+
+.short #suggestions, .short #question-scroll {
+    max-height: 3;
+}
+
+.short #model-panel {
+    max-height: 65vh;
+    scrollbar-size: 1 1;
+}
+
+.short #model-form {
+    max-height: 3;
+}
+
+.narrow .model-target {
+    padding: 0;
+    margin: 0 1 0 0;
+}
+
+.narrow #model-role-checks {
+    layout: grid;
+    grid-size: 2 2;
+    grid-rows: 1 1;
+    height: 2;
+}
+
+.short #review-results {
+    max-height: 2;
+}
+
+.short #run-picker, .short #plan-dialog {
+    height: 100%;
+}
+
+.short #all-projects {
+    height: 1;
+    border: none;
+    padding: 0;
+}
+
+.short #plan-body, .short #plan-editor {
+    margin: 0;
+}
+
+.short #plan-actions, .short #plan-confirm-actions, .short #plan-edit-actions,
+.short #plan-actions Button, .short #plan-confirm-actions Button, .short #plan-edit-actions Button {
+    height: 1;
+    border: none;
+}
+
+.narrow #review-repository {
+    max-height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+.narrow ReviewScreen #hints {
+    height: auto;
+    text-wrap: wrap;
+}
+
+.narrow #model-agent-summary {
+    display: none;
+}
+
+.narrow #review-file-pane {
+    width: 36%;
+}
+
+.narrow #review-diff-pane {
+    width: 1fr;
+}
+
+.narrow #plan-dialog {
+    width: 100%;
+    padding: 0;
 }

@@ -7,7 +7,7 @@ from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.events import Key
+from textual.events import Key, Resize
 from textual.message import Message
 from textual.widgets import Button, Checkbox, Input, Label, OptionList
 from textual.widgets.option_list import Option
@@ -55,6 +55,9 @@ class ModelPanel(Vertical):
         Binding("4", "select_target('tester')", show=False),
         Binding("5", "select_target('reviewer')", show=False),
     ]
+
+    class ModeChanged(Message):
+        pass
 
     class Closed(Message):
         def __init__(self, view: ModelConfigView) -> None:
@@ -188,14 +191,28 @@ class ModelPanel(Vertical):
     def _sync_view(self) -> None:
         self.status_badge.update("ready" if self.view.providers_ready else "no provider")
 
+        self._target_labels(self.size.width)
+        self._refresh_options()
+
+    def on_resize(self, event: Resize) -> None:
+        self._target_labels(event.size.width)
+
+    def _target_labels(self, width: int) -> None:
         agents_by_role = {agent.role: agent for agent in self.view.agents}
         for target, title in _AGENT_TARGETS:
+            if width < 48:
+                title = {
+                    "planner": "Plan",
+                    "coder": "Code",
+                    "tester": "Test",
+                    "reviewer": "Review",
+                }.get(target, title)
             btn = self.agent_buttons[target]
             btn.variant = "primary" if target == self.target else "default"
             if target == "all":
-                btn.label = title if self.view.providers_ready else f"{title} !"
+                btn.label = title if self.view.providers_ready else f"{title}!"
             else:
-                btn.label = title if agents_by_role[target].configured else f"{title} !"
+                btn.label = title if agents_by_role[target].configured else f"{title}!"
 
         if self.target == "all":
             configured = [
@@ -211,8 +228,6 @@ class ModelPanel(Vertical):
                 summary = f"{agent.role.title()}: {agent.model} ({state_text})"
         self.agent_summary.update(plain(summary))
 
-        self._refresh_options()
-
     def _refresh_options(self) -> None:
         previous = self.options.highlighted
         self._visible_entries = list(self.view.entries)
@@ -227,7 +242,7 @@ class ModelPanel(Vertical):
                 parts.append(plain(entry.base_url))
             line = Text(parts[0])
             if len(parts) > 1:
-                line.append(" · " + " · ".join(parts[1:]), style="dim")
+                line.append(" · " + " · ".join(parts[1:]))
             options.append(Option(line))
 
         has_entries = bool(options)
@@ -264,6 +279,7 @@ class ModelPanel(Vertical):
     def _show_browse(self) -> None:
         self.form_container.display = False
         self.browse_box.display = True
+        self.post_message(self.ModeChanged())
         self._update_entry_buttons()
         self._focus_browse_default()
 
@@ -271,6 +287,7 @@ class ModelPanel(Vertical):
         self._editing_id = entry.id if entry is not None else None
         self.browse_box.display = False
         self.form_container.display = True
+        self.post_message(self.ModeChanged())
 
         if entry is not None:
             self.label_input.value = entry.label if entry.label != entry.model else ""

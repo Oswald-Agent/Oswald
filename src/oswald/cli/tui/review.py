@@ -9,6 +9,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Resize
 from textual.screen import ModalScreen
 from textual.widgets import Button, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
@@ -97,15 +98,22 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
                     yield self.reject_button
                     yield self.reset_button
         yield self.counts
-        yield Label("Accepted changes will be applied to the working tree, unstaged.")
+        yield Label("Applies unstaged to the workspace.")
         yield self.error_scroll
         with Horizontal(classes="review-actions"):
             yield self.back_button
             yield self.apply_button
         yield Label(
-            "Ctrl+H Files · Ctrl+L Diff · N/P Hunk · A/R/U Decide · Shift+A/R Rest · Esc Back",
+            "^H Files · ^L Diff · N/P Hunk · A/R/U Decide · Shift+A/R Rest · Esc Back",
             id="hints",
         )
+
+    def on_resize(self, event: Resize) -> None:
+        compact = event.size.width < 58
+        self.accept_button.label = "Accept" if compact else "A Accept"
+        self.reject_button.label = "Reject" if compact else "R Reject"
+        self.reset_button.label = "Reset" if compact else "U Reset"
+        self._refresh_controls()
 
     def on_mount(self) -> None:
         self.error_scroll.display = False
@@ -162,7 +170,9 @@ class ReviewScreen(ModalScreen[tuple[int, int] | None]):
         elif not pending and not accepted:
             label = "Finish review"
         else:
-            label = f"Apply accepted ({accepted})"
+            label = (
+                f"Apply ({accepted})" if self.size.width < 46 else f"Apply accepted ({accepted})"
+            )
         self.apply_button.label = label
         self.apply_button.disabled = self.busy or bool(pending)
         for button in (self.back_button, self.accept_button, self.reject_button, self.reset_button):

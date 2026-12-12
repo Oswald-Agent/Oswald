@@ -132,7 +132,8 @@ async def test_folder_launch_and_path_completion(
     app = OswaldApp(execution)
     async with app.run_test() as pilot:
         await app.workers.wait_for_complete()
-        assert "Folder" in str(app.status_line.content)
+        assert "demo" in str(app.heading.content)
+        assert "Folder" in str(app.heading.content)
         assert not app.log_view.lines
         (root / "new.py").touch()
         await pilot.press("at", "n", "e", "w")

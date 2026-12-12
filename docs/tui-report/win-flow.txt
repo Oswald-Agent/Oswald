@@ -1,0 +1,69 @@
+FsFFFFsFFF                                                               [100%]
+================================== FAILURES ===================================
+____ test_real_agents_complete_and_correct[first-attempt-cli-fake-runtime] ____
+tests\integration\test_orchestrator_flow.py:388: in test_real_agents_complete_and_correct
+    assert printed["status"] == "SUCCEEDED"
+E   AssertionError: assert 'FAILED' == 'SUCCEEDED'
+E
+E     - SUCCEEDED
+E     + FAILED
+_ test_real_agents_complete_and_correct[first-attempt-interactive-clarification] _
+tests\integration\test_orchestrator_flow.py:358: in test_real_agents_complete_and_correct
+    assert final.state == "Succeeded" and final.report == initial.report
+E   AssertionError: assert ('Failed' == 'Succeeded'
+E
+E     - Succeeded
+E     + Failed)
+_______ test_real_agents_complete_and_correct[first-attempt-cli-folder] _______
+tests\integration\test_orchestrator_flow.py:388: in test_real_agents_complete_and_correct
+    assert printed["status"] == "SUCCEEDED"
+E   AssertionError: assert 'FAILED' == 'SUCCEEDED'
+E
+E     - SUCCEEDED
+E     + FAILED
+___ test_real_agents_complete_and_correct[first-attempt-interactive-folder] ___
+tests\integration\test_orchestrator_flow.py:358: in test_real_agents_complete_and_correct
+    assert final.state == "Succeeded" and final.report == initial.report
+E   AssertionError: assert ('Failed' == 'Succeeded'
+E
+E     - Succeeded
+E     + Failed)
+_____ test_real_agents_complete_and_correct[correction-cli-fake-runtime] ______
+tests\integration\test_orchestrator_flow.py:388: in test_real_agents_complete_and_correct
+    assert printed["status"] == "SUCCEEDED"
+E   AssertionError: assert 'FAILED' == 'SUCCEEDED'
+E
+E     - SUCCEEDED
+E     + FAILED
+_ test_real_agents_complete_and_correct[correction-interactive-clarification] _
+tests\integration\test_orchestrator_flow.py:358: in test_real_agents_complete_and_correct
+    assert final.state == "Succeeded" and final.report == initial.report
+E   AssertionError: assert ('Failed' == 'Succeeded'
+E
+E     - Succeeded
+E     + Failed)
+________ test_real_agents_complete_and_correct[correction-cli-folder] _________
+tests\integration\test_orchestrator_flow.py:388: in test_real_agents_complete_and_correct
+    assert printed["status"] == "SUCCEEDED"
+E   AssertionError: assert 'FAILED' == 'SUCCEEDED'
+E
+E     - SUCCEEDED
+E     + FAILED
+____ test_real_agents_complete_and_correct[correction-interactive-folder] _____
+tests\integration\test_orchestrator_flow.py:358: in test_real_agents_complete_and_correct
+    assert final.state == "Succeeded" and final.report == initial.report
+E   AssertionError: assert ('Failed' == 'Succeeded'
+E
+E     - Succeeded
+E     + Failed)
+=========================== short test summary info ===========================
+SKIPPED [2] tests\integration\test_orchestrator_flow.py:97: Docker daemon is unavailable
+FAILED tests/integration/test_orchestrator_flow.py::test_real_agents_complete_and_correct[first-attempt-cli-fake-runtime]
+FAILED tests/integration/test_orchestrator_flow.py::test_real_agents_complete_and_correct[first-attempt-interactive-clarification]
+FAILED tests/integration/test_orchestrator_flow.py::test_real_agents_complete_and_correct[first-attempt-cli-folder]
+FAILED tests/integration/test_orchestrator_flow.py::test_real_agents_complete_and_correct[first-attempt-interactive-folder]
+FAILED tests/integration/test_orchestrator_flow.py::test_real_agents_complete_and_correct[correction-cli-fake-runtime]
+FAILED tests/integration/test_orchestrator_flow.py::test_real_agents_complete_and_correct[correction-interactive-clarification]
+FAILED tests/integration/test_orchestrator_flow.py::test_real_agents_complete_and_correct[correction-cli-folder]
+FAILED tests/integration/test_orchestrator_flow.py::test_real_agents_complete_and_correct[correction-interactive-folder]
+8 failed, 2 skipped in 25.18s
