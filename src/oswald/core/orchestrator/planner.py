@@ -10,8 +10,24 @@ from oswald.core.artifacts.models import PlanSpec
 from oswald.core.codeindex.indexer import DEFAULT_EXCLUDE_DIRS, CodeIndexer
 from oswald.core.codeindex.storage import SQLiteSymbolIndex
 from oswald.core.orchestrator.pipeline import PlannerInput
+from oswald.core.tools.coder.read import MAX_TOOL_OUTPUT_BYTES
 
 _MAX_LISTED_FALLBACK_FILES = 50
+_OUTLINE_OMISSION = (
+    "\n... (remaining outline omitted; use read_symbol, search_code, or list_files.)"
+)
+
+
+def _limit_workspace_outline(outline: str) -> str:
+    """Keep the entire Planner outline, including its omission note, within the byte budget."""
+    encoded = outline.encode("utf-8", errors="replace")
+    if len(encoded) <= MAX_TOOL_OUTPUT_BYTES:
+        return outline
+
+    limit = MAX_TOOL_OUTPUT_BYTES - len(_OUTLINE_OMISSION.encode("utf-8"))
+    preview = encoded[:limit].decode("utf-8", errors="ignore")
+    complete_lines, _, _ = preview.rpartition("\n")
+    return (complete_lines or preview).rstrip() + _OUTLINE_OMISSION
 
 
 def _build_workspace_skeleton(workspace_root: Path, indexer: CodeIndexer | None = None) -> str:
@@ -30,12 +46,12 @@ def _build_workspace_skeleton(workspace_root: Path, indexer: CodeIndexer | None 
     active_indexer.scan_and_update()
     skeleton = active_indexer.get_skeleton()
     if skeleton:
-        return skeleton
+        return _limit_workspace_outline(skeleton)
 
     listed = "\n".join(files[:_MAX_LISTED_FALLBACK_FILES])
     if len(files) > _MAX_LISTED_FALLBACK_FILES:
         listed += f"\n... ({len(files) - _MAX_LISTED_FALLBACK_FILES} more files)"
-    return f"Workspace files (no indexed code symbols):\n{listed}"
+    return _limit_workspace_outline(f"Workspace files (no indexed code symbols):\n{listed}")
 
 
 class PlannerAdapter:

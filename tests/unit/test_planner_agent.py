@@ -10,6 +10,9 @@ import pytest
 from oswald.core.agents.coder import CoderAgent, CoderInput, InMemoryEventSink
 from oswald.core.agents.planner import PlannerAgent, PlannerInput
 from oswald.core.artifacts.models import PlanSpec
+from oswald.core.codeindex.indexer import CodeIndexer, compute_sha256
+from oswald.core.codeindex.storage import SQLiteSymbolIndex
+from oswald.core.codeindex.types import FileRecord, Symbol, SymbolKind
 from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.llm.types import (
     LLMResponse,
@@ -19,6 +22,7 @@ from oswald.core.llm.types import (
 )
 from oswald.core.sandbox import SandboxConfig
 from oswald.core.sandbox.fake import FakeSandboxRuntime
+from oswald.core.tools.coder.read import MAX_TOOL_OUTPUT_BYTES
 from oswald.core.vcs.workspace import FakeWorkspaceDiff
 
 
@@ -505,3 +509,78 @@ async def test_planner_adapter_populates_skeleton_and_empty_state(tmp_path: Path
     user_msg = llm_pop.requests[0].messages[1].content
     assert "hello.py" in user_msg
     assert "def greet" in user_msg
+
+
+@pytest.mark.parametrize(
+    ("file_count", "symbols_per_file", "truncated"),
+    [(1, 2, False), (1, 300, True), (25, 12, True)],
+    ids=["small", "one-oversized-file", "many-files"],
+)
+async def test_planner_adapter_bounds_initial_outline_and_keeps_symbol_reads(
+    tmp_path: Path, file_count: int, symbols_per_file: int, truncated: bool
+) -> None:
+    from oswald.core.orchestrator.pipeline import PlannerInput as OrchestratorPlannerInput
+    from oswald.core.orchestrator.planner import PlannerAdapter
+
+    store = SQLiteSymbolIndex(tmp_path / "index.db")
+    indexer = CodeIndexer(tmp_path, store=store)
+    for file_number in range(file_count):
+        names = [f"indexed_{number:03d}" for number in range(symbols_per_file)]
+        if file_number == file_count - 1:
+            names.append("tail_definition")
+
+        file_path = f"module_{file_number:02d}.py"
+        source = "".join(f"def {name}():\n    return 'still accessible'\n\n" for name in names)
+        (tmp_path / file_path).write_text(source, encoding="utf-8")
+        store.index_file(
+            FileRecord(path=file_path, content_hash=compute_sha256(source), last_indexed_at=""),
+            [
+                Symbol(
+                    name=name,
+                    qualified_name=name,
+                    kind=SymbolKind.FUNCTION,
+                    signature=f"def {name}()",
+                    docstring_first_line="Résumé de la fonction.",
+                    start_line=3 * position + 1,
+                    end_line=3 * position + 2,
+                    file_path=file_path,
+                )
+                for position, name in enumerate(names)
+            ],
+        )
+
+    llm = FakeLLMClient()
+    llm.enqueue(
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="read", name="read_symbol", arguments={"symbol_name": "tail_definition"}
+                )
+            ],
+            stop_reason=StopReason.TOOL_USE,
+        )
+    )
+    llm.enqueue_text(json.dumps({"summary": "Inspect an indexed function", "content": "Read it."}))
+    adapter = PlannerAdapter(PlannerAgent(llm=llm, workspace_root=tmp_path, indexer=indexer))
+    await adapter.run(
+        OrchestratorPlannerInput(
+            task_id="t-outline-budget",
+            request="Inspect an indexed function",
+            workspace_root=tmp_path,
+            base_commit="abc123",
+        )
+    )
+
+    first_prompt = llm.requests[0].messages[1].content
+    outline = first_prompt.split("## Workspace Skeleton\n```\n", 1)[1].split("\n```", 1)[0]
+    assert len(outline.encode("utf-8")) <= MAX_TOOL_OUTPUT_BYTES
+    assert "def indexed_000" in outline
+    assert ("remaining outline omitted" in outline) == truncated
+    if truncated:
+        assert "def tail_definition" not in outline
+    else:
+        assert outline == indexer.get_skeleton()
+    assert any(
+        message.tool_call_id == "read" and "Signature: def tail_definition()" in message.content
+        for message in llm.requests[1].messages
+    )
