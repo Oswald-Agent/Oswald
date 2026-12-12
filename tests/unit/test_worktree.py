@@ -3,6 +3,7 @@
 import asyncio
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,34 @@ async def test_concurrent_worktrees_isolation(manager: WorktreeManager) -> None:
     # Cleanup
     await manager.remove_worktree("task-A")
     await manager.remove_worktree("task-B")
+
+
+@pytest.mark.integration
+async def test_cross_process_worktree_stress(git_repo: Path, tmp_path: Path) -> None:
+    script = """
+import asyncio, sys
+from pathlib import Path
+from oswald.core.vcs.worktree import WorktreeManager
+
+async def main():
+    manager=WorktreeManager(Path(sys.argv[1]),Path(sys.argv[2]))
+    for i in range(3):
+        task=f"peer-{sys.argv[3]}-{i}"
+        ctx=await manager.create_worktree(task)
+        assert (ctx.worktree_path/"README.md").is_file()
+        await manager.remove_worktree(task)
+
+asyncio.run(main())
+"""
+
+    async def peer(index: int) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", script, str(git_repo), str(tmp_path / f"out-{index}"), str(index)
+        )
+        assert await proc.wait() == 0
+
+    await asyncio.gather(*(peer(i) for i in range(4)))
+    assert not await WorktreeManager(git_repo).list_worktrees()
 
 
 # Diff Capture Tests

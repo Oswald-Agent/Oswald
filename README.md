@@ -184,6 +184,29 @@ For headless exit codes (`0`, `1`, `2`, `3`, `130`), continuation semantics, Pyt
 
 ---
 
+## Plain folders and Git worktrees
+
+Oswald accepts an ordinary directory, an empty directory, or a repository with no commits. It takes a private baseline under the run output directory. No initial commit or `git init` in your project is needed. Git must still be installed on the host for snapshots, patch export, review and recovery.
+
+For a committed repository or linked worktree, the default is the repository's committed HEAD. Use `--folder` to capture exactly the directory you name, including eligible uncommitted and untracked files, even inside a larger repository. This mode respects ignore rules and filters sensitive filenames. Keep credentials outside the workspace. Use `--output` outside the source tree to keep even the saved run data separate.
+
+```bash
+oswald "Add tests for the parser" --repo ./my-project --output ../oswald-runs
+oswald "Fix the receipt total" --folder --repo ./monorepo/receipt --output ../oswald-runs
+```
+
+Use the same output directory on continuation. The saved baseline is reused. Folder mode and `--base-ref` are mutually exclusive. Review the resulting patch in the TUI before applying it.
+
+## Run statistics
+
+```bash
+oswald --stats TASK_ID --output ../oswald-runs
+```
+
+`--stats` reads the saved invocation without contacting a model. The JSON report also contains stage and tool timings, API latency samples, cached tokens, skipped checks and test counters. Model wait includes provider requests, pacing and retries. Successful API latency measures completed adapter calls. First-token timing requires a streaming provider and `LLM_STREAM=true`. It measures the first text or tool-call delta. Concurrent tool calls overlap, so the sum of individual tool times can exceed elapsed tool time.
+
+Test counters distinguish final command results, unique case IDs when all are observable, and executions including stale commands in the last Tester pass. The harness reuses successful equivalent Python commands only on an unchanged workspace. Test-only review findings can return directly to Tester when production changes passed verification.
+
 ## Developer Workflow
 
 Common tasks are wrapped in the root [`Makefile`](Makefile):

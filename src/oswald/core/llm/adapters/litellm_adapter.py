@@ -664,6 +664,7 @@ class LiteLLMAdapter:
         finish = ""
         usage_data: Any = None
 
+        first_token: float | None = None
         async for chunk in raw_stream:
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage is not None:
@@ -681,6 +682,8 @@ class LiteLLMAdapter:
             if isinstance(delta_content, str) and delta_content:
                 content_parts.append(delta_content)
             raw_tcs = getattr(delta, "tool_calls", None)
+            if first_token is None and (delta_content or raw_tcs):
+                first_token = round(time.monotonic() - start, 4)
             if raw_tcs:
                 for tc in raw_tcs:
                     idx = getattr(tc, "index", 0) or 0
@@ -744,6 +747,7 @@ class LiteLLMAdapter:
                 "elapsed_seconds": round(elapsed, 3),
                 "raw_finish_reason": finish,
                 "streamed": True,
+                "first_token_seconds": first_token,
                 "usage_available": (
                     getattr(usage_data, "prompt_tokens", None) is not None
                     and getattr(usage_data, "completion_tokens", None) is not None

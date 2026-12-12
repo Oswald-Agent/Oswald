@@ -39,7 +39,24 @@ _tool_calls_counter = _meter.create_counter(
 )
 
 
+class ToolStats(BaseModel):
+    calls: int = 0
+    errors: int = 0
+    skipped: int = 0
+    seconds: float = 0
+
+
 class UsageStats(BaseModel):
+    model_wait_seconds: float = 0
+    api_seconds: float | None = None
+    response_seconds: list[float] = Field(default_factory=list)
+    skipped_checks: list[str] = Field(default_factory=list)
+    first_token_seconds: list[float] = Field(default_factory=list)
+    tool_seconds: float = 0
+    tools: dict[str, ToolStats] = Field(default_factory=dict)
+    cached_tokens: int = 0
+    repeated_commands: int = 0
+    model_errors: int = 0
     elapsed_seconds: float = 0
     tokens_in: int | None = 0
     tokens_out: int | None = 0
@@ -70,7 +87,26 @@ class RunProgress:
             raise ValueError("Progress interval must be finite and positive")
 
     def snapshot(self) -> RunStats:
+        tools: dict[str, ToolStats] = {}
+        for agent in self.agents:
+            for name, stats in agent.tools.items():
+                total = tools.setdefault(name, ToolStats())
+                total.calls += stats.calls
+                total.errors += stats.errors
+                total.skipped += stats.skipped
+                total.seconds = round(total.seconds + stats.seconds, 6)
+        api_times = [a.api_seconds for a in self.agents if a.api_seconds is not None]
         return RunStats(
+            tools=tools,
+            response_seconds=[t for a in self.agents for t in a.response_seconds],
+            skipped_checks=[c for a in self.agents for c in a.skipped_checks],
+            api_seconds=round(sum(api_times), 4) if api_times else None,
+            model_wait_seconds=round(sum(a.model_wait_seconds for a in self.agents), 4),
+            tool_seconds=round(sum(a.tool_seconds for a in self.agents), 6),
+            cached_tokens=sum(a.cached_tokens for a in self.agents),
+            repeated_commands=sum(a.repeated_commands for a in self.agents),
+            model_errors=sum(a.model_errors for a in self.agents),
+            first_token_seconds=[t for a in self.agents for t in a.first_token_seconds],
             elapsed_seconds=round(time.monotonic() - self.started, 3),
             tokens_in=(
                 sum(a.tokens_in for a in self.agents if a.tokens_in is not None)
@@ -102,6 +138,9 @@ class AgentProgress:
     llm_calls: int = 0
     tool_calls: int = 0
     tool_errors: int = 0
+    timings: UsageStats = field(default_factory=UsageStats)
+    active_tools: int = 0
+    tools_started: float = 0
     action: str = "processing"
     details: dict[str, Any] = field(default_factory=dict)
     outcome: str = "completed"
@@ -241,6 +280,7 @@ async def agent_scope(
             if run is not None:
                 fields = progress.fields()
                 fields.pop("task_id")
+                fields.update(progress.timings.model_dump(exclude=set(fields)))
                 run.agents.append(AgentStats(**fields, outcome=progress.outcome))
             _active.reset(token)
 
@@ -268,6 +308,7 @@ async def complete(llm: LLMClient, request: LLMRequest, *, turn: int = 1) -> LLM
             if progress is not None:
                 # A failed/cancelled request may have consumed tokens without returning usage.
                 progress.usage_known = False
+                progress.timings.model_errors += 1
             span.record_exception(exc)
             span.set_status(StatusCode.ERROR, str(exc))
             raise
@@ -277,6 +318,7 @@ async def complete(llm: LLMClient, request: LLMRequest, *, turn: int = 1) -> LLM
                 attributes={"model": request.model},
             )
             if progress is not None:
+                progress.timings.model_wait_seconds += time.monotonic() - start
                 progress.action = "processing"
         span.set_attribute("oswald.llm.stop_reason", str(response.stop_reason))
         span.set_attribute("oswald.llm.prompt_tokens", response.usage.prompt_tokens)
@@ -297,13 +339,30 @@ async def complete(llm: LLMClient, request: LLMRequest, *, turn: int = 1) -> LLM
         progress.usage_known = progress.usage_known and bool(known)
         progress.tokens_in += response.usage.prompt_tokens
         progress.tokens_out += response.usage.completion_tokens
-        progress.log("agent.llm_completed", turn=turn, model=request.model)
+        progress.timings.cached_tokens += response.usage.cached_tokens
+        api = response.provider_metadata.get("elapsed_seconds")
+        first = response.provider_metadata.get("first_token_seconds")
+        if isinstance(api, (float, int)):
+            progress.timings.response_seconds.append(api)
+            progress.timings.api_seconds = (progress.timings.api_seconds or 0) + api
+        if isinstance(first, (float, int)):
+            progress.timings.first_token_seconds.append(first)
+        progress.log(
+            "agent.llm_completed",
+            turn=turn,
+            model=request.model,
+            request_seconds=round(time.monotonic() - start, 4),
+            api_seconds=api,
+            first_token_seconds=first,
+        )
     return response
 
 
 @dataclass
 class ToolProgress:
     success: bool = True
+    repeated: bool = False
+    skipped_check: str = ""
 
 
 @contextmanager
@@ -311,10 +370,15 @@ def tool_call(name: str) -> Iterator[ToolProgress]:
     """Count dispatches, rather than model proposals; log before potentially slow tools."""
     progress = _active.get()
     tool = ToolProgress()
+    start = time.monotonic()
     if progress is not None:
+        if not progress.active_tools:
+            progress.tools_started = start
+        progress.active_tools += 1
         progress.tool_calls += 1
+        call_id = progress.tool_calls
         progress.action = "tool:" + name[:80]
-        progress.log("agent.tool_started", tool=name[:80])
+        progress.log("agent.tool_started", tool=name[:80], call_id=call_id)
     with _tracer.start_as_current_span(
         f"oswald.tool.{name[:80]}",
         attributes={"oswald.tool.name": name[:80]},
@@ -333,10 +397,26 @@ def tool_call(name: str) -> Iterator[ToolProgress]:
                 attributes={"tool": name[:80], "success": str(tool.success).lower()},
             )
             if progress is not None:
+                end = time.monotonic()
+                progress.active_tools -= 1
+                if not progress.active_tools:
+                    progress.timings.tool_seconds += end - progress.tools_started
+                stats = progress.timings.tools.setdefault(name[:80], ToolStats())
+                stats.calls += 1
+                if tool.skipped_check:
+                    stats.skipped += 1
+                    progress.timings.skipped_checks.append(tool.skipped_check)
+                stats.errors += int(not tool.success)
+                stats.seconds += end - start
+                progress.timings.repeated_commands += int(tool.repeated)
                 progress.tool_errors += int(not tool.success)
                 progress.action = "processing"
                 progress.log(
                     "agent.tool_completed" if tool.success else "agent.tool_failed",
                     level="debug" if tool.success else "warning",
                     tool=name[:80],
+                    call_id=call_id,
+                    duration_seconds=round(end - start, 6),
+                    reused=tool.repeated,
+                    skipped_check=tool.skipped_check or None,
                 )

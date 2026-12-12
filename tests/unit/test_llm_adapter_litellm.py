@@ -679,6 +679,7 @@ async def test_litellm_adapter_streams_text_and_tool_calls(
             stream=True,
         )
     )
+    assert isinstance(resp.provider_metadata["first_token_seconds"], float)
     assert resp.content == "Hello world"
     assert resp.stop_reason == StopReason.TOOL_USE
     assert len(resp.tool_calls) == 1

@@ -63,6 +63,7 @@ class _ReviewResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     verdict: ReviewVerdictStatus
+    tests_only: bool = False
     summary: str = Field(min_length=1)
     blocking_issues: list[str]
     content: str = Field(min_length=1)
@@ -171,6 +172,20 @@ class ReviewerAgent:
                 attempt=data.attempt,
             )
         )
+        test_payload = test_results.model_dump(mode="json")
+        # The same dependency inventory can be repeated once per command. Keep the
+        # candidate hashes and full evidence on disk, send the environment once.
+        if test_results.provenance:
+            provenance = test_payload["provenance"]
+            for entry in provenance.get("evidence", []):
+                if entry.get("environment") == provenance.get("environment"):
+                    entry.pop("environment", None)
+            if len(test_results.output) > 8000:
+                test_payload["output"] = (
+                    test_results.output[:2500]
+                    + "\n[Middle omitted, full output in test_results.json]\n"
+                    + test_results.output[-5000:]
+                )
         messages = [
             Message(role=Role.SYSTEM, content=self.prompt_path.read_text(encoding="utf-8")),
             Message(
@@ -179,7 +194,7 @@ class ReviewerAgent:
                     {
                         "spec": spec.model_dump(mode="json"),
                         "changes": changes.model_dump(mode="json"),
-                        "test_results": test_results.model_dump(mode="json"),
+                        "test_results": test_payload,
                         **(
                             {"original_request": data.baseline_context}
                             if data.baseline_context.strip()
@@ -187,6 +202,7 @@ class ReviewerAgent:
                         ),
                     },
                     ensure_ascii=False,
+                    separators=(",", ":"),
                 ),
             ),
         ]

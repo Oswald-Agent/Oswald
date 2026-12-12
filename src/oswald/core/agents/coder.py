@@ -486,6 +486,12 @@ class CoderAgent:
                                 tuple(input_data.spec.runner_manifest_paths),
                             )
                         tool.success = success
+                        if (
+                            tc.name == "run_static_check"
+                            and output_text.startswith("Check: ")
+                            and "| SKIPPED" in output_text.splitlines()[0]
+                        ):
+                            tool.skipped_check = str(tc.arguments.get("check_name", ""))[:64]
                     return output_text, success
 
                 batch_results = await execute_tool_calls_batched(

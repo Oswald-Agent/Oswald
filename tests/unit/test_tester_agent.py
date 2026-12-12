@@ -1501,6 +1501,40 @@ async def test_per_tool_circuit_breaker_trips_with_varying_arguments(workspace: 
     assert "Circuit breaker tripped" in result.content
 
 
+@pytest.mark.parametrize("edit_after", [False, True])
+async def test_evidence_bound_to_actual_command_in_batch(workspace: Path, edit_after: bool) -> None:
+    llm = FakeLLMClient()
+    sandbox = FakeSandboxRuntime(SandboxConfig(task_id="tester-1", workspace_path=workspace))
+    await sandbox.start()
+    sandbox.queue_response(
+        exit_code=0, stderr="test_a (a.Test.test_a) ... ok\nRan 1 test in 0.01s\nOK"
+    )
+    cmd = ["python", "-m", "unittest", "discover"]
+    second = ToolCall(id="two", name="run_test_command", arguments={"command": cmd})
+    if edit_after:
+        second = ToolCall(
+            id="two",
+            name="write_test_file",
+            arguments={"file_path": "test_new.py", "content": "assert False\n"},
+        )
+    llm.enqueue(
+        LLMResponse(
+            stop_reason=StopReason.TOOL_USE,
+            tool_calls=[
+                ToolCall(id="one", name="run_test_command", arguments={"command": [*cmd, "-v"]}),
+                second,
+            ],
+        )
+    )
+    llm.enqueue_text('{"status":"COMPLETED","content":"Done"}')
+    result = await TesterAgent(llm, sandbox, workspace).run(_input())
+    assert len(sandbox.executed_commands) == 1
+    assert result.test_executions == 1
+    assert result.tests_run == int(not edit_after)
+    assert result.unique_tests == (None if edit_after else 1)
+    assert result.passed is not edit_after
+
+
 async def test_write_after_passing_test_run_invalidates_metrics(workspace: Path) -> None:
     """Writing a test file after the last passing run invalidates stale pre-write metrics."""
     llm = FakeLLMClient()

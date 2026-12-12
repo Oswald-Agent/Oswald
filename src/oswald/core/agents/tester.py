@@ -88,6 +88,7 @@ class TesterInput(BaseModel):
     baseline_context: str = ""
     base_commit: str = ""
     environment: ResolvedEnvironment | None = None
+    corrections: list[str] = Field(default_factory=list)
     previous_amendments: list[TestAmendmentEvidence] = Field(default_factory=list)
 
 
@@ -103,6 +104,40 @@ class ExecutionLedgerEntry:
     base_commit: str = ""
     tests_run: int = 0
     tests_failed: int = 0
+
+
+def _command_key(command: object) -> str:
+    """Ignore display flags only for recognized Python test commands, never selectors."""
+    if isinstance(command, list) and command and all(isinstance(arg, str) for arg in command):
+        args = list(command)
+        exe = Path(args[0]).name
+        if re.fullmatch(r"(python|pypy)(\d+(\.\d+)?)?", exe) and "-m" in args:
+            pos = args.index("-m")
+            if args[pos + 1 : pos + 2] in (["unittest"], ["pytest"]) and all(
+                x == "-B" for x in args[1:pos]
+            ):
+                exe = args[pos + 1]
+        if exe in {"pytest", "unittest"} and "--" not in args:
+            command = [arg for arg in args if arg not in {"-v", "--verbose", "-q", "--quiet"}]
+    return json.dumps(command)
+
+
+def _unique_tests(results: list[CommandResult], expected: int) -> int | None:
+    """Report a distinct count only if every executed case has an observable identity."""
+    names = []
+    for result in results:
+        text = _ANSI_ESCAPE_REGEX.sub("", result.output)
+        names.extend(
+            re.findall(
+                r"^(\S+ \([^\n]+\)) \.\.\. (?:ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
+                text,
+                re.M,
+            )
+        )
+        names.extend(
+            re.findall(r"^(.+?::.+?) (?:PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b", text, re.M)
+        )
+    return len(set(names)) if expected and len(names) == expected else None
 
 
 _TEST_RUNNER_EXECUTABLES = {
@@ -361,7 +396,14 @@ class TesterAgent:
             ]
         )
 
-        if data.changes.test_attention:
+        if data.corrections:
+            parts.append(
+                "## Required corrections from prior review\n" + "\n".join(data.corrections)
+            )
+        if (
+            data.changes.test_attention
+            and data.changes.test_attention != data.spec.acceptance_criteria
+        ):
             parts.append(
                 "## Required Test Attention\n"
                 + "\n".join(f"- {item}" for item in data.changes.test_attention)
@@ -379,7 +421,9 @@ class TesterAgent:
                     *data.environment.discovery,
                 ]
             )
-            parts.append(f"Use the resolved Python test runner: `{runner}`.")
+            parts.append(
+                f"Python {data.environment.python_version} verified. Skip version probes. Use the resolved Python test runner: `{runner}`."
+            )
 
         return [
             Message(role=Role.SYSTEM, content=prompt),
@@ -906,7 +950,7 @@ class TesterAgent:
                 messages,
                 tool_call_history,
                 turn,
-                retention_turns=12,
+                retention_turns=5,
                 context_window=self.context_window,
                 tools=[] if report_only else TESTER_TOOL_DEFINITIONS,
                 max_output_tokens=self.max_output_tokens,
@@ -977,17 +1021,18 @@ class TesterAgent:
 
                 async def _run_tester_tool(
                     call: ToolCall,
-                ) -> tuple[str, bool, CommandResult | None, bool]:
-                    command_key = json.dumps(call.arguments.get("command"))
+                ) -> tuple[str, bool, CommandResult | None, bool, str]:
+                    command_key = _command_key(call.arguments.get("command"))
                     unchanged_success = False
                     if call.name == "run_test_command" and command_key in verified_workspaces:
                         unchanged_success = verified_workspaces[
                             command_key
-                        ] == hash_workspace_state(self.workspace_root)
+                        ] == await asyncio.to_thread(hash_workspace_state, self.workspace_root)
                     with tool_call(call.name) as tool:
                         if unchanged_success:
+                            tool.repeated = True
                             output, tool_success, command_result = (
-                                "This exact test command already passed on the unchanged workspace. "
+                                "This test selection already passed on the unchanged workspace. "
                                 "Its evidence is retained; no rerun was performed. "
                                 "Return your completion report now.",
                                 True,
@@ -1012,7 +1057,19 @@ class TesterAgent:
                                 authorized_writes=authorized_writes,
                             )
                         tool.success = tool_success
-                    return output, tool_success, command_result, unchanged_success
+                    # Capture evidence before any later edit in the same tool batch.
+                    digest = ""
+                    if command_result is not None:
+                        digest = await asyncio.to_thread(hash_workspace_state, self.workspace_root)
+                        if (
+                            command_result.exit_code == 0
+                            and not command_result.execution_error
+                            and self._extract_metrics([command_result])[0]
+                        ):
+                            verified_workspaces[command_key] = digest
+                        else:
+                            verified_workspaces.pop(command_key, None)
+                    return output, tool_success, command_result, unchanged_success, digest
 
                 results = await run_tool_calls_with_read_concurrency(
                     response.tool_calls,
@@ -1021,10 +1078,13 @@ class TesterAgent:
                 )
 
                 circuit_broken = False
-                for call, (output, tool_success, command_result, unchanged_success) in zip(
-                    response.tool_calls, results, strict=True
-                ):
-                    command_key = json.dumps(call.arguments.get("command"))
+                for call, (
+                    output,
+                    tool_success,
+                    command_result,
+                    unchanged_success,
+                    workspace_hash,
+                ) in zip(response.tool_calls, results, strict=True):
                     if unchanged_success:
                         report_requested = True
 
@@ -1050,8 +1110,6 @@ class TesterAgent:
                     if command_result is not None:
                         commands.append(command_result)
                         cmd_key = " ".join(command_result.command)
-                        state = WorkspaceSnapshot.capture(self.workspace_root)
-                        workspace_hash = hash_workspace_state(self.workspace_root, state)
 
                         cmd_tests_run, cmd_tests_failed = self._extract_metrics([command_result])
 
@@ -1085,11 +1143,6 @@ class TesterAgent:
                                 "\n\n[FLAKY] Conflicting exit codes detected for this command on "
                                 "identical workspace state."
                             )
-
-                        if command_result.exit_code == 0:
-                            verified_workspaces[command_key] = workspace_hash
-                        else:
-                            verified_workspaces.pop(command_key, None)
 
                     # Circuit breaker tracking on repeated genuine tool errors
                     sig = f"{call.name}:{json.dumps(call.arguments, sort_keys=True)}"
@@ -1259,7 +1312,7 @@ class TesterAgent:
         latest_by_command: dict[str, ExecutionLedgerEntry] = {}
         for entry in execution_ledger:
             if entry.workspace_hash == final_workspace_hash:
-                latest_by_command[entry.command_str] = entry
+                latest_by_command[_command_key(entry.command)] = entry
 
         latest_cmd_list = [e.result for e in latest_by_command.values()]
         tests_run, tests_failed = self._extract_metrics(latest_cmd_list)
@@ -1269,7 +1322,8 @@ class TesterAgent:
             same_state_entries = [
                 e
                 for e in execution_ledger
-                if e.command_str == cmd_str and e.workspace_hash == latest_entry.workspace_hash
+                if _command_key(e.command) == cmd_str
+                and e.workspace_hash == latest_entry.workspace_hash
             ]
             if len({e.result.exit_code for e in same_state_entries}) > 1:
                 flaky_commands.add(cmd_str)
@@ -1402,7 +1456,7 @@ class TesterAgent:
                         classify_test_path(path, test_roots) != TestPath.CASE
                         or _command_covers_test_file(entry.command, path, snapshot.files)
                     )
-                    and " ".join(entry.command) in latest_by_command
+                    and _command_key(entry.command) in latest_by_command
                 ),
                 None,
             )
@@ -1477,6 +1531,8 @@ class TesterAgent:
             passed=passed,
             exit_code=exit_code,
             tests_run=tests_run,
+            unique_tests=_unique_tests(latest_cmd_list, tests_run),
+            test_executions=sum(e.tests_run for e in execution_ledger),
             tests_failed=tests_failed,
             test_files=test_files,
             test_support_files=test_support_files,

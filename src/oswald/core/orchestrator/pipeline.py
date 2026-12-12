@@ -127,6 +127,9 @@ class RunResult(BaseArtifact):
     artifacts: list[ArtifactRef] = Field(default_factory=list)
     cleanup_errors: list[str] = Field(default_factory=list)
     metrics: RunStats = Field(default_factory=RunStats)
+    tests_run: int = 0
+    test_executions: int = 0
+    unique_tests: int | None = None
     repo_path: str = ""
     workspace_kind: Literal["git", "folder"] = "git"
     image: str = ""
@@ -616,6 +619,7 @@ class Orchestrator:
         network_disabled: bool = False,
         wheelhouse: Path | None = None,
         python_runner: PythonRunner | None = None,
+        folder: bool = False,
         stage_timeout: float = 1800,
         progress_interval: float = 10,
         preflight: Callable[[], None] | None = None,
@@ -631,6 +635,7 @@ class Orchestrator:
         self.network_disabled = network_disabled
         self.wheelhouse = wheelhouse.expanduser().resolve() if wheelhouse is not None else None
         self.python_runner = python_runner
+        self.folder = folder
         self.stage_timeout = stage_timeout
         # Validate before allocating a workspace or starting a run.
         RunProgress("", interval=progress_interval)
@@ -1226,8 +1231,16 @@ class Orchestrator:
             return findings
 
         async def call[T](operation: Awaitable[T]) -> T:
-            async with asyncio.timeout(self.stage_timeout):
-                return await operation
+            deadline = asyncio.timeout(self.stage_timeout)
+            try:
+                async with deadline:
+                    return await operation
+            except TimeoutError as exc:
+                if not deadline.expired():
+                    raise
+                raise TimeoutError(
+                    f"{stage} exceeded stage timeout ({self.stage_timeout:g} seconds)"
+                ) from exc
 
         async def invoke[T](operation: Awaitable[T]) -> T:
             async with agent_scope(stage, task_id, max(attempt, 1), run=progress) as agent_progress:
@@ -1255,6 +1268,10 @@ class Orchestrator:
                     findings = corrections(test_results_art, review_art)
             attempt = start_attempt if previous else 0
             if previous is None:
+                if self.folder:
+                    if base_ref is not None:
+                        raise ValueError("Folder mode cannot use a Git reference")
+                    snapshot = Snapshot(repo_path, None, "Folder")
                 selected = (
                     snapshot
                     if snapshot is not None
@@ -1469,9 +1486,14 @@ class Orchestrator:
                         runtime, root, spec, host_cache_mounts
                     )
                 deferred_runtime.bind(runtime)
+                reuse_changes: CodeChanges | None = None
                 for attempt in range(start_attempt, start_attempt + 2):
                     stage = "coder"
-                    changes: CodeChanges | None = None
+                    changes: CodeChanges | None = reuse_changes
+                    if reuse_changes is not None:
+                        logger.info("coder.reused", task_id=task_id, attempt=attempt)
+                        changes = await save("code_changes", reuse_changes, CodeChanges)
+                        reuse_changes = None
                     restored_changes = False
                     if (
                         previous
@@ -1481,6 +1503,26 @@ class Orchestrator:
                     ):
                         changes = await saved("code_changes", CodeChanges)
                         restored_changes = changes is not None
+                    # Only Tester may write tests. A production diff is impossible here.
+                    if (
+                        changes is None
+                        and spec.target_files
+                        and all(
+                            is_test_related_path(path, spec.test_roots)
+                            for path in spec.target_files
+                        )
+                    ):
+                        changes = await save(
+                            "code_changes",
+                            CodeChanges(
+                                task_id=task_id,
+                                status="TEST_ONLY",
+                                summary=spec.summary,
+                                content="Test-only plan. Tester owns all requested edits.",
+                                test_attention=spec.acceptance_criteria,
+                            ),
+                            CodeChanges,
+                        )
                     if changes is None:
                         changes = await save(
                             "code_changes",
@@ -1544,6 +1586,7 @@ class Orchestrator:
                                     attempt=attempt,
                                     spec=spec,
                                     changes=changes,
+                                    corrections=[f.problem for f in findings],
                                     baseline_context=request,
                                     base_commit=base_commit,
                                     environment=resolved_env,
@@ -1592,6 +1635,7 @@ class Orchestrator:
                     )
                     reviewed_changes = changes.model_copy(
                         update={
+                            "status": "COMPLETED",
                             "diff": current_diff.diff,
                             "modified_files": reviewed_files,
                         }
@@ -1627,6 +1671,7 @@ class Orchestrator:
                     latest_review = review
                     clean_tests = (
                         tests.passed
+                        and tests.tests_run > 0
                         and not tests.execution_error
                         and tests.exit_code == 0
                         and tests.tests_failed == 0
@@ -1677,14 +1722,22 @@ class Orchestrator:
                         reason = "Correction limit reached (2 attempts per invocation). " + reason
                         break
                     findings = corrections(tests, review)
+                    if (
+                        clean_tests
+                        and review.tests_only
+                        and review.verdict == "CHANGES_REQUESTED"
+                        and review.blocking_issues
+                        and not spec.test_amendments
+                        and await asyncio.to_thread(hash_workspace_state, root)
+                        == reviewed_workspace_hash
+                    ):
+                        reuse_changes = changes
         except asyncio.CancelledError:
             status, reason = "CANCELLED", f"Cancelled during {stage}"
             raise
-        except TimeoutError:
-            status, reason = (
-                "FAILED",
-                f"TimeoutError: {stage} exceeded stage timeout ({self.stage_timeout:g} seconds)",
-            )
+        except TimeoutError as exc:
+            detail = str(exc) or f"Operation timed out during {stage}"
+            status, reason = "FAILED", f"TimeoutError: {detail}"
         except Exception as exc:
             status, reason = "FAILED", f"{type(exc).__name__}: {exc}"
         finally:
@@ -1758,6 +1811,9 @@ class Orchestrator:
                 artifacts=refs,
                 cleanup_errors=cleanup_errors,
                 metrics=progress.snapshot(),
+                tests_run=latest_tests.tests_run if latest_tests else 0,
+                test_executions=latest_tests.test_executions if latest_tests else 0,
+                unique_tests=latest_tests.unique_tests if latest_tests else None,
                 repo_path=str(repo_path),
                 workspace_kind=workspace_kind,
                 image=image,
@@ -1881,7 +1937,9 @@ class Orchestrator:
                         await _persist_report(result)
                     except BaseException as report_exc:
                         await _handle_report_write_failure(report_exc)
-            totals = result.metrics.model_dump(exclude={"agents"})
+            totals = result.metrics.model_dump(
+                exclude={"agents", "tools", "first_token_seconds", "response_seconds"}
+            )
             verification: dict[str, str | int] = {}
             if latest_tests is not None:
                 verification.update(
