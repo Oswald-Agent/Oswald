@@ -126,6 +126,8 @@ jobs:
       - name: Install dependencies from lockfile
         run: uv sync --frozen
 
+      - name: Exercise shared Git metadata across processes
+        run: uv run pytest -q -o addopts="" tests/unit/test_worktree.py -k cross_process
       - name: Run integration tests
         run: uv run pytest -m "integration"
 

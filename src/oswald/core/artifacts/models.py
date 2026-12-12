@@ -191,14 +191,14 @@ class PlanSpec(BaseArtifact):
                     )
 
 
-CodeChangesStatus = Literal["COMPLETED", "ESCALATED"]
+CodeChangesStatus = Literal["COMPLETED", "ESCALATED", "TEST_ONLY"]
 
 
 class CodeChanges(BaseArtifact):
     """Coder Agent output artifact (changes.md + diff contract).
 
     Control fields:
-        status: Execution status (COMPLETED or ESCALATED).
+        status: Execution status. TEST_ONLY defers all edits to Tester.
         modified_files: Actual files created or edited in the sandbox.
         deviations: Intentional deviations from specification with technical justification.
         known_limitations: Unimplemented edge cases or limitations.
@@ -212,7 +212,7 @@ class CodeChanges(BaseArtifact):
 
     status: CodeChangesStatus = Field(
         default="COMPLETED",
-        description="Execution status (COMPLETED or ESCALATED)",
+        description="Execution status (COMPLETED, ESCALATED, or TEST_ONLY)",
     )
     summary: str = Field(
         min_length=1,
@@ -259,6 +259,9 @@ class CodeChanges(BaseArtifact):
                 raise ValueError("COMPLETED CodeChanges requires a non-empty diff")
             if self.escalation is not None:
                 raise ValueError("COMPLETED CodeChanges must not set escalation")
+        elif self.status == "TEST_ONLY":
+            if self.modified_files or self.diff or self.escalation is not None:
+                raise ValueError("TEST_ONLY handoff cannot contain edits or escalation")
         elif self.status == "ESCALATED" and (not self.escalation or not self.escalation.strip()):
             raise ValueError("ESCALATED CodeChanges requires a non-empty escalation message")
 
@@ -502,6 +505,8 @@ class TestResults(BaseArtifact):
         default=0,
         description="Exit status code returned by the test runner process",
     )
+    test_executions: int = Field(default=0, ge=0)
+    unique_tests: int | None = Field(default=None, ge=0)
     tests_run: int = Field(
         ge=0,
         default=0,
@@ -557,6 +562,7 @@ class ReviewVerdict(BaseArtifact):
         content: Markdown review report (review.md) surfaced to human reviewer and PR.
     """
 
+    tests_only: bool = False
     verdict: ReviewVerdictStatus = Field(
         description="Final evaluation status for the code changes",
     )

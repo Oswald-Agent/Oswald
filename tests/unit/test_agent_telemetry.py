@@ -22,6 +22,28 @@ def response(incoming: int = 100, outgoing: int = 20) -> LLMResponse:
     return LLMResponse(usage=TokenUsage(prompt_tokens=incoming, completion_tokens=outgoing))
 
 
+async def test_nested_tools_and_request_timing() -> None:
+    run = RunProgress("metrics")
+    llm = FakeLLMClient()
+    llm.enqueue(
+        response().model_copy(
+            update={"provider_metadata": {"elapsed_seconds": 2.0, "first_token_seconds": 0.3}}
+        )
+    )
+    async with agent_scope("coder", "metrics", run=run):
+        await complete(
+            llm, LLMRequest(model="fake", messages=[Message(role=Role.USER, content="test")])
+        )
+        with tool_call("outer"), tool_call("run_static_check") as t:
+            t.skipped_check = "ruff_check"
+            await asyncio.sleep(0.01)
+    m = run.snapshot()
+    assert m.api_seconds == 2 and m.response_seconds == [2.0] and m.first_token_seconds == [0.3]
+    assert m.tool_seconds < sum(t.seconds for t in m.tools.values())
+    assert m.skipped_checks == ["ruff_check"]
+    assert m.tools["run_static_check"].skipped == 1
+
+
 async def test_counts_responses_and_dispatched_tools_without_double_counting() -> None:
     llm = FakeLLMClient()
     llm.enqueue(response().model_copy(update={"tool_calls": [ToolCall(id="1", name="unused")]}))
@@ -44,6 +66,10 @@ async def test_counts_responses_and_dispatched_tools_without_double_counting() -
                 turn=2,
             )
     totals = run.snapshot()
+    assert totals.tools["edit_file"].errors == 1
+    assert totals.model_wait_seconds >= 0
+    assert totals.api_seconds is None
+    assert totals.first_token_seconds == []
     assert (totals.tokens_in, totals.tokens_out) == (300, 50)
     assert (totals.llm_calls, totals.tool_calls, totals.tool_errors) == (2, 2, 1)
     finished = logs[-1]

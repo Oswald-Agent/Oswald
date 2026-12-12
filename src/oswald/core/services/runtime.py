@@ -66,6 +66,7 @@ class RuntimeOptions:
     python_runner: PythonRunner | None = None
     settings: Settings | None = None
     user_models: UserModelConfig | None = None
+    folder: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +303,7 @@ def build_orchestrator(options: RuntimeOptions) -> Orchestrator:
         network_disabled=options.network_disabled,
         wheelhouse=options.wheelhouse,
         python_runner=options.python_runner,
+        folder=options.folder,
         stage_timeout=options.stage_timeout,
         progress_interval=options.progress_interval,
         preflight=lambda: preflight_check(

@@ -76,6 +76,7 @@ class Harness:
         self.dependencies: list[DependencySpec] = []
         self.targets = ["app.py"]
         self.fail_tests = 0
+        self.tests_only = False
         self.review_status: ReviewVerdictStatus = "APPROVED"
         self.execution_error: str | None = None
         self.crash = ""
@@ -160,6 +161,7 @@ class Harness:
             return ReviewVerdict(
                 task_id=data.task_id,
                 verdict=verdict,
+                tests_only=self.tests_only,
                 summary="Review report",
                 blocking_issues=[] if verdict == "APPROVED" else ["Fix behavior"],
                 content="Review details",
@@ -168,6 +170,71 @@ class Harness:
         return Agents(
             AsyncMock(run=plan), AsyncMock(run=code), AsyncMock(run=test), AsyncMock(run=review)
         )
+
+
+def test_saved_dashboard_without_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from oswald.cli.__main__ import main
+
+    task_id = "a" * 32
+    directory = tmp_path / task_id
+    directory.mkdir()
+    result = RunResult(
+        task_id=task_id,
+        status="SUCCEEDED",
+        stage="reviewer",
+        reason="done",
+        attempts=1,
+        tests_run=5,
+    )
+    (directory / "run.json").write_text(result.model_dump_json())
+    monkeypatch.setattr(sys, "argv", ["oswald", "--stats", task_id, "--output", str(tmp_path)])
+    assert main() == 0
+    rendered = capsys.readouterr().out
+    assert "Final suite 5" in rendered and "P95" in rendered
+
+
+async def test_test_only_correction_preserves_source_and_passes_feedback(
+    repo: Path, tmp_path: Path
+) -> None:
+    h = Harness(repo, tmp_path / "reports")
+    h.review_status = "CHANGES_REQUESTED"
+    h.tests_only = True
+    result = await h.pipeline.run("Add missing coverage")
+    assert result.status == "SUCCEEDED"
+    assert h.events == ["planner", "coder", "tester", "reviewer", "tester", "reviewer"]
+    retry = h.inputs[4]
+    assert isinstance(retry, TesterInput) and retry.corrections == ["Fix behavior"]
+    assert "+value = 2" in retry.changes.diff
+
+
+async def test_forced_folder_ignores_parent_repo(repo: Path, tmp_path: Path) -> None:
+    child = repo / "nested"
+    child.mkdir()
+    (child / "app.py").write_text("value = 1\n")
+    h = Harness(child, tmp_path / "reports")
+    h.pipeline.folder = True
+    result = await h.pipeline.run("Change value")
+    assert result.status == "SUCCEEDED" and result.workspace_kind == "folder"
+    assert result.repo_path == str(child)
+    assert not (child / ".git").exists()
+    assert (child / "app.py").read_text() == "value = 1\n"
+    assert "nested/" not in Path(result.patch_path).read_text()
+
+
+async def test_test_only_plan_defers_edits_until_tester(repo: Path, tmp_path: Path) -> None:
+    h = Harness(repo, tmp_path / "reports")
+    h.targets = ["test_app.py"]
+    result = await h.pipeline.run("Add tests only")
+    assert result.status == "SUCCEEDED"
+    assert h.events == ["planner", "tester", "reviewer"]
+    tester, reviewer = h.inputs[1:]
+    assert isinstance(tester, TesterInput) and tester.changes.status == "TEST_ONLY"
+    assert not tester.changes.diff
+    assert isinstance(reviewer, ReviewerInput) and reviewer.changes.status == "COMPLETED"
+    assert reviewer.changes.modified_files == ["test_app.py"]
+    assert "diff --git a/app.py" not in Path(result.patch_path).read_text()
 
 
 @pytest.mark.parametrize("folder", [False, True])
@@ -679,6 +746,14 @@ async def test_failed_patch_preserves_workspace(repo: Path, tmp_path: Path) -> N
     assert Path(result.workspace_root).exists()
 
 
+async def test_inner_timeout_preserves_cause(repo: Path, tmp_path: Path) -> None:
+    h = Harness(repo, tmp_path / "reports")
+    with patch.object(FakeSandboxRuntime, "start", side_effect=TimeoutError("peer unavailable")):
+        result = await h.pipeline.run("Timeout")
+    assert result.status == "FAILED"
+    assert result.reason == "TimeoutError: peer unavailable"
+
+
 async def test_timeout_and_cancellation(repo: Path, tmp_path: Path) -> None:
     h = Harness(repo, tmp_path / "reports")
     entered = asyncio.Event()
@@ -699,7 +774,7 @@ async def test_timeout_and_cancellation(repo: Path, tmp_path: Path) -> None:
     h.pipeline.agents = factory
     result = await h.pipeline.run("Timeout")
     assert result.status == "FAILED" and result.stage == "planner"
-    assert "TimeoutError" in result.reason
+    assert "planner exceeded stage timeout" in result.reason
     planner_timeout = 10
     h.pipeline.stage_timeout = 10
     entered.clear()

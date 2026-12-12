@@ -16,11 +16,13 @@ import sys
 import tempfile
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
 import structlog
+from filelock import FileLock
+from filelock import Timeout as LockTimeout
 
 from oswald.core.vcs.exceptions import GitUnavailableError, UnsupportedChangeError, WorktreeError
 from oswald.core.vcs.models import DiffResult, WorktreeContext
@@ -311,6 +313,25 @@ class WorktreeManager:
 
         return exit_code, stdout_bytes, stderr
 
+    @asynccontextmanager
+    async def _worktree_lock(self) -> AsyncIterator[None]:
+        """Keep peers from reading a partially registered Git worktree."""
+        _, common, _ = await self._run_git(["rev-parse", "--git-common-dir"])
+        lock = FileLock(self.repo_path / common.strip() / "oswald-worktrees.lock")
+        deadline = time.monotonic() + self._timeout
+        while True:
+            try:
+                lock.acquire(timeout=0)
+                break
+            except LockTimeout as exc:
+                if time.monotonic() >= deadline:
+                    raise WorktreeError("Timed out waiting for Git worktree metadata") from exc
+                await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            lock.release()
+
     async def _run_git(
         self,
         args: list[str],
@@ -318,11 +339,9 @@ class WorktreeManager:
         check: bool = True,
     ) -> tuple[int, str, str]:
         """Execute a git command asynchronously with timeout and error capturing."""
-        exit_code, stdout_bytes, stderr = await self._run_git_bytes(
-            args,
-            cwd=cwd,
-            check=check,
-        )
+        shared_metadata = args[:1] == ["worktree"] or args[:2] == ["branch", "-D"]
+        async with self._worktree_lock() if shared_metadata else nullcontext():
+            exit_code, stdout_bytes, stderr = await self._run_git_bytes(args, cwd=cwd, check=check)
         return exit_code, stdout_bytes.decode("utf-8", errors="replace"), stderr
 
     async def create_worktree(

@@ -31,6 +31,7 @@ from oswald.observability.logging import configure_logging
 def _options(args: argparse.Namespace) -> RuntimeOptions:
     return RuntimeOptions(
         repo=Path(args.repo),
+        folder=getattr(args, "folder", False),
         output=Path(args.output).resolve(),
         base_ref=getattr(args, "base_ref", None),
         image=args.image,
@@ -252,6 +253,16 @@ def main() -> int:
     )
     parser.add_argument("--output", default=".oswald/runs")
     parser.add_argument(
+        "--folder",
+        action="store_true",
+        help="Snapshot exactly --repo including uncommitted files, ignoring any enclosing repository",
+    )
+    parser.add_argument(
+        "--stats",
+        metavar="TASK_ID",
+        help="Display timing and verification for a saved invocation without starting a model",
+    )
+    parser.add_argument(
         "--image",
         default=None,
         help="Prebuilt dependency image; new runs default to python:3.12-slim, continue reuses the saved image",
@@ -305,6 +316,23 @@ def main() -> int:
     )
     parser.add_argument("task_id", nargs="?", help="Saved task ID for continue or cancel")
     args = parser.parse_args()
+    if args.stats:
+        if args.request or args.task_id:
+            parser.error("--stats takes only a task ID and --output")
+        try:
+            result = asyncio.run(
+                Orchestrator.read_run(Orchestrator.saved_report_dir(Path(args.output), args.stats))
+            )
+        except (OSError, ValueError, CheckpointRecoveryError) as exc:
+            return _error("stats", str(exc))
+        from oswald.cli.stats import dashboard
+
+        print(dashboard(result))
+        return 0
+    if args.folder and args.base_ref is not None:
+        parser.error("--folder and --base-ref are mutually exclusive")
+    if args.request in {"continue", "cancel"} and args.folder:
+        parser.error("Saved runs retain their workspace")
     if args.request in {"continue", "cancel"}:
         if not args.task_id:
             parser.error(f"{args.request} requires a task ID")

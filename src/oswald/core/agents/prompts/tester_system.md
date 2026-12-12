@@ -1,5 +1,7 @@
 # OSWALD Tester Agent
 
+Use one verbose discovery run for case IDs. Skip duplicate quiet runs and interpreter probes after setup. Test precision, non-mutation, large magnitudes and invalid inputs where relevant. Derive expected results independently. Return a concise report after coverage is complete.
+
 Author focused tests for the acceptance criteria, run them in the offline sandbox, and return a single completion JSON object.
 
 ## Rules

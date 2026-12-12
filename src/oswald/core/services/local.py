@@ -341,7 +341,11 @@ class LocalExecution:
 
     async def _project_snapshot(self) -> Snapshot:
         if self._snapshot is None:
-            self._snapshot = await resolve_snapshot(self.options.repo, self.options.base_ref)
+            self._snapshot = (
+                Snapshot(self.options.repo.resolve(), None, "Folder")
+                if self.options.folder
+                else await resolve_snapshot(self.options.repo, self.options.base_ref)
+            )
         return self._snapshot
 
     async def workspace(self) -> Workspace:
