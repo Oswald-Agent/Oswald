@@ -124,7 +124,7 @@ async def test_folder_launch_and_path_completion(
     (root / "secrets.pem").touch()
     output.mkdir()
     (output / "saved.json").touch()
-    if os.name != "nt":
+    if hasattr(os, "mkfifo"):
         (root / "outside").symlink_to(tmp_path, target_is_directory=True)
         os.mkfifo(root / "named-pipe")
     assert (await execution.workspace()).paths == ((".gitignore", False),)
@@ -344,11 +344,11 @@ async def _patch_report(
     context = await manager.create_worktree(run_id)
     try:
         edit(context.worktree_path)
-        diff = await manager.get_diff(run_id)
+        diff = await manager.get_diff(run_id, include_binary=True)
     finally:
         await manager.remove_worktree(run_id)
     artifact = report / "final.patch"
-    artifact.write_text(diff.diff, encoding="utf-8")
+    artifact.write_bytes(diff.patch_bytes)
     result = RunResult(
         task_id=run_id,
         status="SUCCEEDED",
@@ -659,6 +659,7 @@ async def test_local_execution_model_crud_persistence_and_orchestrator_wiring(
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "SUBQ_API_KEY",
+        "EXPLABS_API_KEY",
         "LLM_BASE_URL",
     ):
         monkeypatch.delenv(env, raising=False)

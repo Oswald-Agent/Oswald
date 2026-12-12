@@ -180,7 +180,7 @@ def _extract_command_targets(
         return targeted_files, targeted_dirs, is_filtered
 
     idx = 1
-    exe_name = Path(command[0]).name.lower()
+    exe_name = Path(command[0]).name.lower().removesuffix(".exe")
     runner_seen = exe_name not in {"python", "python3", "pypy", "pypy3", "uv", "poetry", "pipenv"}
     if exe_name in {"uv", "poetry", "pipenv"} and idx < len(command) and command[idx] == "run":
         idx += 2  # skip "run <runner>"

@@ -128,7 +128,26 @@ Press `Ctrl+M` or type `/model` (or `/api`) inside the TUI to open the bottom co
 - Add as many `(model, api_key, provider_url)` entries as needed (API keys are masked in the UI and saved with `0o600` permissions to `~/.config/oswald/models.json` when you exit with `Done` or `Esc`).
 - Assign models globally (`All`) or per agent (`Planner`, `Coder`, `Tester`, `Reviewer`).
 
-Alternatively, configure `.env` or environment variables directly (`LLM_PROVIDER_KEY` or provider-specific keys like `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `NVIDIA_API_KEY`, `SUBQ_API_KEY`, plus `LLM_BASE_URL` and per-agent `*_MODEL` variables). See [`.env.example`](.env.example).
+#### Choose an endpoint and model
+
+For an OpenAI-compatible Chat Completions endpoint such as OpenRouter, Experiential Labs, or a self-hosted gateway, copy the base URL and exact model ID from the endpoint's catalog. Set these values in your local `.env` or export them in your shell.
+
+```dotenv
+LLM_BASE_URL=<base-url>
+LLM_PROVIDER_KEY=<gateway-key>
+DEFAULT_MODEL=gateway/<exact-model-id>
+```
+
+Use the API base URL without `/chat/completions`. The `gateway/` prefix selects the endpoint. Everything after it belongs to the model ID, including capitalization, slashes, and suffixes. For example, if the catalog lists `Vendor/Model:free`, enter `gateway/Vendor/Model:free`. The gateway receives `Vendor/Model:free`.
+
+The same endpoint can serve Qwen, DeepSeek, Claude, or any other model it offers. Check that the selected model supports the tools your agents use. The default `LLM_GATEWAY_PROVIDER=openai` selects LiteLLM's Chat Completions protocol. Change it only when the endpoint requires another LiteLLM transport. For direct provider access, use the provider's native LiteLLM identifier and credentials from [`.env.example`](.env.example).
+
+#### Assign models to agents
+
+- `DEFAULT_MODEL` applies to every role without an explicit assignment. Remove unused role settings from a copied `.env.example` to inherit it.
+- Set `PLANNER_MODEL`, `CODER_MODEL`, `TESTER_MODEL`, or `REVIEWER_MODEL` to override individual roles. Saved `/model` assignments take priority.
+- To mix endpoints, save a separate `/model` entry with its model, URL, and key for each endpoint and assign entries by role. Leave the global `LLM_BASE_URL` unset when other roles need native provider URLs. A different saved gateway URL requires its own key.
+- The optional `experiential/<exact-model-id>` route uses `EXPLABS_BASE_URL` and `EXPLABS_API_KEY` independently of the global URL and key.
 
 ### 3. Run a Task
 

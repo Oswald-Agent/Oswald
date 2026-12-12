@@ -94,3 +94,16 @@ def test_user_model_config_persistence_and_secret_masking(
     assert mask_secret("sk-secret-value-1234") == "****1234"
     assert mask_secret("abcd") == "****"
     assert mask_secret(None) == ""
+
+
+def test_role_models_inherit_default_unless_overridden(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEFAULT_MODEL", "gateway/Org/Model:tag")
+    monkeypatch.setenv("REVIEWER_MODEL", "gateway/Reviewer")
+    settings = Settings()
+    assert (
+        settings.planner_model
+        == settings.coder_model
+        == settings.tester_model
+        == "gateway/Org/Model:tag"
+    )
+    assert settings.reviewer_model == "gateway/Reviewer"

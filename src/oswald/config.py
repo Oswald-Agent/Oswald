@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 if TYPE_CHECKING:
     from oswald.core.llm.adapters.providers import ProviderProfile
 
+DEFAULT_GATEWAY_PROVIDER = "openai"
 DEFAULT_PLACEHOLDER_KEY = "your-llm-provider-key-here"
 AGENT_ROLES: tuple[str, ...] = ("planner", "coder", "tester", "reviewer")
 
@@ -35,7 +36,17 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = Field(
         default=None, validation_alias="ANTHROPIC_API_KEY", repr=False
     )
+    explabs_base_url: str | None = Field(default=None, validation_alias="EXPLABS_BASE_URL")
+    explabs_api_key: str | None = Field(
+        default=None, validation_alias="EXPLABS_API_KEY", repr=False
+    )
     subq_api_key: str | None = Field(default=None, validation_alias="SUBQ_API_KEY", repr=False)
+    llm_gateway_provider: str = Field(
+        default=DEFAULT_GATEWAY_PROVIDER,
+        validation_alias="LLM_GATEWAY_PROVIDER",
+        pattern=r"^[a-zA-Z0-9_-]+$",
+        description="LiteLLM transport for gateway routes, independent of the served model",
+    )
     llm_base_url: str | None = Field(
         default=None,
         validation_alias="LLM_BASE_URL",
@@ -126,22 +137,22 @@ class Settings(BaseSettings):
         description="Default LLM model identifier across all agents",
     )
     planner_model: str = Field(
-        default="gemini/gemini-2.0-flash",
+        default_factory=lambda data: data["default_model"],
         validation_alias="PLANNER_MODEL",
         description="Model identifier for the Planner agent",
     )
     coder_model: str = Field(
-        default="gemini/gemini-2.0-flash",
+        default_factory=lambda data: data["default_model"],
         validation_alias="CODER_MODEL",
         description="Model identifier for the Coder agent",
     )
     tester_model: str = Field(
-        default="gemini/gemini-2.0-flash",
+        default_factory=lambda data: data["default_model"],
         validation_alias="TESTER_MODEL",
         description="Model identifier for the Tester agent",
     )
     reviewer_model: str = Field(
-        default="gemini/gemini-2.0-flash",
+        default_factory=lambda data: data["default_model"],
         validation_alias="REVIEWER_MODEL",
         description="Model identifier for the Reviewer agent",
     )
@@ -231,6 +242,11 @@ class Settings(BaseSettings):
             return self.llm_stream
         return self.resolve_llm_profile(model).default_stream
 
+    def gateway_urls(self) -> dict[str, str]:
+        """Return configured gateway URLs independently of model names."""
+        urls = {"LLM_BASE_URL": self.llm_base_url, "EXPLABS_BASE_URL": self.explabs_base_url}
+        return {name: url for name, url in urls.items() if url}
+
     def provider_api_keys(self) -> dict[str, str]:
         """Return non-empty per-provider API keys keyed by their env var name."""
         mapping = {
@@ -240,6 +256,7 @@ class Settings(BaseSettings):
             "DEEPSEEK_API_KEY": self.deepseek_api_key,
             "OPENAI_API_KEY": self.openai_api_key,
             "ANTHROPIC_API_KEY": self.anthropic_api_key,
+            "EXPLABS_API_KEY": self.explabs_api_key,
             "SUBQ_API_KEY": self.subq_api_key,
         }
         return {k: v for k, v in mapping.items() if v}

@@ -508,9 +508,15 @@ class DockerSandboxRuntime:
             await asyncio.to_thread(dependency_cache.mkdir, parents=True, exist_ok=True)
             if dependency_cache.is_symlink():
                 raise SandboxError("Dependency cache path must be a directory")
-            if os.geteuid() == 0 and ":" in self._config.user:
+            chown = getattr(os, "chown", None)
+            if (
+                chown is not None
+                and hasattr(os, "geteuid")
+                and os.geteuid() == 0
+                and ":" in self._config.user
+            ):
                 uid, gid = map(int, self._config.user.split(":", 1))
-                await asyncio.to_thread(os.chown, dependency_cache, uid, gid)
+                await asyncio.to_thread(chown, dependency_cache, uid, gid)
             run_args.extend(
                 [
                     "-v",

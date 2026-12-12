@@ -447,13 +447,14 @@ class WorktreeManager:
         task_id: str,
         worktree_path: Path,
         target_base: str,
-    ) -> None:
-        """Verify all changed entries are exportable and free of unsupported types."""
+    ) -> list[str]:
+        """Validate changes and collect destination paths from the same NUL-delimited diff."""
         _, raw_bytes, _ = await self._run_git_bytes(
             ["diff", "--raw", "-z", target_base, "--", ".", *_DIFF_EXCLUDES],
             cwd=worktree_path,
         )
         tokens = raw_bytes.split(b"\x00")
+        files: list[str] = []
         idx = 0
         while idx < len(tokens):
             token = tokens[idx]
@@ -483,6 +484,9 @@ class WorktreeManager:
                     f"Unmerged conflict at '{path}' for task '{task_id}'",
                     task_id=task_id,
                 )
+            if path and path.replace("\\", "/").split("/", 1)[0] not in _IGNORED_DIFF_PREFIXES:
+                files.append(path)
+        return files
 
     async def get_diff(
         self,
@@ -530,7 +534,9 @@ class WorktreeManager:
             check=True,
         )
 
-        await self._validate_diff_inventory(task_id, worktree_path, target_base)
+        files_changed = await self._validate_diff_inventory(task_id, worktree_path, target_base)
+        if not files_changed:
+            return DiffResult(task_id=task_id, diff="", patch_bytes=b"", files_changed=[])
 
         # Capture prompt-safe text diff (omits encoded binary payloads)
         _, text_diff_bytes, _ = await self._run_git_bytes(
@@ -562,19 +568,7 @@ class WorktreeManager:
                 cwd=worktree_path,
             )
 
-        # Capture file names with NUL delimiters to avoid path-quoting corruption
-        _, name_bytes, _ = await self._run_git_bytes(
-            ["diff", "--name-only", "-z", target_base, "--", ".", *_DIFF_EXCLUDES],
-            cwd=worktree_path,
-        )
-        files_changed = [
-            f
-            for raw_name in name_bytes.split(b"\x00")
-            if (f := raw_name.decode("utf-8", errors="replace").strip())
-            and f.replace("\\", "/").split("/", 1)[0] not in _IGNORED_DIFF_PREFIXES
-        ]
-
-        if files_changed and not (patch_bytes if include_binary else text_diff_bytes):
+        if not (patch_bytes if include_binary else text_diff_bytes):
             raise UnsupportedChangeError(
                 f"Changed files were detected without exportable patch content for task '{task_id}'",
                 task_id=task_id,

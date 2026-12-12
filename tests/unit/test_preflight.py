@@ -8,7 +8,7 @@ import pytest
 from oswald.config import ModelEndpointConfig, Settings, UserModelConfig
 from oswald.core.sandbox.exceptions import SandboxError
 from oswald.core.services.interactive import ExecutionError
-from oswald.core.services.runtime import RuntimeOptions, preflight_check
+from oswald.core.services.runtime import RuntimeOptions, preflight_check, resolve_agent_configs
 
 
 def test_preflight_rejects_placeholder_api_key(
@@ -101,6 +101,7 @@ def test_preflight_passes_with_user_model_entry_endpoint(
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "SUBQ_API_KEY",
+        "EXPLABS_API_KEY",
         "LLM_BASE_URL",
     ):
         monkeypatch.delenv(env, raising=False)
@@ -131,3 +132,30 @@ def test_preflight_passes_with_user_model_entry_endpoint(
     )
     options = RuntimeOptions(repo=tmp_path, output=tmp_path / "out", user_models=user_models)
     preflight_check(Settings(), options)
+
+
+def test_gateway_credentials_follow_role_binding(tmp_path: Path) -> None:
+    model = "gateway/Org/Shared"
+    settings = Settings(
+        default_model=model, llm_base_url="https://default.invalid", llm_provider_key="default-key"
+    )
+    catalog = UserModelConfig(
+        entries=[
+            ModelEndpointConfig(
+                id=name, model=model, base_url=f"https://{name}.invalid", api_key=f"{name}-key"
+            )
+            for name in ("first", "second")
+        ],
+        agent_entries={"coder": "second", "tester": "first"},
+    )
+    roles = resolve_agent_configs(settings, catalog)
+    assert roles["coder"].api_key == "second-key"
+    assert roles["tester"].api_key == "first-key"
+    assert roles["planner"].api_key is None and roles["planner"].configured
+    catalog.entries[1].api_key = None
+    with pytest.raises(ExecutionError, match="coder"):
+        preflight_check(
+            settings,
+            RuntimeOptions(repo=tmp_path, output=tmp_path, user_models=catalog),
+            check_docker=False,
+        )
