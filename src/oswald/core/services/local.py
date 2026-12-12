@@ -40,6 +40,7 @@ from oswald.core.orchestrator.pipeline import (
     editable_plan_fields,
     pending_plan,
 )
+from oswald.core.sandbox.exceptions import SandboxError
 from oswald.core.services.interactive import (
     AgentModelState,
     AgentName,
@@ -709,7 +710,13 @@ class LocalExecution:
                 result = await Orchestrator.read_run(options.output / completed_id)
             except (OSError, ValueError) as exc:
                 raise ExecutionError("Cancelled. The final report could not be read.") from exc
-        except (RunInUseError, SavedRunChangedError, CheckpointRecoveryError, WorktreeError) as exc:
+        except (
+            RunInUseError,
+            SavedRunChangedError,
+            CheckpointRecoveryError,
+            WorktreeError,
+            SandboxError,
+        ) as exc:
             raise self._safe_error(str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise ExecutionError(

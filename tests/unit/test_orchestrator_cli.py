@@ -13,6 +13,7 @@ from oswald.core.agents.coder import CoderAgent
 from oswald.core.agents.reviewer import ReviewerAgent
 from oswald.core.agents.tester import TesterAgent
 from oswald.core.orchestrator import PlannerAdapter, RunResult
+from oswald.core.sandbox.exceptions import SandboxError
 from oswald.core.sandbox.fake import FakeSandboxRuntime
 from oswald.core.sandbox.models import SandboxConfig
 from oswald.core.services.runtime import SavedPlanPlanner
@@ -352,3 +353,32 @@ def test_cli_emits_startup_and_interrupt_json(
         result = json.loads(capsys.readouterr().out)
         assert result["error"]["code"] == error_code
     assert result["task_id"] is None and result["report_path"] is None
+
+
+def test_cli_surfaces_sandbox_preflight_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Unsupported Docker host SandboxError surfaces its diagnostic in CLI JSON and stderr."""
+    diagnostic = "Unsupported Docker host configuration: daemon lacks cgroup enforcement for memory limits (--memory)."
+    monkeypatch.setattr(
+        sys, "argv", ["oswald", "Task", "--repo", str(tmp_path), "--output", str(tmp_path / "out")]
+    )
+    monkeypatch.setattr(
+        "oswald.cli.__main__.build_orchestrator", lambda opts: _raising_orchestrator(diagnostic)
+    )
+    assert main() == 1
+    capture = capsys.readouterr()
+    assert diagnostic in capture.err
+    result = json.loads(capture.out)
+    assert result["error"]["code"] == "execution_error"
+    assert result["error"]["message"] == diagnostic
+
+
+def _raising_orchestrator(diagnostic: str) -> object:
+    class _PreflightFailOrch:
+        async def run(self, *_args: object, **_kwargs: object) -> RunResult:
+            raise SandboxError(diagnostic)
+
+    return _PreflightFailOrch()

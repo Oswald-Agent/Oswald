@@ -9,6 +9,7 @@ Launches and manages task-scoped Docker containers with restricted capabilities:
 """
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ import uuid
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import structlog
 
@@ -882,8 +883,57 @@ class DockerSandboxRuntime:
         await self.stop()
 
 
+_REQUIRED_CGROUP_CONTROLS: tuple[tuple[str, str], ...] = (
+    ("MemoryLimit", "memory limits (--memory)"),
+    ("CpuCfsQuota", "CPU quota limits (--cpus)"),
+    ("PidsLimit", "PID limits (--pids-limit)"),
+)
+
+
+def _validate_docker_host_info(info: dict[str, Any]) -> None:
+    """Validate that the Docker daemon runs Linux containers with enforced resource limits."""
+    os_type = info.get("OSType")
+    if not isinstance(os_type, str) or not os_type.strip():
+        raise SandboxError(
+            "Unable to verify Docker host configuration: 'docker info' is missing a valid 'OSType' field."
+        )
+    normalized_os = os_type.strip()
+    if normalized_os.lower() != "linux":
+        raise SandboxError(
+            f"Unsupported Docker host OS '{normalized_os}': Oswald V1 sandboxes require a Linux "
+            "Docker daemon (native Linux or Docker under WSL2)."
+        )
+
+    missing_or_invalid: list[str] = []
+    disabled_controls: list[str] = []
+    for key, label in _REQUIRED_CGROUP_CONTROLS:
+        value = info.get(key)
+        if value is True:
+            continue
+        if value is False:
+            disabled_controls.append(label)
+        else:
+            missing_or_invalid.append(f"{key} ({label})")
+
+    if missing_or_invalid:
+        detail = (
+            "Unable to verify Docker host cgroup limits: 'docker info' must explicitly report "
+            "boolean true for " + ", ".join(missing_or_invalid) + "."
+        )
+        if disabled_controls:
+            detail += " Daemon also disables: " + ", ".join(disabled_controls) + "."
+        raise SandboxError(detail)
+
+    if disabled_controls:
+        raise SandboxError(
+            "Unsupported Docker host configuration: daemon lacks cgroup enforcement for "
+            + ", ".join(disabled_controls)
+            + ". Enable Linux cgroup v2 controller delegation for memory, CPU, and PIDs."
+        )
+
+
 def check_docker_available(docker_bin: str = "docker") -> None:
-    """Verify the Docker CLI is installed and the daemon is reachable."""
+    """Verify the Docker CLI is installed, reachable, and supports sandbox resource limits."""
     resolved = shutil.which(docker_bin)
     if not resolved:
         raise SandboxError(
@@ -891,14 +941,37 @@ def check_docker_available(docker_bin: str = "docker") -> None:
         )
     try:
         proc = subprocess.run(  # noqa: S603
-            [resolved, "info"],
+            [resolved, "info", "--format", "{{json .}}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise SandboxError(f"Failed to check Docker daemon availability: {exc}") from exc
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raw_stderr = getattr(proc, "stderr", "")
+        detail = (raw_stderr.strip() if isinstance(raw_stderr, str) else "") or (
+            f"exit code {proc.returncode}"
+        )
         raise SandboxError(f"Docker daemon is not reachable: {detail}")
+
+    raw_stdout = getattr(proc, "stdout", None)
+    if not isinstance(raw_stdout, str) or not raw_stdout.strip():
+        raise SandboxError(
+            "Unable to verify Docker host configuration: 'docker info' returned empty or unreadable output."
+        )
+    try:
+        info = json.loads(raw_stdout)
+    except json.JSONDecodeError as exc:
+        raise SandboxError(
+            f"Unable to verify Docker host configuration: malformed JSON from 'docker info': {exc}"
+        ) from exc
+    if not isinstance(info, dict):
+        raise SandboxError(
+            "Unable to verify Docker host configuration: expected a JSON object from 'docker info', "
+            f"got {type(info).__name__}."
+        )
+    _validate_docker_host_info(info)

@@ -29,6 +29,7 @@ from oswald.core.llm.adapters.fake import FakeLLMClient
 from oswald.core.llm.types import LLMRequest, LLMResponse
 from oswald.core.orchestrator import PlannerInput, RunResult
 from oswald.core.orchestrator.pipeline import Orchestrator, RunInUseError, SavedRunChangedError
+from oswald.core.sandbox.exceptions import SandboxError
 from oswald.core.services.interactive import (
     AttemptProgress,
     ExecutionError,
@@ -764,3 +765,19 @@ async def test_local_execution_model_crud_persistence_and_orchestrator_wiring(
     # Deleting an entry unbinds its agents
     after_delete = await reloaded.delete_model_entry(first_id)
     assert not after_delete.providers_ready
+
+
+async def test_local_execution_surfaces_sandbox_preflight_diagnostic(tmp_path: Path) -> None:
+    """SandboxError raised during preflight surfaces to the TUI as ExecutionError with details."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    execution = LocalExecution(RuntimeOptions(repo, tmp_path / "runs"))
+    diagnostic = (
+        "Unsupported Docker host OS 'windows': Oswald V1 sandboxes require a Linux Docker daemon."
+    )
+    with (
+        patch("oswald.core.services.runtime.preflight_check", side_effect=SandboxError(diagnostic)),
+        pytest.raises(ExecutionError, match="Unsupported Docker host OS 'windows'"),
+    ):
+        await execution.submit("Do task", lambda _event: None)
