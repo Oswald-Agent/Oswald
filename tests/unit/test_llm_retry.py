@@ -239,3 +239,60 @@ async def test_retry_exhaustion_raises_last_exception(
 
     assert attempts == 3  # initial + 2 retries
     assert len(sleep_calls) == 2
+
+
+@pytest.mark.parametrize("status_code", [None, 408, 504])
+async def test_retry_on_retryable_none_status_and_timeout_codes(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int | None,
+) -> None:
+    """Verify retry_with_backoff retries transient None-status and 408/504 errors up to max_retries."""
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(duration: float) -> None:
+        sleep_calls.append(duration)
+
+    monkeypatch.setattr("asyncio.sleep", fake_sleep)
+
+    attempts = 0
+
+    async def operation() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise LLMProviderError("Transient failure", status_code=status_code, is_retryable=True)
+        return "recovered"
+
+    res = await retry_with_backoff(
+        operation,
+        RetryConfig(max_retries=2, base_delay_seconds=1.0, jitter_factor=0.0),
+    )
+    assert res == "recovered"
+    assert attempts == 3
+    assert sleep_calls == [1.0, 2.0]
+
+
+async def test_fast_fail_on_non_retryable_none_status_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-retryable errors with status_code=None do not retry."""
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(duration: float) -> None:
+        sleep_calls.append(duration)
+
+    monkeypatch.setattr("asyncio.sleep", fake_sleep)
+
+    attempts = 0
+
+    async def operation() -> Any:
+        nonlocal attempts
+        attempts += 1
+        raise LLMProviderError("Opaque failure", status_code=None, is_retryable=False)
+
+    with pytest.raises(LLMProviderError) as exc_info:
+        await retry_with_backoff(operation, RetryConfig(max_retries=3))
+
+    assert exc_info.value.status_code is None
+    assert attempts == 1
+    assert sleep_calls == []

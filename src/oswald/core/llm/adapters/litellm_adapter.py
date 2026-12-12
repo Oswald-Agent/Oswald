@@ -11,7 +11,7 @@ import math
 import os
 import random
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,6 +48,29 @@ _STOP_REASON_MAP: dict[str, StopReason] = {
 
 
 _DEFAULT_PLACEHOLDER_KEY = "your-llm-provider-key-here"
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 500, 502, 503, 504, 529})
+
+
+def _extract_retry_after(exc: Any) -> float | None:
+    """Extract a finite, non-negative Retry-After delay (in seconds) case-insensitively."""
+    for source in (exc, getattr(exc, "original_exception", None)):
+        if source is None:
+            continue
+        for headers in (
+            getattr(source, "headers", None),
+            getattr(source, "litellm_response_headers", None),
+            getattr(getattr(source, "response", None), "headers", None),
+        ):
+            if not isinstance(headers, Mapping):
+                continue
+            for key, value in headers.items():
+                if isinstance(key, str) and key.lower() == "retry-after":
+                    try:
+                        parsed = float(value)
+                    except (ValueError, TypeError):
+                        return None
+                    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +304,12 @@ class LiteLLMAdapter:
                 min_interval_seconds=effective_interval,
             )
             import litellm
-            from litellm.exceptions import APIError, RateLimitError, ServiceUnavailableError
+            from litellm.exceptions import (
+                APIConnectionError,
+                APIError,
+                RateLimitError,
+                ServiceUnavailableError,
+            )
             from litellm.exceptions import Timeout as LiteLLMTimeout
 
             start = time.monotonic()
@@ -320,23 +348,32 @@ class LiteLLMAdapter:
                     is_retryable=True,
                 ) from exc
             except RateLimitError as exc:
-                retry_after: float | None = None
-                headers = getattr(exc, "headers", None)
-                if isinstance(headers, dict) and "retry-after" in headers:
-                    try:
-                        retry_after = float(headers["retry-after"])
-                    except (ValueError, TypeError):
-                        retry_after = None
-
                 raise LLMRateLimitError(
                     redact_secrets(str(exc), secrets),
                     model=request.model,
-                    retry_after_seconds=retry_after,
+                    retry_after_seconds=_extract_retry_after(exc),
                 ) from exc
-            except (APIError, ServiceUnavailableError) as exc:
+            except (APIConnectionError, ServiceUnavailableError, APIError) as exc:
                 raw_status = getattr(exc, "status_code", None)
-                status = raw_status if isinstance(raw_status, int) else None
-                is_retryable = status in (500, 502, 503, 529) if status is not None else False
+                status = (
+                    raw_status
+                    if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                    else None
+                )
+                if status == 429:
+                    raise LLMRateLimitError(
+                        redact_secrets(str(exc), secrets),
+                        model=request.model,
+                        retry_after_seconds=_extract_retry_after(exc),
+                    ) from exc
+                is_transient_transport = isinstance(
+                    exc, (APIConnectionError, ServiceUnavailableError)
+                )
+                is_retryable = (
+                    status in _RETRYABLE_STATUS_CODES
+                    if status is not None
+                    else is_transient_transport
+                )
                 raise LLMProviderError(
                     redact_secrets(str(exc), secrets),
                     model=request.model,
