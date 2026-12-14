@@ -19,7 +19,7 @@ dependencies = [
     "rich>=15.0.0",
     "structlog>=26.1.0",
     "textual>=8.0",
-    "tree-sitter-language-pack>=1.29.0",
+    "tree-sitter-language-pack>=2.1.1",
 ]
 
 [project.scripts]
