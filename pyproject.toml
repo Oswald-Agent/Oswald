@@ -27,13 +27,13 @@ oswald = "oswald.cli.__main__:main"
 
 [dependency-groups]
 dev = [
-    "import-linter>=2.17",
-    "mypy>=2.4.1",
+    "import-linter>=2.18",
+    "mypy>=2.5.0",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.8",
 ]
 
 [tool.importlinter]
