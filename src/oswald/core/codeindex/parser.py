@@ -112,10 +112,7 @@ class UniversalTreeSitterParser:
         try:
             cfg = ProcessConfig(
                 language=lang,
-                structure=True,
-                docstrings=True,
-                comments=True,
-                diagnostics=True,
+                features=["structure", "docstrings", "comments", "diagnostics"],
             )
             res = tslp.process(content, cfg)
         except (tslp.Error, ValueError, UnicodeDecodeError):
