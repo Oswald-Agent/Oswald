@@ -9,8 +9,8 @@ description = "OSWALD: Autonomous agent pipeline for software development"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "filelock>=4.6.2",
-    "litellm>=1.114.1",
+    "filelock>=4.7.0",
+    "litellm>=1.115.1",
     "opentelemetry-api>=1.46.2",
     "opentelemetry-sdk>=1.45.1",
     "packaging>=26.4",
@@ -19,7 +19,7 @@ dependencies = [
     "rich>=15.0.0",
     "structlog>=26.1.0",
     "textual>=8.0",
-    "tree-sitter-language-pack>=2.1.1",
+    "tree-sitter-language-pack>=2.2.0",
 ]
 
 [project.scripts]
